@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
+use super::device::VmDisplay;
 use super::ui::{
     self, ACCENT, BAD, BG, Canvas, Font, GOOD, Item, MUTED, Menu, PANEL, Rect, TEXT, TextField,
     UiKey,
@@ -48,7 +49,7 @@ pub enum Action {
     Resume,
     CycleView,
     CycleCrop,
-    Display,
+    Display(VmDisplay),
     /// Step the sound level down: 100, 75, 50, 25, off, 100.
     CycleVolume,
     CtrlAltDel,
@@ -1499,8 +1500,8 @@ pub struct OverlayLabels {
     pub view: &'static str,
     /// Present while the integer view crops the guest on the LCD.
     pub crop: Option<&'static str>,
-    /// Present only on an LCD device with an HDMI connector.
-    pub display: Option<bool>,
+    pub display: VmDisplay,
+    pub display_choices: Vec<VmDisplay>,
     pub cd: Option<String>,
     /// The console address while remote management is on.
     pub remote: Option<String>,
@@ -1535,9 +1536,11 @@ impl VmOverlay {
         if let Some(crop) = l.crop {
             rows.push((OverlayEntry::Crop, Item::new("Crop").detail(crop)));
         }
-        if let Some(hdmi) = l.display {
-            let detail = if hdmi { "HDMI" } else { "LCD" };
-            rows.push((OverlayEntry::Display, Item::new("Display").detail(detail)));
+        if l.display_choices.len() > 1 {
+            rows.push((
+                OverlayEntry::Display,
+                Item::new("Display").detail(l.display.label()),
+            ));
         }
         let remote = if l.remote.is_some() { "on" } else { "off" };
         rows.extend([
@@ -1606,7 +1609,15 @@ impl View for VmOverlay {
                 OverlayEntry::Resume => Nav::Action(Action::Resume),
                 OverlayEntry::View => Nav::Action(Action::CycleView),
                 OverlayEntry::Crop => Nav::Action(Action::CycleCrop),
-                OverlayEntry::Display => Nav::Action(Action::Display),
+                OverlayEntry::Display => {
+                    let l = self.labels.borrow();
+                    Nav::Push(Box::new(Picker::new(
+                        "Display",
+                        l.display_choices.iter().map(|d| Item::new(d.label())).collect(),
+                        l.display_choices.iter().map(|&d| d as u64).collect(),
+                        l.display as u64,
+                    )))
+                }
                 OverlayEntry::Sound => Nav::Action(Action::CycleVolume),
                 OverlayEntry::CtrlAltDel => Nav::Action(Action::CtrlAltDel),
                 OverlayEntry::Cd => {
@@ -1639,6 +1650,14 @@ impl View for VmOverlay {
         match reply {
             Some(Reply::Path(path)) if cd => Nav::Action(Action::Cd(Some(path))),
             Some(Reply::NoFile) if cd => Nav::Action(Action::Cd(None)),
+            Some(Reply::Value(id)) => self
+                .labels
+                .borrow()
+                .display_choices
+                .iter()
+                .copied()
+                .find(|&d| d as u64 == id)
+                .map_or(Nav::Stay, |d| Nav::Action(Action::Display(d))),
             Some(Reply::Yes) => Nav::Action(Action::TurnOff),
             _ => Nav::Stay,
         }
@@ -1661,9 +1680,19 @@ mod overlay_tests {
             menu_keys: "Fn+Esc",
             help: &[],
         };
-        for display in [None, Some(false), Some(true)] {
+        for display in [
+            None,
+            Some(VmDisplay::Lcd),
+            Some(VmDisplay::Hdmi),
+            Some(VmDisplay::Term512),
+        ] {
             let labels = Rc::new(RefCell::new(OverlayLabels {
-                display,
+                display: display.unwrap_or_default(),
+                display_choices: if display.is_some() {
+                    vec![VmDisplay::Lcd, VmDisplay::Hdmi, VmDisplay::Term512]
+                } else {
+                    vec![]
+                },
                 ..OverlayLabels::default()
             }));
             let mut overlay = VmOverlay::new(labels);
@@ -1671,15 +1700,17 @@ mod overlay_tests {
             assert_eq!(overlay.menu.items.len(), 10 + extra);
             if let Some(active) = display {
                 assert_eq!(overlay.menu.items[2].label, "Display");
-                assert_eq!(
-                    overlay.menu.items[2].detail,
-                    if active { "HDMI" } else { "LCD" }
-                );
+                assert_eq!(overlay.menu.items[2].detail, active.label());
                 overlay.menu.selected = 2;
-                assert!(matches!(
-                    overlay.key(UiKey::Enter, &ctx),
-                    Nav::Action(Action::Display)
-                ));
+                let Nav::Push(mut picker) = overlay.key(UiKey::Enter, &ctx) else {
+                    panic!("display picker")
+                };
+                let Nav::Pop(reply) = picker.key(UiKey::Enter, &ctx) else {
+                    panic!("selected display")
+                };
+                assert!(
+                    matches!(overlay.reply(reply, &ctx), Nav::Action(Action::Display(d)) if d == active)
+                );
             }
             overlay.menu.selected = 2 + extra;
             assert_eq!(overlay.menu.items[2 + extra].detail, "off");

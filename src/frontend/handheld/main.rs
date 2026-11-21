@@ -34,6 +34,7 @@ mod osk;
 mod screens;
 mod sdl;
 mod session;
+mod term512;
 mod text80;
 mod ui;
 mod vgafont;
@@ -128,7 +129,7 @@ fn open_device(options: &Options) -> Result<Box<dyn Device>, String> {
             Framebuffer::open(options.fb.as_deref())?,
             Keyboard::open(&options.inputs)?,
         );
-        if lcd.hdmi().is_some()
+        if lcd.has_hdmi()
             && std::env::var_os("WAYLAND_DISPLAY").is_none()
             && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
             && let Some(socket) = sdl::wayland_socket(std::path::Path::new(&runtime))

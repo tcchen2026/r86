@@ -6,7 +6,9 @@
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 app=$STAGE$APP_INSTALL_DIR
-install -D -m 0755 "$root/target/aarch64-unknown-linux-gnu/release/r86-handheld" "$app/r86-handheld"
+target_dir=${CARGO_TARGET_DIR:-target}
+case $target_dir in /*) ;; *) target_dir=$root/$target_dir ;; esac
+install -D -m 0755 "$target_dir/aarch64-unknown-linux-gnu/release/r86-handheld" "$app/r86-handheld"
 install -m 0755 "$root/ports/cardputerzero/packaging/helpers.sh" "$app/helpers.sh"
 "$root/ports/share.sh" "$app"
 

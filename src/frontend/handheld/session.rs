@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use r86::devices::{Ps2ButtonState, RenderMode, VgaModeInfo};
 use r86::machine::{GuestStepStatus, Machine};
 
-use super::device::{Device, KeyEvent, stop_requested};
+use super::device::{Device, KeyEvent, VmDisplay, stop_requested};
 use super::keymap;
 use super::osk::Osk;
 use super::screens::{Action, Ctx, Outcome, OverlayLabels, Stack, VmOverlay};
@@ -237,7 +237,7 @@ fn run_locked(
     }
     let result = session.run(device, canvas);
     run_log::poll(&session.machine);
-    let display_closed = device.set_hdmi(false, &session.vm.name);
+    let display_closed = device.set_display(VmDisplay::Lcd, &session.vm.name);
     let flushed = session.machine.flush_disks();
     let failed = [
         result.as_ref().err(),
@@ -267,13 +267,11 @@ impl Session<'_> {
                     return Ok(end);
                 }
             }
-            if device.take_display_disconnect() {
+            if let Some(lost) = device.take_display_disconnect() {
                 self.release_guest_input();
-                if self.overlay.is_some() {
-                    self.render_guest();
-                }
+                self.refresh_display(device);
                 *self.labels.borrow_mut() = self.current_labels(device);
-                self.notify("HDMI disconnected");
+                self.notify(&format!("{} disconnected", lost.label()));
             }
             if self
                 .toast
@@ -304,7 +302,7 @@ impl Session<'_> {
             }
             if let Some(overlay) = &mut self.overlay {
                 if self.redraw {
-                    if device.hdmi() == Some(true) {
+                    if device.display() != VmDisplay::Lcd {
                         canvas.fill(ui::BG);
                     } else {
                         canvas.pixels.copy_from_slice(&self.guest.pixels);
@@ -313,7 +311,12 @@ impl Session<'_> {
                     if let Some((text, _)) = &self.toast {
                         draw_toast(canvas, text, canvas.height);
                     }
-                    device.present(canvas)?;
+                    if device.display() == VmDisplay::Term512 {
+                        let guest = (!self.machine.powered_off()).then_some(&self.guest);
+                        device.present_vm(canvas, guest)?;
+                    } else {
+                        device.present(canvas)?;
+                    }
                     self.redraw = false;
                 }
                 device.wait(self.remote_wait(500));
@@ -399,7 +402,7 @@ impl Session<'_> {
             if let Some((text, _)) = &self.toast {
                 draw_toast(canvas, text, canvas.height);
             }
-            device.present_vm(canvas)?;
+            device.present_vm(canvas, None)?;
         } else {
             let note = self
                 .toast
@@ -455,7 +458,8 @@ impl Session<'_> {
             self.native_text = false;
         } else {
             self.render_guest();
-            canvas.pixels.copy_from_slice(&self.guest.pixels);
+            let background = device.guest_notice().unwrap_or(&self.guest);
+            canvas.pixels.copy_from_slice(&background.pixels);
         }
         // The keyboard sits at the bottom and a note just above it; on a
         // guest layer only that strip of the canvas is shown.
@@ -463,7 +467,7 @@ impl Session<'_> {
         let bottom = osk.map_or(canvas.height, |area| area.y);
         let toast = note.map(|text| draw_toast(canvas, text, bottom));
         if !layer {
-            return device.present_vm(canvas);
+            return device.present_vm(canvas, Some(&self.guest));
         }
         let area = match (toast, osk) {
             (Some(toast), Some(osk)) => Some(Rect {
@@ -614,12 +618,23 @@ impl Session<'_> {
         self.pointer
     }
 
+    fn refresh_display(&mut self, device: &dyn Device) {
+        let (w, h) = device.guest_size();
+        if (w, h) != (self.guest.width, self.guest.height) {
+            self.guest = Canvas::new(w, h);
+        }
+        if device.display() != VmDisplay::Hdmi {
+            self.render_guest();
+        }
+    }
+
     fn current_labels(&self, device: &dyn Device) -> OverlayLabels {
         OverlayLabels {
             name: self.vm.name.clone(),
             view: self.view.label(),
             crop: (self.view == View::Integer && !device.guest_layer()).then(|| self.crop.label()),
-            display: device.hdmi(),
+            display: device.display(),
+            display_choices: device.display_choices(),
             cd: self.vm.iso.as_ref().map(|iso| {
                 iso.file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
@@ -674,9 +689,7 @@ impl Session<'_> {
         }
         if event.value == 1 && menu_chord {
             self.release_guest_input();
-            // HDMI menus share a plain canvas with the LCD; never put the
-            // guest on the LCD while it belongs to the external display.
-            if device.hdmi() != Some(true) {
+            if device.display() != VmDisplay::Hdmi {
                 self.render_guest();
             }
             *self.labels.borrow_mut() = self.current_labels(device);
@@ -826,7 +839,7 @@ impl Session<'_> {
                 if self.view == View::Integer {
                     self.pointer = (self.frame.0 / 2, self.frame.1 / 2);
                 }
-                if device.hdmi() != Some(true) {
+                if device.display() != VmDisplay::Hdmi {
                     self.render_guest();
                 }
                 close = false;
@@ -840,14 +853,12 @@ impl Session<'_> {
                 self.render_guest();
                 close = false;
             }
-            Action::Display => {
-                if let Some(active) = device.hdmi() {
-                    if let Err(err) = device.set_hdmi(!active, &self.vm.name) {
-                        eprintln!("r86: HDMI: {err}");
-                        self.notify("No HDMI display");
-                    }
-                    if device.hdmi() == Some(false) {
-                        self.render_guest();
+            Action::Display(output) => {
+                match device.set_display(output, &self.vm.name) {
+                    Ok(()) => self.refresh_display(device),
+                    Err(err) => {
+                        eprintln!("r86: {}: {err}", output.label());
+                        self.notify(&err);
                     }
                 }
                 close = false;

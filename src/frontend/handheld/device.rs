@@ -3,25 +3,50 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::ui::{Canvas, Rect};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VmDisplay {
+    #[default]
+    Lcd,
+    Hdmi,
+    Term512,
+}
+
+impl VmDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lcd => "LCD",
+            Self::Hdmi => "HDMI",
+            Self::Term512 => "Ext-LCD(Term512)",
+        }
+    }
+}
+
 /// Screen and keyboard of the handheld (or of a desktop window imitating it).
 pub trait Device {
     fn size(&self) -> (i32, i32);
     fn present(&mut self, canvas: &Canvas) -> Result<(), String>;
-    /// VM content without a guest layer (blank screen or remote status).
-    /// An external display leaves a notice on the LCD; menus use `present`.
-    fn present_vm(&mut self, canvas: &Canvas) -> Result<(), String> {
+    /// The local UI and optional guest pixels. Menus use `present`.
+    fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)
     }
-    /// None without an LCD/HDMI pair; otherwise whether HDMI is active.
-    fn hdmi(&self) -> Option<bool> {
+    fn display_choices(&self) -> Vec<VmDisplay> {
+        Vec::new()
+    }
+    fn display(&self) -> VmDisplay {
+        VmDisplay::Lcd
+    }
+    fn guest_size(&self) -> (i32, i32) {
+        self.size()
+    }
+    /// Local background beneath session controls when the lid owns the guest.
+    fn guest_notice(&self) -> Option<&Canvas> {
         None
     }
-    fn set_hdmi(&mut self, _enabled: bool, _vm_name: &str) -> Result<(), String> {
+    fn set_display(&mut self, _output: VmDisplay, _vm_name: &str) -> Result<(), String> {
         Ok(())
     }
-    /// Consume a display-loss notification after returning to the LCD.
-    fn take_display_disconnect(&mut self) -> bool {
-        false
+    fn take_display_disconnect(&mut self) -> Option<VmDisplay> {
+        None
     }
     /// Whether the guest frame is shown as its own scaled layer
     /// (present_frame) instead of being drawn into the UI canvas.

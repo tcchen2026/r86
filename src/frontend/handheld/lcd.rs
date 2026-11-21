@@ -12,22 +12,34 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::cardputer;
-use super::device::{Device, KeyEvent};
+use super::device::{Device, KeyEvent, VmDisplay};
 use super::keymap;
 use super::sdl;
+use super::term512;
 use super::ui::{self, Canvas, Font, Rect};
 
 const HDMI_STATUS: &str = "/sys/class/drm/card0-HDMI-A-1/status";
+
+enum Output {
+    Lcd,
+    Hdmi {
+        window: sdl::Window,
+        notice: Canvas,
+    },
+    Term512 {
+        panel: term512::Term512,
+        notice: Canvas,
+    },
+}
 
 /// The Linux framebuffer LCD and evdev keyboards.
 pub struct Lcd {
     fb: Framebuffer,
     keyboard: Keyboard,
     connector: Option<PathBuf>,
-    hdmi: Option<sdl::Window>,
-    notice: Option<Canvas>,
+    output: Output,
     next_hdmi_check: Instant,
-    disconnected: bool,
+    disconnected: Option<VmDisplay>,
 }
 
 impl Lcd {
@@ -37,11 +49,14 @@ impl Lcd {
             keyboard,
             connector: (panel().is_some() && Path::new(HDMI_STATUS).exists())
                 .then(|| PathBuf::from(HDMI_STATUS)),
-            hdmi: None,
-            notice: None,
+            output: Output::Lcd,
             next_hdmi_check: Instant::now(),
-            disconnected: false,
+            disconnected: None,
         }
+    }
+
+    pub fn has_hdmi(&self) -> bool {
+        self.connector.is_some()
     }
 
     fn connected(&self) -> bool {
@@ -52,9 +67,8 @@ impl Lcd {
     }
 
     fn disconnect(&mut self) {
-        self.hdmi = None;
-        self.notice = None;
-        self.disconnected = true;
+        self.disconnected = Some(self.display());
+        self.output = Output::Lcd;
     }
 
     fn display_result(&mut self, result: Result<(), String>) {
@@ -65,10 +79,12 @@ impl Lcd {
     }
 
     fn present_notice(&mut self) -> Result<(), String> {
-        if let Some(notice) = &self.notice {
-            self.fb.present(notice).map_err(|err| err.to_string())?;
+        match &self.output {
+            Output::Hdmi { notice, .. } | Output::Term512 { notice, .. } => {
+                self.fb.present(notice).map_err(|err| err.to_string())
+            }
+            Output::Lcd => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -77,23 +93,26 @@ impl Device for Lcd {
         (self.fb.width, self.fb.height)
     }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
-        if let Some(hdmi) = &mut self.hdmi {
-            let result = hdmi.present(canvas);
+        if let Output::Hdmi { window, .. } = &mut self.output {
+            let result = window.present(canvas);
             self.display_result(result);
         }
         self.fb.present(canvas).map_err(|err| err.to_string())
     }
-    fn present_vm(&mut self, canvas: &Canvas) -> Result<(), String> {
-        if let Some(hdmi) = &mut self.hdmi {
-            let result = hdmi.present(canvas);
+    fn present_vm(&mut self, canvas: &Canvas, guest: Option<&Canvas>) -> Result<(), String> {
+        if let Output::Hdmi { window, .. } = &mut self.output {
+            let result = window.present(canvas);
             self.display_result(result);
             self.present_notice()
         } else {
+            if let Output::Term512 { panel, .. } = &self.output {
+                panel.present(guest);
+            }
             self.fb.present(canvas).map_err(|err| err.to_string())
         }
     }
     fn guest_layer(&self) -> bool {
-        self.hdmi.is_some()
+        matches!(self.output, Output::Hdmi { .. })
     }
     fn present_frame(
         &mut self,
@@ -104,69 +123,121 @@ impl Device for Lcd {
         ui: &Canvas,
         ui_area: Option<Rect>,
     ) -> Result<(), String> {
-        let result = self
-            .hdmi
-            .as_mut()
-            .expect("HDMI guest layer")
-            .present_frame(rgba, size, false, view, ui, ui_area);
+        let Output::Hdmi { window, .. } = &mut self.output else {
+            unreachable!("HDMI guest layer")
+        };
+        let result = window.present_frame(rgba, size, false, view, ui, ui_area);
         self.display_result(result);
         self.present_notice()
     }
-    fn hdmi(&self) -> Option<bool> {
-        self.connector.as_ref().map(|_| self.hdmi.is_some())
+    fn display_choices(&self) -> Vec<VmDisplay> {
+        let mut choices = vec![VmDisplay::Lcd];
+        if self.has_hdmi() {
+            choices.push(VmDisplay::Hdmi);
+        }
+        if term512::available() {
+            choices.push(VmDisplay::Term512);
+        }
+        choices
     }
-    fn set_hdmi(&mut self, enabled: bool, vm_name: &str) -> Result<(), String> {
-        if !enabled {
-            self.hdmi = None;
-            self.notice = None;
-        } else if self.hdmi.is_none() {
-            if !self.connected() {
-                return Err("No HDMI display".into());
-            }
-            let window = sdl::Window::external()?;
+    fn display(&self) -> VmDisplay {
+        match self.output {
+            Output::Lcd => VmDisplay::Lcd,
+            Output::Hdmi { .. } => VmDisplay::Hdmi,
+            Output::Term512 { .. } => VmDisplay::Term512,
+        }
+    }
+    fn guest_size(&self) -> (i32, i32) {
+        match self.output {
+            Output::Term512 { .. } => (term512::WIDTH as i32, term512::HEIGHT as i32),
+            _ => self.size(),
+        }
+    }
+    fn guest_notice(&self) -> Option<&Canvas> {
+        match &self.output {
+            Output::Term512 { notice, .. } => Some(notice),
+            _ => None,
+        }
+    }
+    fn set_display(&mut self, output: VmDisplay, vm_name: &str) -> Result<(), String> {
+        if output == self.display() {
+            return Ok(());
+        }
+        let make_notice = || {
             let mut notice = Canvas::new(self.fb.width, self.fb.height);
             notice.fill(ui::BG);
             ui::header(&mut notice, &format!("r86: {vm_name}"), "");
             let y = (notice.height - Font::Normal.height()) / 2;
-            notice.text_centered(y, "Showing on HDMI", ui::TEXT, Font::Normal);
+            notice.text_centered(
+                y,
+                &format!("Showing on {}", output.label()),
+                ui::TEXT,
+                Font::Normal,
+            );
             ui::footer(&mut notice, "Fn+Esc: r86 menu");
-            self.notice = Some(notice);
-            self.hdmi = Some(window);
-            self.next_hdmi_check = Instant::now() + Duration::from_secs(1);
-        }
-        self.disconnected = false;
+            notice
+        };
+        // Open the new output first so a failed switch keeps the current one.
+        self.output = match output {
+            VmDisplay::Lcd => Output::Lcd,
+            VmDisplay::Hdmi => {
+                if !self.connected() {
+                    return Err("No HDMI display".into());
+                }
+                let window = sdl::Window::external()?;
+                self.next_hdmi_check = Instant::now() + Duration::from_secs(1);
+                Output::Hdmi {
+                    window,
+                    notice: make_notice(),
+                }
+            }
+            VmDisplay::Term512 => Output::Term512 {
+                panel: term512::Term512::open()?,
+                notice: make_notice(),
+            },
+        };
+        self.disconnected = None;
         Ok(())
     }
-    fn take_display_disconnect(&mut self) -> bool {
-        std::mem::take(&mut self.disconnected)
+    fn take_display_disconnect(&mut self) -> Option<VmDisplay> {
+        self.disconnected.take()
     }
     fn wait(&mut self, timeout_ms: i32) {
         // evdev is the keyboard source; poll SDL's desktop mouse promptly too.
-        self.keyboard.wait(if self.hdmi.is_some() {
-            timeout_ms.min(16)
-        } else {
-            timeout_ms
-        });
+        self.keyboard
+            .wait(if matches!(self.output, Output::Hdmi { .. }) {
+                timeout_ms.min(16)
+            } else {
+                timeout_ms
+            });
     }
     fn read(&mut self, out: &mut Vec<KeyEvent>) {
         self.keyboard.read(out);
-        if let Some(hdmi) = &mut self.hdmi {
-            hdmi.read(out);
-            if hdmi.closed() {
+        if let Output::Hdmi { window, .. } = &mut self.output {
+            window.read(out);
+            if window.closed() {
                 self.disconnect();
             }
         }
         let now = Instant::now();
-        if self.hdmi.is_some() && now >= self.next_hdmi_check {
+        if matches!(self.output, Output::Hdmi { .. }) && now >= self.next_hdmi_check {
             self.next_hdmi_check = now + Duration::from_secs(1);
             if !self.connected() {
                 self.disconnect();
             }
         }
+        if let Output::Term512 { panel, .. } = &self.output
+            && panel.failed()
+        {
+            self.disconnect();
+        }
     }
     fn pointer_motion(&mut self) -> (i32, i32) {
         let (x, y) = self.keyboard.pointer_motion();
-        let (dx, dy) = self.hdmi.as_mut().map_or((0, 0), Device::pointer_motion);
+        let (dx, dy) = match &mut self.output {
+            Output::Hdmi { window, .. } => window.pointer_motion(),
+            _ => (0, 0),
+        };
         (x + dx, y + dy)
     }
     fn menu_keys(&self) -> &'static str {
@@ -569,10 +640,13 @@ mod tests {
             Keyboard::open(&[input]).unwrap(),
         );
         lcd.connector = Some(status.clone());
-        assert_eq!(lcd.set_hdmi(true, "Test VM"), Err("No HDMI display".into()));
+        assert_eq!(
+            lcd.set_display(VmDisplay::Hdmi, "Test VM"),
+            Err("No HDMI display".into())
+        );
         assert!(!lcd.guest_layer());
         fs::write(&status, "connected\n").unwrap();
-        lcd.set_hdmi(true, "Test VM").unwrap();
+        lcd.set_display(VmDisplay::Hdmi, "Test VM").unwrap();
         assert_eq!(lcd.size(), (320, 170));
         assert!(lcd.guest_layer());
         let mut canvas = Canvas::new(320, 170);
@@ -594,7 +668,7 @@ mod tests {
         lcd.present(&canvas).unwrap();
         let menu: Vec<u8> = canvas.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
         assert_eq!(fs::read(&fb).unwrap(), menu, "menus must reach LCD");
-        lcd.present_vm(&canvas).unwrap();
+        lcd.present_vm(&canvas, None).unwrap();
         assert_eq!(fs::read(&fb).unwrap(), notice, "resume restores the notice");
 
         let mut events = Vec::new();
@@ -618,24 +692,24 @@ mod tests {
         fs::write(&status, "disconnected\n").unwrap();
         lcd.next_hdmi_check = Instant::now();
         lcd.read(&mut Vec::new());
-        assert_eq!(lcd.hdmi(), Some(false));
-        assert!(lcd.take_display_disconnect());
-        assert!(!lcd.take_display_disconnect());
-        lcd.present_vm(&canvas).unwrap();
+        assert_eq!(lcd.display(), VmDisplay::Lcd);
+        assert_eq!(lcd.take_display_disconnect(), Some(VmDisplay::Hdmi));
+        assert_eq!(lcd.take_display_disconnect(), None);
+        lcd.present_vm(&canvas, None).unwrap();
         assert_eq!(fs::read(&fb).unwrap(), menu, "LCD resumes drawing");
         fs::write(&status, "connected\n").unwrap();
         for (kind, fields) in [(0x200, vec![(12, 14)]), (0x100, vec![])] {
-            lcd.set_hdmi(true, "Test VM").unwrap();
+            lcd.set_display(VmDisplay::Hdmi, "Test VM").unwrap();
             send(kind, &fields); // Window close, then SDL compositor-loss quit.
             lcd.read(&mut Vec::new());
-            assert_eq!(lcd.hdmi(), Some(false));
-            assert!(lcd.take_display_disconnect());
+            assert_eq!(lcd.display(), VmDisplay::Lcd);
+            assert_eq!(lcd.take_display_disconnect(), Some(VmDisplay::Hdmi));
             assert!(!super::super::device::stop_requested());
         }
-        lcd.set_hdmi(true, "Test VM").unwrap();
-        lcd.set_hdmi(false, "Test VM").unwrap();
-        assert_eq!(lcd.hdmi(), Some(false));
-        assert!(!lcd.take_display_disconnect());
+        lcd.set_display(VmDisplay::Hdmi, "Test VM").unwrap();
+        lcd.set_display(VmDisplay::Lcd, "Test VM").unwrap();
+        assert_eq!(lcd.display(), VmDisplay::Lcd);
+        assert_eq!(lcd.take_display_disconnect(), None);
         drop(lcd);
         unsafe { libc::dlclose(lib) };
         fs::remove_dir_all(dir).unwrap();
