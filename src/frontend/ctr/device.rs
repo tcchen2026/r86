@@ -66,7 +66,7 @@ unsafe extern "C" {
     fn r86_3ds_init() -> i32;
     fn r86_3ds_error(text: *const c_char);
     fn gfxIsWide() -> bool;
-    fn r86_3ds_present(pixels: *const u16, count: usize) -> bool;
+    fn r86_3ds_present_rows(pixels: *const u16, count: usize, first: usize, end: usize) -> bool;
     fn r86_3ds_poll(input: &mut Input) -> i32;
     fn r86_3ds_keyboard(text: *mut c_char, capacity: usize, initial: *const c_char) -> bool;
 }
@@ -154,7 +154,21 @@ impl Device for Console {
         if unsafe { gfxIsWide() } { 2 } else { 1 }
     }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
-        if unsafe { r86_3ds_present(canvas.pixels.as_ptr(), canvas.pixels.len()) } {
+        self.present_rows(canvas, 0..canvas.height as usize)
+    }
+    fn present_rows(
+        &mut self,
+        canvas: &Canvas,
+        rows: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        if unsafe {
+            r86_3ds_present_rows(
+                canvas.pixels.as_ptr(),
+                canvas.pixels.len(),
+                rows.start,
+                rows.end,
+            )
+        } {
             Ok(())
         } else {
             Err("3DS top framebuffer size does not match the canvas".into())

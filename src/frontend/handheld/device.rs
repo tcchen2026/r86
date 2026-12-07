@@ -33,6 +33,14 @@ pub trait Device {
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)
     }
+    #[cfg(target_os = "horizon")]
+    fn present_rows(
+        &mut self,
+        canvas: &Canvas,
+        _rows: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        self.present(canvas)
+    }
     fn display_choices(&self) -> Vec<VmDisplay> {
         Vec::new()
     }

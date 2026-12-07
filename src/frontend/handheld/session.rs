@@ -117,6 +117,8 @@ struct Session<'a> {
     pointer: (i32, i32),
     modifiers: Modifiers,
     rgba: Vec<u8>,
+    #[cfg(target_os = "horizon")]
+    planar_frame: Option<r86::devices::vga::PlanarFrame>,
     frame: (i32, i32),
     guest: Canvas,
     overlay: Option<Stack>,
@@ -223,6 +225,8 @@ fn run_locked(
         pointer: (0, 0),
         modifiers: Modifiers::default(),
         rgba: Vec::new(),
+        #[cfg(target_os = "horizon")]
+        planar_frame: None,
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
             canvas.width,
@@ -328,6 +332,10 @@ impl Session<'_> {
             if self.machine.reset_count() != self.reset_count {
                 // A board reset drops device input; forget what we held.
                 self.reset_count = self.machine.reset_count();
+                #[cfg(target_os = "horizon")]
+                {
+                    self.planar_frame = None;
+                }
                 self.event("reset by the guest or the web console");
                 self.forget_input();
             }
@@ -484,6 +492,13 @@ impl Session<'_> {
             );
             self.event(&format!("display {mode}"));
         }
+        #[cfg(target_os = "horizon")]
+        {
+            if note.is_none() && !self.osk_shown && self.present_planar_pairs(device, info)? {
+                return Ok(());
+            }
+            self.planar_frame = None;
+        }
         let layer = device.guest_layer() && self.render_rgba();
         if layer {
             self.native_text = false;
@@ -516,6 +531,58 @@ impl Session<'_> {
         };
         let stretch = self.view == View::Stretch;
         device.present_frame(&self.rgba, self.frame, stretch, view, canvas, area)
+    }
+
+    /// The wide LCD keeps each source column and averages pairs of source rows.
+    #[cfg(target_os = "horizon")]
+    fn present_planar_pairs(
+        &mut self,
+        device: &mut dyn Device,
+        info: VgaModeInfo,
+    ) -> Result<bool, String> {
+        if self.view != View::Aspect
+            || info.bpp != 4
+            || !matches!(info.mode, RenderMode::Planar | RenderMode::Vbe)
+            || self.guest.columns() != 2 * self.guest.width
+        {
+            return Ok(false);
+        }
+        let (w, h) = (i32::from(info.width), i32::from(info.height));
+        let source = Rect { x: 0, y: 0, w, h };
+        let Some(to) = self.guest.aspect_rect(source) else {
+            return Ok(false);
+        };
+        if to.w != w || to.h * 2 != h {
+            return Ok(false);
+        }
+        if self.frame != (w, h) || self.redraw {
+            self.planar_frame = None;
+        }
+        let full = self.planar_frame.is_none();
+        self.rgba.resize(w as usize * h as usize * 4, 0);
+        let Some(rows) = self
+            .machine
+            .vga()
+            .render_changed_planar_rows(&mut self.rgba, &mut self.planar_frame)
+        else {
+            return Ok(false);
+        };
+        self.machine.clear_frame_dirty();
+        self.native_text = false;
+        if self.frame != (w, h) {
+            self.frame = (w, h);
+            self.pointer = (w / 2, h / 2);
+        }
+        if full {
+            self.guest.fill(BLACK);
+        }
+        let band = self.guest.blit_paired_rows(to, &self.rgba, rows);
+        if full {
+            device.present(&self.guest)?;
+        } else if !band.is_empty() {
+            device.present_rows(&self.guest, band)?;
+        }
+        Ok(true)
     }
 
     /// Render the guest frame into `rgba` at its own size; false if the
@@ -642,6 +709,10 @@ impl Session<'_> {
             self.guest = Canvas::with_horizontal_samples(w, h, device.horizontal_samples());
         }
         if device.display() != VmDisplay::Hdmi {
+            #[cfg(target_os = "horizon")]
+            {
+                self.planar_frame = None;
+            }
             self.render_guest();
         }
     }

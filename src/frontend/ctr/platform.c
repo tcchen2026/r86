@@ -53,14 +53,33 @@ static void shutdown_console(void) {
     gfxExit();
 }
 
-bool r86_3ds_present(const u16 *pixels, size_t count) {
+bool r86_3ds_present_rows(const u16 *pixels, size_t count, size_t first, size_t end) {
     // libctru reports the rotated framebuffer dimensions in portrait order.
+    static u16 *recent, *older;
+    static size_t last_first, last_end;
+    static u16 last_columns;
     u16 rows, columns;
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &rows, &columns);
-    if (!fb || rows != 240 || count != (size_t)columns * rows)
+    if (!fb || rows != 240 || count != (size_t)columns * rows || first > end || end > rows)
         return false;
+    if (first == end) return true;
+    size_t from = first, to = end;
+    if (columns != last_columns) recent = older = NULL;
+    if (fb != recent && fb != older) {
+        from = 0;
+        to = rows;
+    } else if (fb != recent) {
+        // This back buffer also needs the changes sent on the previous swap.
+        if (last_first < from) from = last_first;
+        if (last_end > to) to = last_end;
+    }
+    older = recent;
+    recent = fb;
+    last_columns = columns;
+    last_first = first;
+    last_end = end;
     // Write one 32-byte cache line per column from a band of 16 source rows.
-    for (unsigned y = 0; y < rows; y += 16) {
+    for (unsigned y = from & ~15u; y < to; y += 16) {
         for (unsigned x = 0; x < columns; x++) {
             u16 *dst = fb + x * rows + (rows - y - 16);
             const u16 *src = pixels + y * columns + x;
@@ -71,6 +90,10 @@ bool r86_3ds_present(const u16 *pixels, size_t count) {
     GSPGPU_FlushDataCache(fb, count * sizeof(*fb));
     gfxScreenSwapBuffers(GFX_TOP, false);
     return true;
+}
+
+bool r86_3ds_present(const u16 *pixels, size_t count) {
+    return r86_3ds_present_rows(pixels, count, 0, 240);
 }
 
 struct Input { u32 held; s16 dx, dy; };

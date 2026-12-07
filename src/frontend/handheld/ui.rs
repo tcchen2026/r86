@@ -145,8 +145,14 @@ impl Canvas {
     /// Fit in square layout coordinates, then round once at framebuffer
     /// precision. The handheld view caps enlargement at 2x.
     pub fn blit_aspect_rgba(&mut self, rgba: &[u8], stride: usize, from: Rect) {
+        if let Some(to) = self.aspect_rect(from) {
+            self.blit_samples(to, rgba, stride, from);
+        }
+    }
+
+    pub(super) fn aspect_rect(&self, from: Rect) -> Option<Rect> {
         if from.w <= 0 || from.h <= 0 || self.width <= 0 || self.height <= 0 {
-            return;
+            return None;
         }
         let (w, h) = (i64::from(from.w), i64::from(from.h));
         let (num, den) = if i64::from(self.width) * h <= i64::from(self.height) * w {
@@ -157,17 +163,12 @@ impl Canvas {
         let num = num.min(2 * den);
         let dw = ((w * i64::from(self.horizontal_samples) * num / den) as i32).max(1);
         let dh = ((h * num / den) as i32).max(1);
-        self.blit_samples(
-            Rect {
-                x: (self.columns() - dw) / 2,
-                y: (self.height - dh) / 2,
-                w: dw,
-                h: dh,
-            },
-            rgba,
-            stride,
-            from,
-        );
+        Some(Rect {
+            x: (self.columns() - dw) / 2,
+            y: (self.height - dh) / 2,
+            w: dw,
+            h: dh,
+        })
     }
 
     /// Draw a guest RGBA rectangle into a logical destination rectangle.
@@ -182,6 +183,38 @@ impl Canvas {
             stride,
             from,
         );
+    }
+
+    /// For a 1:1 column, 2:1 row fit, either source row changes the paired output.
+    #[cfg(any(target_os = "horizon", test))]
+    pub(super) fn blit_paired_rows(
+        &mut self,
+        to: Rect,
+        rgba: &[u8],
+        rows: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        if rows.is_empty() {
+            return 0..0;
+        }
+        let first = rows.start / 2;
+        let end = rows.end.div_ceil(2);
+        let band = Rect {
+            y: to.y + first as i32,
+            h: (end - first) as i32,
+            ..to
+        };
+        self.blit_samples(
+            band,
+            rgba,
+            to.w as usize,
+            Rect {
+                x: 0,
+                y: (2 * first) as i32,
+                w: to.w,
+                h: 2 * band.h,
+            },
+        );
+        band.y as usize..(band.y + band.h) as usize
     }
 
     fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
@@ -692,6 +725,31 @@ mod tests {
             &small.pixels[..10],
             &[0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn retained_paired_rows_match_full_aspect_scaling() {
+        let mut full = Canvas::with_horizontal_samples(6, 4, 2);
+        let mut retained = Canvas::with_horizontal_samples(6, 4, 2);
+        let source = Rect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+        };
+        let to = full.aspect_rect(source).unwrap();
+        let mut rgba: Vec<_> = (0..8 * 8 * 4).map(|i| (i * 31) as u8).collect();
+        full.blit_aspect_rgba(&rgba, 8, source);
+        retained.blit_paired_rows(to, &rgba, 0..8);
+        assert_eq!(retained.pixels, full.pixels);
+        for row in [1, 4, 7] {
+            rgba[row * 32..(row + 1) * 32].fill(0xac);
+            full.blit_aspect_rgba(&rgba, 8, source);
+            let band = retained.blit_paired_rows(to, &rgba, row..row + 1);
+            assert_eq!(band, row / 2..row / 2 + 1);
+            assert_eq!(retained.pixels, full.pixels);
+        }
+        assert!(retained.blit_paired_rows(to, &rgba, 3..3).is_empty());
     }
 
     #[test]

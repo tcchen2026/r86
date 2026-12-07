@@ -56,6 +56,14 @@ pub struct VgaModeInfo {
     pub stride: u32,
 }
 
+/// Scanout state associated with a local viewer's retained planar RGBA image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanarFrame {
+    info: VgaModeInfo,
+    start: usize,
+    palette: [[u8; 4]; 16],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextSnapshot {
     pub cols: u16,
@@ -1217,6 +1225,61 @@ impl PcVga {
         Some(info)
     }
 
+    /// Update a retained RGBA image and return the affected source rows.
+    /// The local viewer clears its VRAM dirty pages after consuming the update.
+    /// Pass an empty state when replacing the output image.
+    pub fn render_changed_planar_rows(
+        &self,
+        out: &mut [u8],
+        previous: &mut Option<PlanarFrame>,
+    ) -> Option<core::ops::Range<usize>> {
+        let info = self.mode_info();
+        let start = match (info.mode, info.bpp) {
+            (RenderMode::Planar, 4) => self.crtc_start_addr() as usize,
+            (RenderMode::Vbe, 4) => self.vbe_start_addr as usize,
+            _ => {
+                *previous = None;
+                return None;
+            }
+        };
+        let (w, h) = (usize::from(info.width), usize::from(info.height));
+        if w == 0 || h == 0 || out.len() < w * h * 4 {
+            *previous = None;
+            return None;
+        }
+        let frame = PlanarFrame {
+            info,
+            start,
+            palette: self.planar_palette(),
+        };
+        let rows = if previous.replace(frame) == Some(frame) {
+            let dirty = |y: &usize| {
+                // Four interleaved plane bytes supply each group of eight pixels.
+                let begin = (start + y * info.stride as usize).saturating_mul(4);
+                let end = begin.saturating_add(w.div_ceil(8) * 4).min(self.vram.len());
+                begin < end && (begin / 4096..=(end - 1) / 4096).any(|p| self.dirty_page(p))
+            };
+            let mut lines = 0..h;
+            let Some(first) = lines.find(dirty) else {
+                return Some(0..0);
+            };
+            first..lines.rfind(dirty).unwrap_or(first) + 1
+        } else {
+            0..h
+        };
+        let band = VgaModeInfo {
+            height: rows.len() as u16,
+            ..info
+        };
+        self.render_planar_colors(
+            &mut out[rows.start * w * 4..rows.end * w * 4],
+            &band,
+            start + rows.start * info.stride as usize,
+            &frame.palette,
+        );
+        Some(rows)
+    }
+
     fn attr_pas_clear(&self) -> bool {
         (self.attr_index & 0x20) == 0
     }
@@ -1578,7 +1641,21 @@ impl PcVga {
         }
     }
 
+    fn planar_palette(&self) -> [[u8; 4]; 16] {
+        core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]))
+    }
+
     fn render_planar(&self, out: &mut [u8], info: &VgaModeInfo, start: usize) {
+        self.render_planar_colors(out, info, start, &self.planar_palette());
+    }
+
+    fn render_planar_colors(
+        &self,
+        out: &mut [u8],
+        info: &VgaModeInfo,
+        start: usize,
+        palette: &[[u8; 4]; 16],
+    ) {
         // One plane byte contributes one bit to each of eight palette indices.
         const PLANE_BITS: [u32; 256] = {
             let mut table = [0; 256];
@@ -1593,8 +1670,6 @@ impl PcVga {
         if width == 0 {
             return;
         }
-        let palette: [_; 16] =
-            core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]));
         let (vram, _) = self.vram.as_chunks::<4>();
         let (pixels, _) = out[..width * info.height as usize * 4].as_chunks_mut::<4>();
         for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
@@ -2538,6 +2613,42 @@ mod tests {
     fn write_vbe(vga: &mut PcVga, index: usize, value: u16) {
         assert!(vga.io_write_u16(0x1ce, index as u16, 0));
         assert!(vga.io_write_u16(0x1cf, value, 0));
+    }
+
+    #[test]
+    fn retained_planar_rows_match_a_full_frame_after_data_palette_and_pitch_changes() {
+        let mut vga = planar_probe();
+        write_vbe(&mut vga, VBE_INDEX_XRES, 640);
+        write_vbe(&mut vga, VBE_INDEX_YRES, 480);
+        write_vbe(&mut vga, VBE_INDEX_BPP, 4);
+        write_vbe(&mut vga, VBE_INDEX_ENABLE, VBE_ENABLED);
+        let mut retained = vec![0x5a; 640 * 480 * 4];
+        let mut full = vec![0; retained.len()];
+        let mut state = None;
+        let mut check = |vga: &mut PcVga| {
+            let rows = vga
+                .render_changed_planar_rows(&mut retained, &mut state)
+                .unwrap();
+            vga.render_rgba(&mut full).unwrap();
+            assert!(retained == full);
+            vga.clear_dirty();
+            rows
+        };
+        assert_eq!(check(&mut vga), 0..480);
+        assert!(check(&mut vga).is_empty());
+        write_planes(&mut vga, 0xa0000 + 417 * 80 + 7, [0x51, 0xc3, 0x8c, 0xaa]);
+        vga.clear_frame_dirty_for(Viewer::Remote);
+        let changed = check(&mut vga);
+        assert!(changed.contains(&417) && changed.len() < 32);
+        vga.io_write_u8(0x3c8, 0, 0);
+        for value in [23, 37, 51] {
+            vga.io_write_u8(0x3c9, value, 0);
+        }
+        assert_eq!(check(&mut vga), 0..480);
+        write_vbe(&mut vga, VBE_INDEX_VIRT_WIDTH, 800);
+        assert_eq!(check(&mut vga), 0..480);
+        write_vbe(&mut vga, VBE_INDEX_Y_OFFSET, 1);
+        assert_eq!(check(&mut vga), 0..480);
     }
 
     #[test]
