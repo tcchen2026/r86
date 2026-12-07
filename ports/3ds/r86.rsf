@@ -1,11 +1,11 @@
 BasicInfo:
-  Title: r86
-  ProductCode: CTR-P-R086
+  Title: $(R86_TITLE)
+  ProductCode: $(R86_PRODUCT)
   Logo: Homebrew
 
 TitleInfo:
   Category: Application
-  UniqueId: 0xF8686
+  UniqueId: $(R86_UNIQUE_ID)
 
 Option:
   UseOnSD: true

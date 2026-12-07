@@ -48,8 +48,8 @@ pub(crate) const HOT: u8 = 16;
 // A cold Win16 entry is sampled after a shared interpreter slice. Several
 // such visits already represent substantially more execution than single steps.
 const PM16_COLD_STEPS: u64 = 128;
-/// Native blocks average a few hundred bytes, so the 4 MiB arena fills first.
-const BLOCKS: usize = 16384;
+const W2K_CLOCK_TEST: bool = cfg!(all(target_os = "horizon", feature = "3ds-w2k-clock-test"));
+const BLOCKS: usize = if W2K_CLOCK_TEST { 65_536 } else { 16_384 };
 const BLOCK_INSTRUCTIONS: usize = 32;
 const WINDOW: usize = 480;
 const TF: u32 = 1 << 8;
@@ -189,7 +189,8 @@ type Invoke = unsafe extern "C" fn(*mut Frame, usize);
 impl Engine {
     pub fn new() -> Result<Self, String> {
         // The 3DS has little memory; this is the whole translation cache.
-        Self::with_capacity(4 * 1024 * 1024)
+        let mib = if W2K_CLOCK_TEST { 32 } else { 4 };
+        Self::with_capacity(mib * 1024 * 1024)
     }
 
     pub(crate) fn with_capacity(bytes: usize) -> Result<Self, String> {

@@ -563,9 +563,11 @@ impl Vm {
             0x000c_0000,
             &read(self.vga_bios.as_deref().unwrap_or(&firmware.join(vga_bios)))?,
         )?;
-        let disk = Disk::open(&self.disk, !self.frozen)
+        let clock_test = cfg!(all(target_os = "horizon", feature = "3ds-w2k-clock-test"));
+        let frozen = self.frozen || clock_test;
+        let disk = Disk::open(&self.disk, !frozen)
             .map_err(|err| format!("Cannot open disk {}: {err}", self.disk.display()))?;
-        machine.attach_disk(if self.frozen { disk.frozen() } else { disk });
+        machine.attach_disk(if frozen { disk.frozen() } else { disk });
         if self.cdrom {
             match &self.iso {
                 Some(iso) => {
@@ -579,7 +581,9 @@ impl Vm {
             }
         }
         machine.set_jit_enabled(self.jit_enabled())?;
-        machine.use_realtime_clock()?;
+        if !clock_test {
+            machine.use_realtime_clock()?;
+        }
         machine.reset_bios();
         Ok(machine)
     }

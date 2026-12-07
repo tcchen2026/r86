@@ -49,6 +49,8 @@ fn ctr_platform() {
         .unwrap_or_else(|| devkit.join("devkitARM"));
     let sdk = devkit.join("libctru");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let test_heap =
+        env::var_os("CARGO_FEATURE_3DS_W2K_CLOCK_TEST").map(|_| "-DR86_APP_HEAP_MIB=60");
     let arch = [
         "-march=armv6k",
         "-mtune=mpcore",
@@ -62,6 +64,7 @@ fn ctr_platform() {
         println!("cargo::rerun-if-changed={source}");
         let status = Command::new(arm.join("bin/arm-none-eabi-gcc"))
             .args(arch)
+            .args(test_heap)
             .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-D__3DS__", "-I"])
             .arg(sdk.join("include"))
             .arg("-c")
@@ -107,7 +110,11 @@ fn windows_resources(version: &str) {
         .trim_start_matches('v')
         .split(['.', '-'])
         .take(3)
-        .map(|n| n.parse::<u16>().expect("R86_VERSION starts with three numbers").to_string())
+        .map(|n| {
+            n.parse::<u16>()
+                .expect("R86_VERSION starts with three numbers")
+                .to_string()
+        })
         .collect();
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("r86-win-res.o");
     let status = Command::new(&windres)

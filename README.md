@@ -34,6 +34,12 @@ set to its executable. The native title requests
 178 MiB of application memory on New 3DS and the 96 MiB mode on original 3DS.
 The default **Auto** CPU setting and the explicit **JIT** setting both accelerate
 eligible Win16 and 32-bit protected-mode code. **Interpreter** selects software interpretation.
+
+Build the Windows 2000 boot test with `ports/3ds/build.sh --cia --w2k-clock-test`.
+Its `r86-w2k-clock.cia` installs in the 32 MiB test slot. It advances device
+timers with guest instructions, uses a 32 MiB JIT arena and discards guest
+disk writes at exit. The regular build uses realtime device timers.
+
 VM definitions and managed disks live under `VMs/`, disk imports under
 `vhd/`, and CD images under `iso/`, all inside that SD folder. On the first
 library startup, an existing `micro95.img` becomes a 16 MiB Micro95 VM with a

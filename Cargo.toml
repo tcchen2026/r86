@@ -26,6 +26,8 @@ handheld-frontend = ["host", "toml/display"]
 handheld-sdl = ["handheld-frontend"]
 # Nintendo 3DS hardware for the shared handheld frontend.
 3ds-frontend = ["handheld-frontend", "mcu", "jit-arm32-pm16"]
+# Frozen Windows 2000 boot trial with instruction-paced timers on the 3DS.
+3ds-w2k-clock-test = ["3ds-frontend"]
 # The C API linked into the Mac app (apple/), built as a staticlib.
 apple = ["host", "toml/display"]
 # The Windows app (win32/, amd64 and arm64): VM library and VM windows on

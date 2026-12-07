@@ -8,7 +8,10 @@
 
 // newlib owns the stack, emulator, JIT code and metadata. libctru assigns the
 // remaining process commit to the separately addressed linear heap for guest RAM.
-u32 __ctru_heap_size = 32 << 20;
+#ifndef R86_APP_HEAP_MIB
+#define R86_APP_HEAP_MIB 32
+#endif
+u32 __ctru_heap_size = R86_APP_HEAP_MIB << 20;
 u32 __stacksize__ = 2 << 20;
 static void *sockets;
 static void shutdown_console(void);
