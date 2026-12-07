@@ -183,6 +183,7 @@ impl Running {
                         boots: 0,
                         display: None,
                         samples: Vec::new(),
+                        scanout: None,
                     })
                 })();
                 match core {
@@ -371,6 +372,7 @@ struct Core {
     /// The last display mode shown, for the run's events.
     display: Option<VgaModeInfo>,
     samples: Vec<i16>,
+    scanout: Option<r86::devices::vga::Scanout>,
 }
 
 impl Core {
@@ -408,7 +410,8 @@ impl Core {
     }
 
     fn execute(&mut self) -> Result<(), String> {
-        let mut next_frame = Instant::now();
+        let mut display_clock =
+            r86::display_clock::DisplayClock::new(Instant::now(), FRAME_INTERVAL);
         let mut second = (Instant::now(), self.machine.step_count());
         loop {
             let commands = {
@@ -478,9 +481,9 @@ impl Core {
             }
             (self.shared.pointer).store(self.machine.guest_pointer_active(), Ordering::Relaxed);
             let now = Instant::now();
-            if now >= next_frame && self.machine.vga().whole_frame_dirty() {
+            if display_clock.tick(now) && self.machine.vga().whole_frame_dirty() {
                 self.publish_frame();
-                next_frame = now + FRAME_INTERVAL;
+                display_clock.tick(Instant::now());
             }
             if now.duration_since(second.0) >= Duration::from_secs(1) {
                 let steps = self.machine.step_count();
@@ -711,16 +714,23 @@ impl Core {
         let (width, height) = (u32::from(info.width), u32::from(info.height));
         let mut frame = lock(&self.shared.frame);
         frame.rgba.resize(width as usize * height as usize * 4, 0);
-        if info.mode == RenderMode::Blank
-            || self.machine.vga().render_rgba(&mut frame.rgba).is_none()
-        {
-            frame.rgba.fill(0);
+        let rows = self
+            .machine
+            .vga()
+            .render_changed_rows(
+                &mut frame.rgba,
+                &mut self.scanout,
+                r86::devices::Viewer::Local,
+            )
+            .expect("sized RGBA buffer");
+        self.machine.clear_frame_dirty();
+        if rows.is_empty() && frame.width == width && frame.height == height {
+            return;
         }
         frame.width = width;
         frame.height = height;
         frame.serial += 1;
         drop(frame);
-        self.machine.clear_frame_dirty();
     }
 
     fn publish_state(&self, state: State, ips: u64) {

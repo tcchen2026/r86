@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// A machine's screen; opening it starts the machine. With the guest's r86
@@ -62,14 +63,12 @@ struct WatchScreen: View {
         }
         .onAppear(perform: start)
         .task(id: id) {
-            // The newest frame, 20 times a second. The library's poll takes
-            // frames too, so compare against the session's latest image.
-            while !Task.isCancelled {
+            let ticks = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
+            for await _ in ticks.values {
                 if let session = library.session(id) {
                     _ = session.newImage()
                     if let latest = session.image, latest !== image { image = latest }
                 }
-                try? await Task.sleep(for: .milliseconds(50))
             }
         }
     }

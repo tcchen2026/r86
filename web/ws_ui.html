@@ -500,16 +500,18 @@ function online(id, hello) {
   decoder = new TextDecoder();
   note(`connected, step ${hello.step}`);
   setUi(true);
-  loop(id, 100, pollFrame);
+  loop(id, 50, pollFrame);
   loop(id, 250, pollLogs);
   loop(id, 1000, pollStatus);
 }
 
 async function loop(id, interval, fn) {
+  let next = performance.now();
   while (id === session) {
-    const start = performance.now();
     try { await fn(); } catch (e) { if (id === session) note(e.message, true); }
-    await sleep(Math.max(0, interval - (performance.now() - start)));
+    const now = performance.now();
+    next += (Math.floor(Math.max(0, now - next) / interval) + 1) * interval;
+    while (id === session && performance.now() < next) await sleep(next - performance.now());
   }
 }
 
@@ -517,7 +519,7 @@ async function loop(id, interval, fn) {
 let frameGen, serialNext = 0, eventNext = 0, decoder = new TextDecoder();
 let running = false, lastStep = null, lastTime = 0;
 
-// At most 10 frames per second; once a second while paused, and none while
+// At most 20 frames per second; once a second while paused, and none while
 // the VM is off and its screen is hidden.
 let framePolled = 0;
 async function pollFrame() {

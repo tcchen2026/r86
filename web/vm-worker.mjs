@@ -127,7 +127,8 @@ self.onmessage = ({data}) => {
     }
 };
 
-async function run({base, canvas}) {
+async function run({base, canvas, displayHz}) {
+    const framePeriod = 1000 / (displayHz === 60 ? 60 : 20);
     const context = canvas.getContext("2d", {alpha: false});
     if (!context) throw new Error("OffscreenCanvas 2D is unavailable");
     const [config, core, bios, vga] = await Promise.all([
@@ -158,7 +159,7 @@ async function run({base, canvas}) {
         const timer = setTimeout(done, ms);
         wake = done;
     });
-    let paused = false, width = 0, height = 0, nextFrame = 0;
+    let paused = false, width = 0, height = 0, frameSlot = -1;
     let lastReport = performance.now(), lastSteps = 0;
     let lastYield = lastReport;
     const report = () => {
@@ -199,20 +200,22 @@ async function run({base, canvas}) {
                 return;
             }
             const now = performance.now();
-            if (now >= nextFrame) {
-                nextFrame = now + 1000 / 30;
-                const frame = pc.frame();
+            const slot = Math.floor(now / framePeriod);
+            if (slot !== frameSlot) {
+                frameSlot = slot;
+                const frame = pc.frame(true);
                 if (frame) {
                     if (width !== frame.width || height !== frame.height) {
                         canvas.width = width = frame.width;
                         canvas.height = height = frame.height;
                     }
-                    context.putImageData(new ImageData(new Uint8ClampedArray(frame.pixels.buffer), width, height), 0, 0);
+                    context.putImageData(new ImageData(new Uint8ClampedArray(frame.pixels.buffer), width, frame.rows), 0, frame.first);
+                    frameSlot = Math.floor(performance.now() / framePeriod);
                 }
             }
             if (now - lastReport >= 500) report();
             const wait = Math.min(500 - (performance.now() - lastReport),
-                paused ? 500 : status === 1 ? pc.exports.r86_halted_wait_ms(pc.handle) : 0);
+                paused ? 500 : status === 1 ? Math.min(framePeriod, pc.exports.r86_halted_wait_ms(pc.handle)) : 0);
             if (!commands.length && wait > 0) {
                 await sleep(wait);
                 lastYield = performance.now();

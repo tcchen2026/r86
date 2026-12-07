@@ -31,7 +31,7 @@ final class WebEngine: NSObject, WKNavigationDelegate {
         view.scrollView.bounces = false
         view.scrollView.contentInsetAdjustmentBehavior = .never
         park()
-        view.load(URLRequest(url: url))
+        view.load(URLRequest(url: url.appending(queryItems: [URLQueryItem(name: "display", value: "apple")])))
     }
 
     /// Linear filtering when the guest screen is scaled.

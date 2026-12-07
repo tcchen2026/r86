@@ -61,7 +61,8 @@ socket.onopen = async () => {
             stop();
         };
         worker.onmessageerror = () => { send("error Invalid Worker message"); stop(); };
-        worker.postMessage({base: base.href, canvas}, [canvas]);
+        const displayHz = new URL(location.href).searchParams.get("display") === "apple" ? 60 : 20;
+        worker.postMessage({base: base.href, canvas, displayHz}, [canvas]);
     } catch (error) {
         send(`probe 0 ${reason(error)}`);
         stop();

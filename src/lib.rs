@@ -42,6 +42,9 @@ pub mod devices;
 #[cfg(feature = "machine")]
 pub mod disk;
 #[cfg(feature = "host")]
+#[path = "frontend/display_clock.rs"]
+pub mod display_clock;
+#[cfg(feature = "host")]
 #[path = "frontend/dos_disk.rs"]
 pub mod dos_disk;
 #[cfg(feature = "host")]

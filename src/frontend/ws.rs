@@ -358,16 +358,27 @@ pub fn encode_rgba_frame(
     pixels: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + pixels.len());
-    out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
-    out.extend_from_slice(&FRAME_VERSION.to_le_bytes());
-    out.extend_from_slice(&FRAME_TYPE_RGBA.to_le_bytes());
-    out.extend_from_slice(&step.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&stride.to_le_bytes());
-    out.extend_from_slice(&PIXEL_FORMAT_RGBA.to_le_bytes());
+    out.extend_from_slice(&rgba_frame_header(step, width, height, stride));
     out.extend_from_slice(pixels);
     out
+}
+
+pub fn rgba_frame_header(
+    step: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> [u8; FRAME_HEADER_LEN] {
+    let mut bytes = [0; FRAME_HEADER_LEN];
+    bytes[..4].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
+    bytes[4..6].copy_from_slice(&FRAME_VERSION.to_le_bytes());
+    bytes[6..8].copy_from_slice(&FRAME_TYPE_RGBA.to_le_bytes());
+    bytes[8..16].copy_from_slice(&step.to_le_bytes());
+    bytes[16..20].copy_from_slice(&width.to_le_bytes());
+    bytes[20..24].copy_from_slice(&height.to_le_bytes());
+    bytes[24..28].copy_from_slice(&stride.to_le_bytes());
+    bytes[28..].copy_from_slice(&PIXEL_FORMAT_RGBA.to_le_bytes());
+    bytes
 }
 
 pub fn frame_hash_hex(width: u32, height: u32, format: u32, pixels: &[u8]) -> String {

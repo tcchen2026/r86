@@ -39,7 +39,6 @@ const SLICE_STEPS: u64 = if cfg!(target_os = "horizon") {
 } else {
     200_000
 };
-const FRAME_INTERVAL: Duration = Duration::from_millis(40);
 const TOAST: Duration = Duration::from_secs(4);
 /// The shared VGA BIOS offers twice the CardputerZero panel size, 640x340,
 /// at 16 bpp (1A0h) and 32 bpp (1A3h).
@@ -117,8 +116,8 @@ struct Session<'a> {
     pointer: (i32, i32),
     modifiers: Modifiers,
     rgba: Vec<u8>,
-    #[cfg(target_os = "horizon")]
-    planar_frame: Option<r86::devices::vga::PlanarFrame>,
+    scanout: Option<r86::devices::vga::Scanout>,
+    guest_layout: Option<(Rect, Rect)>,
     frame: (i32, i32),
     guest: Canvas,
     overlay: Option<Stack>,
@@ -225,8 +224,8 @@ fn run_locked(
         pointer: (0, 0),
         modifiers: Modifiers::default(),
         rgba: Vec::new(),
-        #[cfg(target_os = "horizon")]
-        planar_frame: None,
+        scanout: None,
+        guest_layout: None,
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
             canvas.width,
@@ -253,6 +252,8 @@ fn run_locked(
         session.notify(&format!("{}: r86 menu", device.menu_keys()));
     }
     let result = session.run(device, canvas);
+    #[cfg(target_os = "horizon")]
+    super::ctr::release_guest_video();
     run_log::poll(&session.machine);
     let display_closed = device.set_display(VmDisplay::Lcd, &session.vm.name);
     let flushed = session.machine.flush_disks();
@@ -272,8 +273,8 @@ fn run_locked(
 impl Session<'_> {
     fn run(&mut self, device: &mut dyn Device, canvas: &mut Canvas) -> Result<End, String> {
         let mut events = Vec::new();
-        let mut next_frame = Instant::now();
         let started = Instant::now();
+        let mut last_frame = device.guest_frame_slot(Duration::ZERO);
         #[cfg(target_os = "horizon")]
         let mut progress = super::ctr::VmProgress::new(self.machine.step_count());
         loop {
@@ -334,7 +335,7 @@ impl Session<'_> {
                 self.reset_count = self.machine.reset_count();
                 #[cfg(target_os = "horizon")]
                 {
-                    self.planar_frame = None;
+                    self.scanout = None;
                 }
                 self.event("reset by the guest or the web console");
                 self.forget_input();
@@ -348,7 +349,7 @@ impl Session<'_> {
                     }
                     overlay.draw(canvas, self.ctx);
                     if let Some((text, _)) = &self.toast {
-                        draw_toast(canvas, text, canvas.height);
+                        draw_toast(canvas, text, canvas.height, |_, _| {});
                     }
                     if device.display() == VmDisplay::Term512 {
                         let guest = (!self.machine.powered_off()).then_some(&self.guest);
@@ -401,18 +402,19 @@ impl Session<'_> {
                 self.redraw = true;
             }
             self.blink_phase = phase;
-            if now >= next_frame && (self.redraw || self.machine.vga().whole_frame_dirty()) {
-                let note = self.toast.as_ref().map(|(text, _)| text.clone());
-                self.show_frame(device, canvas, note.as_deref())?;
-                self.redraw = false;
-                next_frame = now + FRAME_INTERVAL;
+            let slot = device.guest_frame_slot(now.duration_since(started));
+            if slot != last_frame {
+                last_frame = slot;
+                if self.redraw || self.machine.vga().whole_frame_dirty() {
+                    let note = self.toast.as_ref().map(|(text, _)| text.clone());
+                    self.show_frame(device, canvas, note.as_deref())?;
+                    self.redraw = false;
+                    // A slow drawing pass may have crossed more display slots.
+                    last_frame = device.guest_frame_slot(started.elapsed());
+                }
             }
             if let Some(idle) = idle {
-                let until_frame = next_frame.saturating_duration_since(now);
-                device.wait(
-                    idle.min(until_frame.max(Duration::from_millis(1)))
-                        .as_millis() as i32,
-                );
+                device.wait(idle.min(Duration::from_millis(16)).as_millis() as i32);
             }
         }
     }
@@ -439,7 +441,7 @@ impl Session<'_> {
         if off {
             draw_remote_off(canvas, &self.vm.name, &remote.url(), state.1);
             if let Some((text, _)) = &self.toast {
-                draw_toast(canvas, text, canvas.height);
+                draw_toast(canvas, text, canvas.height, |_, _| {});
             }
             device.present_vm(canvas, None)?;
         } else {
@@ -494,24 +496,36 @@ impl Session<'_> {
         }
         #[cfg(target_os = "horizon")]
         {
-            if note.is_none() && !self.osk_shown && self.present_planar_pairs(device, info)? {
-                return Ok(());
+            let native_text = info.mode == RenderMode::Text
+                && self.view != View::Integer
+                && text80::fits(&self.machine.vga().text_snapshot(), &self.guest);
+            if info.mode != RenderMode::Blank && info.width != 0 && info.height != 0 && !native_text
+            {
+                return self.present_gpu_guest(canvas, info, note);
             }
-            self.planar_frame = None;
+            self.scanout = None;
         }
-        let layer = device.guest_layer() && self.render_rgba();
+        let layer = device.guest_layer() && self.render_rgba(info).is_some();
         if layer {
+            self.guest_layout = None;
             self.native_text = false;
         } else {
-            self.render_guest();
+            let rows = self.render_guest();
+            if note.is_none() && !self.osk_shown && device.guest_notice().is_none() {
+                return if rows.is_empty() {
+                    Ok(())
+                } else {
+                    device.present_guest_rows(&self.guest, rows)
+                };
+            }
             let background = device.guest_notice().unwrap_or(&self.guest);
             canvas.pixels.copy_from_slice(&background.pixels);
         }
         // The keyboard sits at the bottom and a note just above it; on a
         // guest layer only that strip of the canvas is shown.
-        let osk = self.osk_shown.then(|| self.osk.draw(canvas));
+        let osk = self.osk_shown.then(|| self.osk.draw(canvas, |_, _| {}));
         let bottom = osk.map_or(canvas.height, |area| area.y);
-        let toast = note.map(|text| draw_toast(canvas, text, bottom));
+        let toast = note.map(|text| draw_toast(canvas, text, bottom, |_, _| {}));
         if !layer {
             return device.present_vm(canvas, Some(&self.guest));
         }
@@ -533,74 +547,84 @@ impl Session<'_> {
         device.present_frame(&self.rgba, self.frame, stretch, view, canvas, area)
     }
 
-    /// The wide LCD keeps each source column and averages pairs of source rows.
     #[cfg(target_os = "horizon")]
-    fn present_planar_pairs(
+    fn present_gpu_guest(
         &mut self,
-        device: &mut dyn Device,
+        canvas: &mut Canvas,
         info: VgaModeInfo,
-    ) -> Result<bool, String> {
-        if self.view != View::Aspect
-            || info.bpp != 4
-            || !matches!(info.mode, RenderMode::Planar | RenderMode::Vbe)
-            || self.guest.columns() != 2 * self.guest.width
-        {
-            return Ok(false);
-        }
+        note: Option<&str>,
+    ) -> Result<(), String> {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
-        let source = Rect { x: 0, y: 0, w, h };
-        let Some(to) = self.guest.aspect_rect(source) else {
-            return Ok(false);
-        };
-        if to.w != w || to.h * 2 != h {
-            return Ok(false);
-        }
-        if self.frame != (w, h) || self.redraw {
-            self.planar_frame = None;
-        }
-        let full = self.planar_frame.is_none();
-        self.rgba.resize(w as usize * h as usize * 4, 0);
-        let Some(rows) = self
-            .machine
-            .vga()
-            .render_changed_planar_rows(&mut self.rgba, &mut self.planar_frame)
-        else {
-            return Ok(false);
-        };
-        self.machine.clear_frame_dirty();
+        self.guest_layout = None;
         self.native_text = false;
-        if self.frame != (w, h) {
-            self.frame = (w, h);
-            self.pointer = (w / 2, h / 2);
+        let rows = self.render_rgba(info).ok_or("Invalid 3DS guest scanout")?;
+        if rows.is_empty() && !self.redraw {
+            return Ok(());
         }
-        if full {
-            self.guest.fill(BLACK);
+        let (src, dst) = self.guest_rects(w, h, info.mode == RenderMode::Text);
+        let backdrop = |c: &mut Canvas, area: Rect| {
+            c.rect(area, BLACK);
+            let first = area.y.max(dst.y).max(0);
+            let end = (area.y + area.h).min(dst.y + dst.h).min(c.height);
+            c.blit_nearest(dst, &self.rgba, w as usize, src, first..end);
+        };
+        let keyboard = self.osk_shown.then(|| self.osk.draw(canvas, backdrop));
+        let bottom = keyboard.map_or(canvas.height, |r| r.y);
+        let toast = note.map(|text| draw_toast(canvas, text, bottom, backdrop));
+        let mut overlays = [Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        }; 2];
+        let mut count = 0;
+        for r in [keyboard, toast].into_iter().flatten() {
+            let left = r.x.clamp(0, canvas.width);
+            let right = (r.x + r.w).clamp(left, canvas.width);
+            let top = r.y.clamp(0, canvas.height);
+            let end = (r.y + r.h).clamp(top, canvas.height);
+            let samples = canvas.columns() / canvas.width;
+            overlays[count] = Rect {
+                x: left * samples,
+                y: top,
+                w: (right - left) * samples,
+                h: end - top,
+            };
+            count += 1;
         }
-        let band = self.guest.blit_paired_rows(to, &self.rgba, rows);
-        if full {
-            device.present(&self.guest)?;
-        } else if !band.is_empty() {
-            device.present_rows(&self.guest, band)?;
-        }
-        Ok(true)
+        super::ctr::present_guest(
+            &self.rgba,
+            (w, h),
+            rows,
+            src,
+            dst,
+            canvas,
+            &overlays[..count],
+        )
     }
 
-    /// Render the guest frame into `rgba` at its own size; false if the
-    /// screen is blank.
-    fn render_rgba(&mut self) -> bool {
-        let info = self.machine.vga().mode_info();
+    /// Decode VGA damage into the retained native-resolution image.
+    fn render_rgba(&mut self, info: VgaModeInfo) -> Option<std::ops::Range<usize>> {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
-        self.rgba.resize((w * h * 4) as usize, 0);
-        let rendered = self.machine.vga().render_rgba(&mut self.rgba).is_some();
+        self.rgba.resize(w as usize * h as usize * 4, 0);
+        let rows = self.machine.vga().render_changed_rows(
+            &mut self.rgba,
+            &mut self.scanout,
+            r86::devices::Viewer::Local,
+        );
         self.machine.clear_frame_dirty();
         if self.frame != (w, h) {
             self.frame = (w, h);
             self.pointer = (w / 2, h / 2);
         }
-        rendered && w != 0 && h != 0 && info.mode != RenderMode::Blank
+        if w == 0 || h == 0 || info.mode == RenderMode::Blank {
+            None
+        } else {
+            rows
+        }
     }
 
-    fn render_guest(&mut self) {
+    fn render_guest(&mut self) -> std::ops::Range<usize> {
         let info = self.machine.vga().mode_info();
         // Native 80-column text fills the panel; integer scale shows the
         // 720x400 text 1:1 around the cursor instead.
@@ -621,48 +645,63 @@ impl Session<'_> {
                 );
                 self.machine.clear_frame_dirty();
                 self.native_text = true;
-                return;
+                self.guest_layout = None;
+                self.scanout = None;
+                return 0..self.guest.height as usize;
             }
         }
         self.native_text = false;
-        let shown = self.render_rgba();
-        let (w, h) = self.frame;
-        // Frames no wider than the panel are centred; wider ones follow the
-        // text cursor or the pointer. Text follows the cursor down too, while
-        // graphics show the chosen crop.
-        let follow = self.view == View::Integer && w > self.guest.width;
-        let text = info.mode == RenderMode::Text;
-        let focus = if follow {
-            self.focus(w, h)
-        } else {
-            (w / 2, h / 2)
+        let Some(mut rows) = self.render_rgba(info) else {
+            self.guest.fill(BLACK);
+            self.guest_layout = None;
+            return 0..self.guest.height as usize;
         };
-        let c = &mut self.guest;
-        c.fill(BLACK);
-        if !shown {
-            return;
+        // On Horizon a CPU menu preview consumed the VGA damage without uploading it.
+        #[cfg(target_os = "horizon")]
+        {
+            self.scanout = None;
         }
+        let (w, h) = self.frame;
+        let (from, to) = self.guest_rects(w, h, info.mode == RenderMode::Text);
+        let full = self.guest_layout.replace((from, to)) != Some((from, to)) || self.redraw;
+        if full {
+            self.guest.fill(BLACK);
+            rows = 0..h as usize;
+        }
+        let band = self.guest.blit_rows(to, &self.rgba, w as usize, from, rows);
+        if full {
+            0..self.guest.height as usize
+        } else {
+            band
+        }
+    }
+
+    /// Source pixels and destination LCD samples for both CPU and GPU presentation.
+    fn guest_rects(&self, w: i32, h: i32, text: bool) -> (Rect, Rect) {
+        let c = &self.guest;
         let whole = Rect { x: 0, y: 0, w, h };
         match self.view {
-            View::Stretch => c.blit_rgba(
+            View::Stretch => (
+                whole,
                 Rect {
                     x: 0,
                     y: 0,
-                    w: c.width,
+                    w: c.columns(),
                     h: c.height,
                 },
-                &self.rgba,
-                w as usize,
-                whole,
             ),
-            View::Aspect => c.blit_aspect_rgba(&self.rgba, w as usize, whole),
+            View::Aspect => (whole, c.aspect_rect(whole).expect("visible guest frame")),
             View::Integer => {
                 let k = if w <= c.width {
                     (c.width / w).min(c.height / h).max(1)
                 } else {
                     1
                 };
-                let (fx, fy) = focus;
+                let (fx, fy) = if w > c.width {
+                    self.focus(w, h)
+                } else {
+                    (w / 2, h / 2)
+                };
                 let (vw, vh) = ((c.width / k).min(w), (c.height / k).min(h));
                 let y = match self.crop {
                     _ if text => (fy - vh / 2).clamp(0, h - vh),
@@ -670,19 +709,21 @@ impl Session<'_> {
                     Crop::Middle => (h - vh) / 2,
                     Crop::Lower => h - vh,
                 };
-                let from = Rect {
-                    x: (fx - vw / 2).clamp(0, w - vw),
-                    y,
-                    w: vw,
-                    h: vh,
-                };
-                let to = Rect {
-                    x: (c.width - vw * k) / 2,
-                    y: (c.height - vh * k) / 2,
-                    w: vw * k,
-                    h: vh * k,
-                };
-                c.blit_rgba(to, &self.rgba, w as usize, from);
+                let samples = c.columns() / c.width;
+                (
+                    Rect {
+                        x: (fx - vw / 2).clamp(0, w - vw),
+                        y,
+                        w: vw,
+                        h: vh,
+                    },
+                    Rect {
+                        x: ((c.width - vw * k) / 2) * samples,
+                        y: (c.height - vh * k) / 2,
+                        w: vw * k * samples,
+                        h: vh * k,
+                    },
+                )
             }
         }
     }
@@ -711,7 +752,7 @@ impl Session<'_> {
         if device.display() != VmDisplay::Hdmi {
             #[cfg(target_os = "horizon")]
             {
-                self.planar_frame = None;
+                self.scanout = None;
             }
             self.render_guest();
         }
@@ -1131,7 +1172,12 @@ fn draw_remote_off(c: &mut Canvas, name: &str, url: &str, clients: usize) {
 }
 
 /// A note across the canvas, ending at `bottom`; returns its area.
-fn draw_toast(c: &mut Canvas, text: &str, bottom: i32) -> Rect {
+fn draw_toast(
+    c: &mut Canvas,
+    text: &str,
+    bottom: i32,
+    backdrop: impl FnOnce(&mut Canvas, Rect),
+) -> Rect {
     let columns = (c.width / 8 - 2) as usize;
     let lines = ui::wrap(text, columns);
     let h = lines.len() as i32 * 10 + 6;
@@ -1141,6 +1187,7 @@ fn draw_toast(c: &mut Canvas, text: &str, bottom: i32) -> Rect {
         w: c.width,
         h,
     };
+    backdrop(c, area);
     c.dim(area);
     c.dim(area);
     for (i, line) in lines.iter().enumerate() {

@@ -148,7 +148,8 @@ pub fn run(
     let mut taps = VecDeque::new();
     let mut reset_count = machine.reset_count();
     let mut screen = Screen::default();
-    let mut next_frame = Instant::now();
+    let mut display_clock =
+        r86::display_clock::DisplayClock::new(Instant::now(), Duration::from_millis(16));
     let mut size = (0, 0);
     while machine.step_count() < deadline {
         if machine.reset_count() != reset_count {
@@ -219,7 +220,7 @@ pub fn run(
                 }
             }
         }
-        if Instant::now() >= next_frame {
+        if display_clock.tick(Instant::now()) {
             let new_size = terminal.size();
             if new_size != size {
                 screen = Screen::default();
@@ -231,7 +232,7 @@ pub fn run(
                 write_output(&screen.render(mode, &text, size))?;
                 machine.clear_frame_dirty();
             }
-            next_frame = Instant::now() + Duration::from_millis(16);
+            display_clock.tick(Instant::now());
         }
         if machine.powered_off() {
             std::thread::sleep(Duration::from_millis(16));

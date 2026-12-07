@@ -14,9 +14,9 @@ unsafe extern "C" {
     fn linearSpaceFree() -> u32;
 }
 
-/// Leave linear space for the two LCDs and audio buffers across mode changes.
+/// Reserve six MiB for a tiled 1920×1600 RGB565 guest texture and two for display and audio.
 pub fn guest_limit_mib() -> u32 {
-    ((unsafe { linearSpaceFree() } >> 20).saturating_sub(2)) & !3
+    ((unsafe { linearSpaceFree() } >> 20).saturating_sub(8)) & !3
 }
 
 /// File-backed guest disk traffic on the calling emulator thread.

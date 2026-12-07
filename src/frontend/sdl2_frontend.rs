@@ -43,6 +43,8 @@ pub fn run(
         tex_width: 0,
         tex_height: 0,
         pixels: Vec::new(),
+        scanout: None,
+        exposed: true,
     };
     set_mouse_grab(
         machine,
@@ -53,9 +55,7 @@ pub fn run(
     );
 
     let mut texture = None;
-    let mut last_present = Instant::now()
-        .checked_sub(FRAME_INTERVAL)
-        .unwrap_or_else(Instant::now);
+    let mut display_clock = r86::display_clock::DisplayClock::new(Instant::now(), FRAME_INTERVAL);
     render(
         machine,
         &mut canvas,
@@ -133,7 +133,7 @@ pub fn run(
         }
 
         let now = Instant::now();
-        if now.duration_since(last_present) >= FRAME_INTERVAL {
+        if display_clock.tick(now) {
             render(
                 machine,
                 &mut canvas,
@@ -141,7 +141,7 @@ pub fn run(
                 &mut texture,
                 &mut frontend,
             )?;
-            last_present = now;
+            display_clock.tick(Instant::now());
         }
         if machine.powered_off() {
             // Keep the final screen and host event handling without repeatedly
@@ -191,11 +191,15 @@ fn render<'a>(
     texture: &mut Option<sdl2::render::Texture<'a>>,
     frontend: &mut FrontendState,
 ) -> Result<(), String> {
-    if texture.is_none() || machine.vga().whole_frame_dirty() {
-        update_texture(machine, canvas, texture_creator, texture, frontend)?;
+    let changed = if texture.is_none() || machine.vga().whole_frame_dirty() {
+        update_texture(machine, canvas, texture_creator, texture, frontend)?
+    } else {
+        false
+    };
+    if !changed && !frontend.exposed {
+        return Ok(());
     }
-    // Present the cached texture even when the guest is idle. SDL invalidates
-    // the backbuffer after presenting, and the window may have been exposed.
+    frontend.exposed = false;
     canvas.clear();
     canvas
         .copy(texture.as_ref().unwrap(), None, None)
@@ -210,7 +214,7 @@ fn update_texture<'a>(
     texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     texture: &mut Option<sdl2::render::Texture<'a>>,
     frontend: &mut FrontendState,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let info = machine.vga().mode_info();
     let width = u32::from(info.width);
     let height = u32::from(info.height);
@@ -222,12 +226,19 @@ fn update_texture<'a>(
     if frontend.pixels.len() != len {
         frontend.pixels.resize(len, 0);
     }
-    machine
-        .vga()
-        .render_rgba(&mut frontend.pixels)
-        .ok_or_else(|| "VGA renderer rejected the SDL2 frame buffer".to_string())?;
-
     let dimensions_changed = frontend.tex_width != width || frontend.tex_height != height;
+    if texture.is_none() || dimensions_changed {
+        frontend.scanout = None;
+    }
+    let rows = machine
+        .vga()
+        .render_changed_rows(
+            &mut frontend.pixels,
+            &mut frontend.scanout,
+            r86::devices::Viewer::Local,
+        )
+        .ok_or("Invalid SDL2 scanout")?;
+    machine.clear_frame_dirty();
     if texture.is_none() || dimensions_changed {
         *texture = Some(
             texture_creator
@@ -252,11 +263,19 @@ fn update_texture<'a>(
     let texture = texture
         .as_mut()
         .ok_or_else(|| "SDL2 texture was not initialized".to_string())?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let pitch = width as usize * 4;
+    let rect = sdl2::rect::Rect::new(0, rows.start as i32, width, rows.len() as u32);
     texture
-        .update(None, &frontend.pixels, width as usize * 4)
+        .update(
+            rect,
+            &frontend.pixels[rows.start * pitch..rows.end * pitch],
+            pitch,
+        )
         .map_err(|err| format!("failed to update SDL2 texture: {err}"))?;
-    machine.clear_frame_dirty();
-    Ok(())
+    Ok(true)
 }
 
 fn handle_event(
@@ -278,6 +297,14 @@ fn handle_event(
             release_input(machine, frontend);
             return Ok(true);
         }
+        Event::Window {
+            win_event:
+                WindowEvent::Exposed
+                | WindowEvent::Shown
+                | WindowEvent::Restored
+                | WindowEvent::SizeChanged(_, _),
+            ..
+        } => frontend.exposed = true,
         Event::Window {
             win_event: WindowEvent::FocusLost | WindowEvent::Hidden | WindowEvent::Minimized,
             ..
@@ -542,6 +569,8 @@ struct FrontendState {
     tex_width: u32,
     tex_height: u32,
     pixels: Vec<u8>,
+    scanout: Option<r86::devices::vga::Scanout>,
+    exposed: bool,
 }
 
 #[cfg(test)]
@@ -601,6 +630,8 @@ mod tests {
                     tex_width: 0,
                     tex_height: 0,
                     pixels: Vec::new(),
+                    scanout: None,
+                    exposed: true,
                 },
                 events,
                 pump,

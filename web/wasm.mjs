@@ -147,12 +147,16 @@ export class WasmPc {
         const ptr = this.exports.r86_text(this.handle, kind);
         return this.decode(ptr, this.exports.r86_text_len(this.handle));
     }
-    frame() {
+    frame(changedRowsOnly = false) {
         this.idle();
         const ptr = this.exports.r86_frame(this.handle);
         if (!ptr) return null;
         const dimensions = this.exports.r86_dimensions(this.handle);
         const width = dimensions & 65535, height = dimensions >>> 16;
-        return {width, height, pixels: this.view(ptr, width * height * 4).slice()};
+        const rows = this.exports.r86_changed_rows(this.handle);
+        const first = changedRowsOnly ? rows & 65535 : 0;
+        const end = changedRowsOnly ? rows >>> 16 : height;
+        return {width, height, first, rows: end - first,
+            pixels: this.view(ptr + first * width * 4, (end - first) * width * 4).slice()};
     }
 }

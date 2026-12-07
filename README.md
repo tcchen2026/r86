@@ -58,8 +58,8 @@ can be selected per VM in Settings.
 
 The top screen uses 800×240 2D mode on supported models. The original 2DS
 uses 400×240. Both use a 400:240 display aspect ratio. In **keep aspect**,
-a 640×480 desktop is centered in 640×240 wide-mode samples. Each pair of
-guest rows is averaged while all 640 columns remain distinct.
+a 640×480 desktop is centered in 640×240 wide-mode samples. The PICA200 GPU uses nearest-neighbor scaling, retains all 640 columns and
+rotates the image for the top LCD.
 In 80×25 text mode, the wide display uses native 8×8 VGA glyphs in cells
 10 samples wide and 9 or 10 rows tall. Integer zoom uses the guest raster.
 
@@ -68,6 +68,18 @@ for Enter/Back, **X/Y** for Tab/Space and **START** for the VM menu. The Circle
 Pad and touchscreen move the mouse. **R/L** click left/right, **ZL/ZR** send
 Ctrl/Alt, and **SELECT** opens the guest keyboard. Guest sound uses NDSP when
 the console's DSP firmware is available.
+
+## Display refresh
+
+The emulator schedules presentation independently of guest VGA writes. VRAM
+writes mark dirty pages. At the next display tick the VGA device maps them to
+visible rows. Palette, scroll and mode changes can invalidate the whole image.
+Each viewer consumes its own damage. Missed refresh slots coalesce and input,
+audio and guest timers continue between frames.
+
+The 3DS uses every third top-screen vblank and the CardputerZero uses a 20 Hz
+timer. Apple apps target 60 Hz. Browser displays target 20 Hz, including the
+remote console. An explicit debugger screenshot captures the current guest image.
 
 ## Why it's fast
 

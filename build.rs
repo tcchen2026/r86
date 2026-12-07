@@ -58,7 +58,38 @@ fn ctr_platform() {
         "-mfpu=vfp",
         "-mtp=soft",
     ];
-    for name in ["platform", "tls"] {
+    println!("cargo::rerun-if-changed=src/frontend/ctr/video.v.pica");
+    let shader = Command::new(devkit.join("tools/bin/picasso"))
+        .arg("-o")
+        .arg(out.join("ctr_video.shbin"))
+        .arg("src/frontend/ctr/video.v.pica")
+        .status()
+        .expect("run picasso");
+    assert!(shader.success(), "assemble the 3DS vertex shader");
+    let shader_object = Command::new(arm.join("bin/arm-none-eabi-objcopy"))
+        .current_dir(&out)
+        .args([
+            "-I",
+            "binary",
+            "-O",
+            "elf32-littlearm",
+            "-B",
+            "arm",
+            "--set-section-alignment",
+            ".data=4",
+            "--rename-section",
+            ".data=.rodata,alloc,load,readonly,data,contents",
+            "ctr_video.shbin",
+            "ctr-shader.o",
+        ])
+        .status()
+        .expect("embed the 3DS vertex shader");
+    assert!(shader_object.success());
+    println!(
+        "cargo::rustc-link-arg-bin=r86-handheld={}",
+        out.join("ctr-shader.o").display()
+    );
+    for name in ["platform", "tls", "video"] {
         let source = format!("src/frontend/ctr/{name}.c");
         let object = out.join(format!("ctr-{name}.o"));
         println!("cargo::rerun-if-changed={source}");
@@ -89,7 +120,7 @@ fn ctr_platform() {
         "cargo::rustc-link-arg-bin=r86-handheld=-L{}",
         sdk.join("lib").display()
     );
-    for lib in ["ctru", "m"] {
+    for lib in ["citro3d", "ctru", "m"] {
         println!("cargo::rustc-link-arg-bin=r86-handheld=-l{lib}");
     }
 }

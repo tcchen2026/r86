@@ -24,6 +24,10 @@ impl VmDisplay {
 /// Screen and keyboard of the handheld (or of a desktop window imitating it).
 pub trait Device {
     fn size(&self) -> (i32, i32);
+    /// Successive presentation slots. Several guest writes can occupy one slot.
+    fn guest_frame_slot(&mut self, elapsed: std::time::Duration) -> u64 {
+        (elapsed.as_millis() / 40) as u64
+    }
     /// Framebuffer samples across one square layout pixel.
     fn horizontal_samples(&self) -> i32 {
         1
@@ -33,13 +37,12 @@ pub trait Device {
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)
     }
-    #[cfg(target_os = "horizon")]
-    fn present_rows(
+    fn present_guest_rows(
         &mut self,
-        canvas: &Canvas,
+        guest: &Canvas,
         _rows: std::ops::Range<usize>,
     ) -> Result<(), String> {
-        self.present(canvas)
+        self.present_vm(guest, Some(guest))
     }
     fn display_choices(&self) -> Vec<VmDisplay> {
         Vec::new()

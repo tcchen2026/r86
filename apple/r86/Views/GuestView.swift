@@ -80,6 +80,7 @@ final class GuestNSView: NSView {
         resignObserver = nil
         guard let window else { return }
         let link = displayLink(target: self, selector: #selector(step(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         self.link = link
         window.acceptsMouseMovedEvents = true

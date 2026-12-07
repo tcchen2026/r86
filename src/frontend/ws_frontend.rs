@@ -1,6 +1,6 @@
 //! Browser and debugger share one machine, owned by this thread. Socket workers
 //! deliver remote CD reads synchronously requested by the core. Execution jobs yield between
-//! instruction slices; display conversion happens only on explicit polls.
+//! instruction slices. Active display polling consumes VGA damage on a 20 Hz clock.
 //! Logs use caller-owned offsets, so readers never consume each other's data.
 use super::disk_files;
 use super::keys::{InputKey, inject_input_key, parse_named_key};
@@ -17,6 +17,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Reply {
@@ -204,7 +205,10 @@ struct Service {
     events: VecDeque<(u64, String)>,
     event_next: u64,
     frame: Option<Arc<[u8]>>,
+    scanout: Option<r86::devices::vga::Scanout>,
     frame_id: u64,
+    frame_requested: bool,
+    display_clock: r86::display_clock::DisplayClock,
     text_queue: VecDeque<PendingText>,
     /// At most one virtual-media upload at a time, across all clients.
     upload: Option<Upload>,
@@ -302,7 +306,13 @@ impl Service {
             events: VecDeque::new(),
             event_next: 0,
             frame: None,
+            scanout: None,
             frame_id: 0,
+            frame_requested: false,
+            display_clock: r86::display_clock::DisplayClock::new(
+                Instant::now(),
+                Duration::from_millis(50),
+            ),
             text_queue: VecDeque::new(),
             upload: None,
             media_name: None,
@@ -1018,28 +1028,11 @@ impl Service {
             }
             "frame" => {
                 let since = json_u64(message, "since")?;
-                if self.frame.is_none() || machine.vga().frame_dirty_for(Viewer::Remote) {
-                    let info = machine.vga().mode_info();
-                    let width = u32::from(info.width);
-                    let height = u32::from(info.height);
-                    let mut pixels = vec![0; width as usize * height as usize * 4];
-                    machine
-                        .vga()
-                        .render_rgba(&mut pixels)
-                        .ok_or("VGA render failed")?;
-                    self.frame = Some(
-                        ws::encode_rgba_frame(
-                            machine.step_count(),
-                            width,
-                            height,
-                            width * 4,
-                            &pixels,
-                        )
-                        .into(),
-                    );
-                    self.frame_id += 1;
-                    machine.clear_frame_dirty_for(Viewer::Remote);
+                // Prime a new viewer once. Subsequent requests read the last display tick.
+                if self.frame.is_none() {
+                    self.publish_frame(machine);
                 }
+                self.frame_requested = true;
                 let changed = since != Some(self.frame_id);
                 return Ok(Some(Reply {
                     text: format!(
@@ -1103,6 +1096,45 @@ impl Service {
                 true,
             ),
         }
+    }
+
+    fn display_tick(&mut self, machine: &mut Machine, now: Instant) {
+        if self.display_clock.tick(now)
+            && std::mem::take(&mut self.frame_requested)
+            && !self.clients.is_empty()
+            && machine.vga().frame_dirty_for(Viewer::Remote)
+        {
+            self.publish_frame(machine);
+            self.display_clock.tick(Instant::now());
+        }
+    }
+
+    fn publish_frame(&mut self, machine: &mut Machine) {
+        let info = machine.vga().mode_info();
+        let width = u32::from(info.width);
+        let height = u32::from(info.height);
+        let len = ws::FRAME_HEADER_LEN + width as usize * height as usize * 4;
+        let fresh = self.frame.as_ref().is_none_or(|frame| frame.len() != len);
+        if fresh {
+            self.frame = Some(vec![0; len].into());
+            self.scanout = None;
+        }
+        let frame = Arc::make_mut(self.frame.as_mut().unwrap());
+        let (header, pixels) = frame.split_at_mut(ws::FRAME_HEADER_LEN);
+        let rows = machine
+            .vga()
+            .render_changed_rows(pixels, &mut self.scanout, Viewer::Remote)
+            .expect("sized remote RGBA buffer");
+        if fresh || !rows.is_empty() {
+            header.copy_from_slice(&ws::rgba_frame_header(
+                machine.step_count(),
+                width,
+                height,
+                width * 4,
+            ));
+            self.frame_id += 1;
+        }
+        machine.clear_frame_dirty_for(Viewer::Remote);
     }
 
     fn retire_remote(&mut self, reason: &str) {
@@ -1790,6 +1822,7 @@ impl Remote {
 
     /// Handles every queued request without blocking.
     pub fn poll(&mut self, machine: &mut Machine) {
+        self.service.display_tick(machine, Instant::now());
         self.service.check_remote(machine);
         while let Ok(request) = self.rx.try_recv() {
             self.handle(machine, request);
@@ -2197,6 +2230,7 @@ pub fn serve_ws(
             remote.poll(machine);
         } else {
             let request = remote.rx.recv().map_err(|e| e.to_string())?;
+            remote.service.display_tick(machine, Instant::now());
             remote.handle(machine, request);
         }
         let service = &mut remote.service;
@@ -2380,6 +2414,41 @@ mod import_tests {
     use std::io::Read;
     use std::net::TcpStream;
     use std::time::Duration;
+
+    #[test]
+    fn display_polls_share_generations_until_the_next_tick() {
+        let mut service = Service::new();
+        let mut machine = Machine::new_firmware(2 << 20, r86::FirmwareDisplay::Vga).unwrap();
+        machine
+            .load_bootsector(include_bytes!("../../tests/bootsectors/ws_ps2_vga.bin"))
+            .unwrap();
+        machine.enter_bootsector();
+        service.clients.insert(
+            1,
+            Client {
+                session: WsSession::new(1000, None),
+                reply: Arc::new(mpsc::sync_channel(2).0),
+                remote: Arc::new(Mutex::new(RemoteSlot::default())),
+            },
+        );
+        let poll = |s: &mut Service, m: &mut Machine| {
+            s.command(m, 1, r#"{"cmd":"frame"}"#).unwrap().unwrap();
+            s.frame_id
+        };
+        let start = Instant::now();
+        service.display_clock =
+            r86::display_clock::DisplayClock::new(start, Duration::from_millis(50));
+        service.display_tick(&mut machine, start);
+        let first = poll(&mut service, &mut machine);
+        machine.run_steps(2000).unwrap();
+        assert!(machine.vga().frame_dirty_for(Viewer::Remote));
+        service.display_tick(&mut machine, start + Duration::from_millis(49));
+        assert_eq!(poll(&mut service, &mut machine), first);
+        service.display_tick(&mut machine, start + Duration::from_millis(50));
+        assert_eq!(poll(&mut service, &mut machine), first + 1);
+        service.display_tick(&mut machine, start + Duration::from_millis(200));
+        assert_eq!(poll(&mut service, &mut machine), first + 1);
+    }
 
     #[cfg(debug_assertions)]
     #[test]

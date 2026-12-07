@@ -461,6 +461,10 @@ Display and binary frame format
 
 ``hash-frame`` returns a JSON object with the current frame hash. ``screenshot``
 first returns a JSON acknowledgement and then sends one binary frame.
+Live display frames share a 20 Hz presentation clock. The first request primes
+an empty cache. Subsequent polls read the latest published generation. Use
+``screenshot`` to capture the exact current instruction boundary.
+
 ``frame`` is the cheaper polling command: its JSON contains ``generation`` and
 ``changed``; a binary frame follows only when changed is true. Pass the last
 received generation as ``since``; omit it for a full frame, including after a

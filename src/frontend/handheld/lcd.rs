@@ -92,6 +92,10 @@ impl Device for Lcd {
     fn size(&self) -> (i32, i32) {
         (self.fb.width, self.fb.height)
     }
+    fn guest_frame_slot(&mut self, elapsed: Duration) -> u64 {
+        // The stock panel driver does not expose a vblank counter.
+        (elapsed.as_millis() / 50) as u64
+    }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
         if let Output::Hdmi { window, .. } = &mut self.output {
             let result = window.present(canvas);
@@ -109,6 +113,19 @@ impl Device for Lcd {
                 panel.present(guest);
             }
             self.fb.present(canvas).map_err(|err| err.to_string())
+        }
+    }
+    fn present_guest_rows(
+        &mut self,
+        guest: &Canvas,
+        rows: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        if matches!(self.output, Output::Lcd) {
+            self.fb
+                .present_rows(guest, rows)
+                .map_err(|err| err.to_string())
+        } else {
+            self.present_vm(guest, Some(guest))
         }
     }
     fn guest_layer(&self) -> bool {
@@ -308,9 +325,14 @@ impl Framebuffer {
     }
 
     pub fn present(&mut self, canvas: &Canvas) -> io::Result<()> {
+        self.present_rows(canvas, 0..self.height as usize)
+    }
+
+    fn present_rows(&mut self, canvas: &Canvas, rows: std::ops::Range<usize>) -> io::Result<()> {
+        let end = rows.end.min(canvas.height.min(self.height) as usize);
         let width = canvas.width.min(self.width) as usize;
         let row_bytes = width * self.bytes_per_pixel;
-        for y in 0..canvas.height.min(self.height) as usize {
+        for y in rows.start..end {
             let src = &canvas.pixels[y * canvas.width as usize..][..width];
             let dst = &mut self.staged[y * self.stride..][..row_bytes];
             if self.bytes_per_pixel == 2 {
@@ -326,18 +348,17 @@ impl Framebuffer {
                 }
             }
         }
-        let rows = self.height as usize;
         let changed = |y: usize, a: &[u8], b: &[u8]| {
             a[y * self.stride..][..row_bytes] != b[y * self.stride..][..row_bytes]
         };
-        let mut y = 0;
-        while y < rows {
+        let mut y = rows.start;
+        while y < end {
             if !changed(y, &self.staged, &self.shadow) {
                 y += 1;
                 continue;
             }
             let start = y;
-            while y < rows && changed(y, &self.staged, &self.shadow) {
+            while y < end && changed(y, &self.staged, &self.shadow) {
                 y += 1;
             }
             let range = start * self.stride..y * self.stride;

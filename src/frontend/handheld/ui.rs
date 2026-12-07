@@ -49,7 +49,8 @@ pub enum UiKey {
     Char(char),
 }
 
-#[derive(Clone, Copy)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -144,6 +145,7 @@ impl Canvas {
 
     /// Fit in square layout coordinates, then round once at framebuffer
     /// precision. The handheld view caps enlargement at 2x.
+    #[cfg(test)]
     pub fn blit_aspect_rgba(&mut self, rgba: &[u8], stride: usize, from: Rect) {
         if let Some(to) = self.aspect_rect(from) {
             self.blit_samples(to, rgba, stride, from);
@@ -172,6 +174,7 @@ impl Canvas {
     }
 
     /// Draw a guest RGBA rectangle into a logical destination rectangle.
+    #[cfg(test)]
     pub fn blit_rgba(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
         self.blit_samples(
             Rect {
@@ -185,49 +188,48 @@ impl Canvas {
         );
     }
 
-    /// For a 1:1 column, 2:1 row fit, either source row changes the paired output.
-    #[cfg(any(target_os = "horizon", test))]
-    pub(super) fn blit_paired_rows(
+    #[cfg(test)]
+    pub(super) fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
+        self.blit_rows(
+            to,
+            rgba,
+            stride,
+            from,
+            from.y as usize..(from.y + from.h) as usize,
+        );
+    }
+
+    pub(super) fn blit_rows(
         &mut self,
         to: Rect,
         rgba: &[u8],
+        stride: usize,
+        from: Rect,
         rows: std::ops::Range<usize>,
     ) -> std::ops::Range<usize> {
-        if rows.is_empty() {
+        if to.w <= 0 || to.h <= 0 || from.w <= 0 || from.h <= 0 {
             return 0..0;
         }
-        let first = rows.start / 2;
-        let end = rows.end.div_ceil(2);
-        let band = Rect {
-            y: to.y + first as i32,
-            h: (end - first) as i32,
-            ..to
-        };
-        self.blit_samples(
-            band,
-            rgba,
-            to.w as usize,
-            Rect {
-                x: 0,
-                y: (2 * first) as i32,
-                w: to.w,
-                h: 2 * band.h,
-            },
-        );
-        band.y as usize..(band.y + band.h) as usize
-    }
-
-    fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
-        if to.w <= 0 || to.h <= 0 || from.w <= 0 || from.h <= 0 {
-            return;
+        let first = (rows.start as i32).max(from.y);
+        let end = (rows.end as i32).min(from.y + from.h);
+        if first >= end {
+            return 0..0;
+        }
+        // Keep the full source-to-destination mapping even for fractional scales.
+        let y0 = (to.y + (first - from.y) * to.h / from.h).max(0);
+        let y1 = (to.y + ((end - from.y) * to.h + from.h - 1) / from.h).min(self.height);
+        if y0 >= y1 {
+            return 0..0;
+        }
+        let band = y0 as usize..y1 as usize;
+        let clip = y0..y1;
+        if self.horizontal_samples == 2 || cfg!(target_os = "horizon") {
+            self.blit_nearest(to, rgba, stride, from, clip);
+            return band;
         }
         if from.w == 2 * to.w && from.h == 2 * to.h {
-            self.blit_half_rgba(to, rgba, stride, from);
-            return;
-        }
-        if self.horizontal_samples == 2 {
-            self.blit_wide_rgba(to, rgba, stride, from);
-            return;
+            self.blit_half_rgba(to, rgba, stride, from, clip);
+            return band;
         }
         // Below a 2:1 reduction, averaging only blurs (320x200 games on the
         // 170-line panel); sample one pixel per span instead. Larger
@@ -246,11 +248,8 @@ impl Canvas {
         };
         let columns: Vec<(usize, usize)> =
             (0..to.w).map(|x| span(x, to.w, from.x, from.w)).collect();
-        for y in 0..to.h {
-            let dy = to.y + y;
-            if dy < 0 || dy >= self.height {
-                continue;
-            }
+        for dy in clip {
+            let y = dy - to.y;
             let (y0, y1) = span(y, to.h, from.y, from.h);
             for (x, &(x0, x1)) in columns.iter().enumerate() {
                 let dx = to.x + x as i32;
@@ -271,10 +270,37 @@ impl Canvas {
                     rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
             }
         }
+        band
     }
 
-    /// Two source rows contribute one pair of RGBA pixels each per output pixel.
-    fn blit_half_rgba(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
+    // CPU previews beneath the handheld menus use the GPU's nearest texel convention.
+    pub(super) fn blit_nearest(
+        &mut self,
+        to: Rect,
+        rgba: &[u8],
+        stride: usize,
+        from: Rect,
+        clip: std::ops::Range<i32>,
+    ) {
+        let columns = self.columns();
+        for y in clip {
+            let sy = from.y + ((2 * (y - to.y) + 1) * from.h) / (2 * to.h);
+            for x in to.x.max(0)..(to.x + to.w).min(columns) {
+                let sx = from.x + ((2 * (x - to.x) + 1) * from.w) / (2 * to.w);
+                let at = 4 * (sy as usize * stride + sx as usize);
+                self.pixels[(y * columns + x) as usize] = rgb(rgba[at], rgba[at + 1], rgba[at + 2]);
+            }
+        }
+    }
+
+    fn blit_half_rgba(
+        &mut self,
+        to: Rect,
+        rgba: &[u8],
+        stride: usize,
+        from: Rect,
+        clip: std::ops::Range<i32>,
+    ) {
         let columns = self.columns();
         let left = to.x.max(0);
         let right = (to.x + to.w).min(columns);
@@ -283,7 +309,7 @@ impl Canvas {
         }
         let width = (right - left) as usize;
         let sx = (from.x + 2 * (left - to.x)) as usize;
-        for dy in to.y.max(0)..(to.y + to.h).min(self.height) {
+        for dy in clip {
             let sy = (from.y + 2 * (dy - to.y)) as usize;
             let top = (sy * stride + sx) * 4;
             let bottom = top + stride * 4;
@@ -307,58 +333,6 @@ impl Canvas {
         }
     }
 
-    fn blit_wide_rgba(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
-        let columns = self.columns();
-        let left = to.x.max(0);
-        let right = (to.x + to.w).min(columns);
-        if left >= right {
-            return;
-        }
-        let rows = to.y.max(0)..(to.y + to.h).min(self.height);
-        if from.w == to.w && from.h == 2 * to.h {
-            // 640x480 VGA fits as 640x240 samples. Average paired rows
-            // channel by channel and retain each original column.
-            let width = (right - left) as usize;
-            let sx = (from.x + left - to.x) as usize;
-            for dy in rows {
-                let sy = (from.y + 2 * (dy - to.y)) as usize;
-                let top = (sy * stride + sx) * 4;
-                let bottom = top + stride * 4;
-                let (a, _) = rgba[top..top + width * 4].as_chunks::<4>();
-                let (b, _) = rgba[bottom..bottom + width * 4].as_chunks::<4>();
-                let start = (dy * columns + left) as usize;
-                for ((out, &a), &b) in self.pixels[start..start + width].iter_mut().zip(a).zip(b) {
-                    let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
-                    // Rounded byte averages with no carry between channels.
-                    let mean = (a | b) - (((a ^ b) & 0xfefe_fefe) >> 1);
-                    *out = rgb(mean as u8, (mean >> 8) as u8, (mean >> 16) as u8);
-                }
-            }
-            return;
-        }
-        let x_filter = AxisFilter::new(from.x, from.w, to.w);
-        let y_filter = AxisFilter::new(from.y, from.h, to.h);
-        for dy in rows {
-            let ys = y_filter.at(dy - to.y);
-            for dx in left..right {
-                let xs = x_filter.at(dx - to.x);
-                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                for &(sy, wy) in ys {
-                    let row = sy * stride;
-                    for &(sx, wx) in xs {
-                        let p = (row + sx) * 4;
-                        let weight = wx * wy;
-                        r += u32::from(rgba[p]) * weight;
-                        g += u32::from(rgba[p + 1]) * weight;
-                        b += u32::from(rgba[p + 2]) * weight;
-                    }
-                }
-                let channel = |v: u32| ((v + 0x8000) >> 16) as u8;
-                self.pixels[(dy * columns + dx) as usize] = rgb(channel(r), channel(g), channel(b));
-            }
-        }
-    }
-
     pub fn text_centered(&mut self, y: i32, text: &str, color: u16, font: Font) {
         let x = (self.width - font.width(text)) / 2;
         self.text(x, y, text, color, font);
@@ -376,45 +350,6 @@ impl Canvas {
             y += font.height() + 2;
         }
         y
-    }
-}
-
-/// Source coverage for each destination sample on one axis. Shrinking weights
-/// source pixels by overlap. Enlargement samples the nearest source center.
-struct AxisFilter {
-    offsets: Vec<usize>,
-    taps: Vec<(usize, u32)>,
-}
-
-impl AxisFilter {
-    fn new(start: i32, len: i32, count: i32) -> Self {
-        let (start, len, count) = (start as usize, len as usize, count as usize);
-        let mut offsets = Vec::with_capacity(count + 1);
-        let mut taps = Vec::with_capacity(if len > count { len + count } else { count });
-        for i in 0..count {
-            offsets.push(taps.len());
-            if len <= count {
-                taps.push((start + (2 * i + 1) * len / (2 * count), 256));
-            } else {
-                let begin = i * len;
-                let end = begin + len;
-                let mut previous = 0;
-                for src in begin / count..end.div_ceil(count) {
-                    // Round cumulative coverage so every footprint sums to 256.
-                    let covered = ((src + 1) * count).min(end) - begin;
-                    let weight = ((covered * 256 + len / 2) / len) as u32;
-                    taps.push((start + src, weight - previous));
-                    previous = weight;
-                }
-            }
-        }
-        offsets.push(taps.len());
-        Self { offsets, taps }
-    }
-
-    fn at(&self, dest: i32) -> &[(usize, u32)] {
-        let i = dest as usize;
-        &self.taps[self.offsets[i]..self.offsets[i + 1]]
     }
 }
 
@@ -675,7 +610,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wide_vga_preserves_columns_and_averages_row_pairs() {
+    fn retained_scaling_matches_full_for_fractional_and_half_size_windows() {
+        for (w, h, dw, dh) in [(25, 13, 16, 7), (32, 16, 16, 8), (8, 5, 12, 9)] {
+            let mut c = Canvas::new(20, 12);
+            let from = Rect { x: 0, y: 0, w, h };
+            let to = Rect {
+                x: 2,
+                y: 1,
+                w: dw,
+                h: dh,
+            };
+            let mut rgba = vec![0; (w * h * 4) as usize];
+            c.blit_samples(to, &rgba, w as usize, from);
+            for y in 0..h as usize {
+                rgba[y * w as usize * 4..(y + 1) * w as usize * 4].fill((17 * y + 9) as u8);
+                c.blit_rows(to, &rgba, w as usize, from, y..y + 1);
+                let mut full = Canvas::new(20, 12);
+                full.blit_samples(to, &rgba, w as usize, from);
+                assert_eq!(c.pixels, full.pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_vga_preserves_columns_and_samples_row_pairs() {
         let mut c = Canvas::with_horizontal_samples(400, 240, 2);
         let stride = 647;
         let mut rgba = vec![0; stride * 482 * 4];
@@ -701,7 +659,7 @@ mod tests {
         for (y, row) in c.pixels.chunks_exact(800).enumerate() {
             for (x, &pixel) in row.iter().enumerate() {
                 let want = if (80..720).contains(&x) {
-                    rgb(if x % 2 == 0 { 255 } else { 0 }, 128, y as u8)
+                    rgb(if x % 2 == 0 { 255 } else { 0 }, 0, y as u8)
                 } else {
                     ACCENT
                 };
@@ -728,32 +686,33 @@ mod tests {
     }
 
     #[test]
-    fn retained_paired_rows_match_full_aspect_scaling() {
-        let mut full = Canvas::with_horizontal_samples(6, 4, 2);
-        let mut retained = Canvas::with_horizontal_samples(6, 4, 2);
-        let source = Rect {
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 8,
-        };
-        let to = full.aspect_rect(source).unwrap();
-        let mut rgba: Vec<_> = (0..8 * 8 * 4).map(|i| (i * 31) as u8).collect();
-        full.blit_aspect_rgba(&rgba, 8, source);
-        retained.blit_paired_rows(to, &rgba, 0..8);
-        assert_eq!(retained.pixels, full.pixels);
-        for row in [1, 4, 7] {
-            rgba[row * 32..(row + 1) * 32].fill(0xac);
-            full.blit_aspect_rgba(&rgba, 8, source);
-            let band = retained.blit_paired_rows(to, &rgba, row..row + 1);
-            assert_eq!(band, row / 2..row / 2 + 1);
-            assert_eq!(retained.pixels, full.pixels);
-        }
-        assert!(retained.blit_paired_rows(to, &rgba, 3..3).is_empty());
+    fn nearest_preview_preserves_single_rows_and_adjacent_wide_columns() {
+        let mut c = Canvas::with_horizontal_samples(2, 2, 2);
+        let rgba: Vec<_> = (0..16u8).flat_map(|v| [v * 16, 0, 0, 255]).collect();
+        c.blit_samples(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 2,
+            },
+            &rgba,
+            4,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+        );
+        assert_eq!(
+            c.pixels,
+            [4u8, 5, 6, 7, 12, 13, 14, 15].map(|v| rgb(v * 16, 0, 0))
+        );
     }
 
     #[test]
-    fn wide_fractional_filter_weights_each_axis_independently() {
+    fn wide_fractional_scale_selects_nearest_texels() {
         let mut c = Canvas::with_horizontal_samples(2, 2, 2);
         let to = Rect {
             x: 0,
@@ -768,9 +727,7 @@ mod tests {
                 })
                 .collect()
         };
-        // 5 -> 4 columns. The bright column covers 1/5 then 3/5 of the
-        // first two output samples. Three rows have 2:1 then 1:2 coverage.
-        for (width, red) in [(5, [40, 120, 0, 0]), (2, [0, 0, 200, 200])] {
+        for (width, red) in [(5, [0, 200, 0, 0]), (2, [0, 0, 200, 200])] {
             c.blit_rgba(
                 to,
                 &image(width),
@@ -782,7 +739,7 @@ mod tests {
                     h: 3,
                 },
             );
-            for (y, green) in [40, 200].into_iter().enumerate() {
+            for (y, green) in [0, 240].into_iter().enumerate() {
                 assert_eq!(
                     &c.pixels[y * 4..y * 4 + 4],
                     &red.map(|r| rgb(r, green, 255))

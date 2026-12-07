@@ -125,7 +125,7 @@ final class GuestUIView: UIView {
         guard window != nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(step(_:)))
         // r86 renders at most 60 frames a second.
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         self.link = link
         if takesKeys { becomeFirstResponder() }

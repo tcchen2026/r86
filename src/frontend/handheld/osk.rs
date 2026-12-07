@@ -141,7 +141,7 @@ impl Osk {
     }
 
     /// Draw along the bottom of `c`; returns the covered area.
-    pub fn draw(&self, c: &mut Canvas) -> Rect {
+    pub fn draw(&self, c: &mut Canvas, backdrop: impl FnOnce(&mut Canvas, Rect)) -> Rect {
         let h = ROWS.len() as i32 * ROW_H + 2 * MARGIN;
         let area = Rect {
             x: 0,
@@ -149,6 +149,7 @@ impl Osk {
             w: c.width,
             h,
         };
+        backdrop(c, area);
         c.dim(area);
         c.dim(area);
         let width = c.width - 2 * MARGIN;
