@@ -87,9 +87,9 @@ use alloc::{
 };
 use core::fmt::Write as _;
 
-/// Frontends enable the JIT by default on ARM64 Linux and macOS; ARMv6K
-/// builds select it explicitly.
-pub const DEFAULT_JIT: bool = cfg!(a64_jit);
+/// Frontends enable the JIT by default on ARM64 Linux/macOS and on Nintendo 3DS.
+/// Other ARM32 hosts can select it explicitly.
+pub const DEFAULT_JIT: bool = cfg!(any(a64_jit, all(target_os = "horizon", feature = "jit")));
 const GUEST_PAGE_SIZE: usize = 4096;
 /// Guest serial output retained for frontends (at least this many bytes).
 const SERIAL_KEEP: usize = 64 * 1024;
@@ -1295,6 +1295,13 @@ impl Machine {
         Ok(())
     }
 
+    /// Compare Win16 translation against the same ARM32 engine and cache size.
+    #[cfg(arm32_pm16)]
+    pub fn set_arm32_pm16(&mut self, enabled: bool) -> Result<(), String> {
+        self.jit.as_mut().ok_or("ARM32 JIT is disabled")?.pm16 = enabled;
+        Ok(())
+    }
+
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
     pub fn set_chip_jit_enabled(&mut self, enabled: bool) -> Result<(), String> {
         #[cfg(feature = "r86chip-native")]
@@ -2250,19 +2257,23 @@ struct TrackedWriteStats {
     page_table_frame: u64,
 }
 
-#[cfg(feature = "host")]
+#[cfg(all(feature = "host", not(target_os = "horizon")))]
 type MachineRam = Vec<u8>;
+#[cfg(all(feature = "host", target_os = "horizon"))]
+use crate::horizon::GuestRam as MachineRam;
 #[cfg(not(feature = "host"))]
 type MachineRam = &'static mut [u8];
 
-fn allocate_ram(size: usize) -> MachineRam {
-    #[cfg(feature = "host")]
+fn allocate_ram(size: usize) -> Result<MachineRam, String> {
+    #[cfg(all(feature = "host", target_os = "horizon"))]
+    return crate::horizon::GuestRam::new(size);
+    #[cfg(all(feature = "host", not(target_os = "horizon")))]
     {
-        vec![0; size]
+        Ok(vec![0; size])
     }
     #[cfg(not(feature = "host"))]
     {
-        alloc::boxed::Box::leak(vec![0; size].into_boxed_slice())
+        Ok(alloc::boxed::Box::leak(vec![0; size].into_boxed_slice()))
     }
 }
 
@@ -2407,7 +2418,7 @@ impl HostBus {
 
     fn new(size: usize) -> Self {
         Self::with_regions(
-            allocate_ram(size),
+            allocate_ram(size).expect("allocate direct-boot RAM"),
             PhysRegionMap::ram(size as u64).expect("RAM region map fits"),
             false,
             FirmwareDisplay::Serial,
@@ -2420,7 +2431,7 @@ impl HostBus {
     }
 
     fn new_firmware_with_display(size: usize, display: FirmwareDisplay) -> Result<Self, String> {
-        Self::firmware_with_ram(allocate_ram(size), display)
+        Self::firmware_with_ram(allocate_ram(size)?, display)
     }
 
     fn firmware_with_ram(ram: MachineRam, display: FirmwareDisplay) -> Result<Self, String> {
@@ -2723,6 +2734,17 @@ impl HostBus {
     fn vga_lfb_enabled_contains(&self, addr: PhysAddr, len: u32) -> bool {
         self.pci.vga_mem_enabled()
             && PcVga::contains_lfb(addr.as_u64(), len, self.pci.vga_lfb_base())
+    }
+
+    #[cfg(arm32_pm16)]
+    pub(crate) fn vga_exchange_byte(&mut self, addr: PhysAddr, value: u8) -> Option<u8> {
+        let addr = self.cpu_phys_addr(addr).0;
+        // Both accesses use the same decoded device. The read loads its
+        // latches before the write applies the plane masks and marks damage.
+        let old = self.vga.memory_read(addr, 1)?;
+        let handled = self.vga.memory_write(addr, 1, u64::from(value));
+        debug_assert!(handled);
+        Some(old as u8)
     }
 
     fn classify_phys_kind(&self, addr: PhysAddr, len: u32) -> PhysRegionKind {
@@ -5462,6 +5484,429 @@ mod host_bus_tests {
                 ));
             }
             steps += native.ran;
+        }
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_card_loop_matches_registers_flags_and_segmented_memory() {
+        // Win16 graphics operations with distinct segment bases, wrapped SI/DI/SP,
+        // high register halves, address/operand overrides and partial budgets.
+        let mut code = vec![
+            0x66, 0x8d, 0x00, // lea eax,[bx+si]
+            0x66, 0x67, 0x8d, 0x2c, 0x73, // lea ebp,[ebx+esi*2]
+            0xad, 0xd3, 0xc8, // lodsw; ror ax,cl
+            0x50, 0x5a, 0xab, // push ax; pop dx; stosw
+            0xd2, 0xc4, // rol ah,cl
+            0xe3, 1, 0x42, // jcxz skips inc dx
+        ];
+        let relative = 0u8.wrapping_sub(code.len() as u8 + 2);
+        code.extend([0xeb, relative]);
+        for (count, backward) in [(0, false), (1, true), (8, false), (16, true), (31, false)] {
+            let make = || {
+                let mut cpu = Cpu::new();
+                cpu.enter_protected_flat(0x100, 0);
+                for (i, reg) in [
+                    SegmentReg::Cs,
+                    SegmentReg::Ds,
+                    SegmentReg::Es,
+                    SegmentReg::Ss,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    cpu.set_seg_cache(
+                        reg,
+                        SegmentCache::new(
+                            8 + i as u16 * 8,
+                            (i as u32 + 1) << 16,
+                            0xffff,
+                            if i == 0 { 0x9b } else { 0x93 },
+                        ),
+                    );
+                }
+                cpu.regs = [
+                    0xaa55_1234,
+                    0xcafe_0000 | count,
+                    0x789a_5511,
+                    0xa500_17ef,
+                    0xbeef_0000,
+                    0,
+                    0x9876_fffe,
+                    0x1234_fffe,
+                ];
+                cpu.replace_eflags(if backward { 0xc47 } else { 0x847 });
+                let mut bus = HostBus::new(0x50000);
+                bus.attention = false;
+                bus.next_attention_step = u64::MAX;
+                bus.ram[0x10100..0x10100 + code.len()].copy_from_slice(&code);
+                for (i, b) in bus.ram[0x20000..0x30000].iter_mut().enumerate() {
+                    *b = (i * 81 + i / 3) as u8;
+                }
+                (cpu, bus)
+            };
+            let (mut cpu, mut bus) = make();
+            let (mut oracle, mut reference) = make();
+            let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+            let mut start = 0;
+            for budget in [31; 32].into_iter().chain([1921, 1, 2, 3, 4, 5, 7, 27]) {
+                let expected = Interpreter::run_batch(&mut oracle, &mut reference, start, budget);
+                let got = engine.run_batch(&mut cpu, &mut bus, start, budget).unwrap();
+                assert_eq!(got, expected);
+                assert_eq!(
+                    (cpu.eip, cpu.regs, cpu.effective_eflags(), cpu.tsc()),
+                    (
+                        oracle.eip,
+                        oracle.regs,
+                        oracle.effective_eflags(),
+                        oracle.tsc()
+                    )
+                );
+                assert!(bus.ram == reference.ram);
+                start += got.ran;
+            }
+            assert!(engine.stats.native_pm16_steps > 1000);
+        }
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_resumes_word_routines_across_device_accesses() {
+        let make = || {
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x100, 0);
+            for (reg, base, flags) in [
+                (SegmentReg::Cs, 0, 0x9b),
+                (SegmentReg::Ss, 0x10000, 0x93),
+                (SegmentReg::Es, 0xa0000, 0x93),
+            ] {
+                cpu.set_seg_cache(reg, SegmentCache::new(8, base, 0xffff, flags));
+            }
+            cpu.regs = [
+                0xadde_9635,
+                0xcafe_0000,
+                0,
+                0x6789_ffd0,
+                0xface_0000,
+                0xa5a5_abcd,
+                0,
+                0x1818_0000,
+            ];
+            let mut bus =
+                HostBus::new_firmware_with_display(0x120000, FirmwareDisplay::Vga).unwrap();
+            bus.attention = false;
+            bus.next_attention_step = u64::MAX;
+            bus.vga.io_write_u16(0x3c4, 0x0604, 0);
+            bus.vga.io_write_u16(0x3ce, 0x0506, 0);
+            bus.vga.io_write_u16(0x3ce, 0x0005, 0);
+            let code = [
+                0xb9, 5, 0, 0xe8, 6, 0, 0xe2, 0xfb, 0xeb, 0xf6, 0x90, 0x90, // call five times
+                0x55, 0x89, 0xe5, // push bp; mov bp,sp
+                0xd0, 0xd0, 0xd0, 0xdc, 0x86, 0xe0, // rcl al; rcr ah; xchg al,ah
+                0x36, 0xd7, // xlat using SS and wrapped BX + AL
+                0x26, 0x86, 0x25, 0xab, 0x43, // xchg es:[di],ah; stosw; inc bx
+                0xc9, 0xc3, // leave; ret
+            ];
+            bus.ram[0x100..0x100 + code.len()].copy_from_slice(&code);
+            for (i, b) in bus.ram[0x10000..0x20000].iter_mut().enumerate() {
+                *b = (i ^ (i >> 8)) as u8;
+            }
+            (cpu, bus)
+        };
+        let (mut cpu, mut bus) = make();
+        let (mut oracle, mut reference) = make();
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        let mut start = 0;
+        for budget in [31; 32].into_iter().chain([4096, 1, 2, 3, 4, 5, 7, 13, 65]) {
+            let got = engine.run_batch(&mut cpu, &mut bus, start, budget).unwrap();
+            let expected = Interpreter::run_batch(&mut oracle, &mut reference, start, budget);
+            assert_eq!(got, expected);
+            assert_eq!(
+                (cpu.eip, cpu.regs, cpu.effective_eflags(), cpu.tsc()),
+                (
+                    oracle.eip,
+                    oracle.regs,
+                    oracle.effective_eflags(),
+                    oracle.tsc()
+                )
+            );
+            assert_eq!(bus.ram[0x1fff0..0x20000], reference.ram[0x1fff0..0x20000]);
+            start += got.ran;
+        }
+        assert!(engine.stats.pm16_resumes > 100);
+        assert_eq!(
+            engine.stats.native_steps + engine.stats.interpreted_steps,
+            start
+        );
+        for offset in 0..1024 {
+            assert_eq!(
+                bus.vga.legacy_read_u8(0xa0000 + offset),
+                reference.vga.legacy_read_u8(0xa0000 + offset)
+            );
+        }
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_write_retires_compiled_suffix_before_resume() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x100, 0);
+        for reg in [SegmentReg::Cs, SegmentReg::Ds, SegmentReg::Ss] {
+            cpu.set_seg_cache(
+                reg,
+                SegmentCache::new(
+                    8,
+                    0,
+                    0xffff,
+                    if reg == SegmentReg::Cs { 0x9b } else { 0x93 },
+                ),
+            );
+        }
+        let mut bus = HostBus::new(0x20000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        // mov [bx],al; inc dx; jmp 100h
+        bus.ram[0x100..0x105].copy_from_slice(&[0x88, 0x07, 0x42, 0xeb, 0xfb]);
+        cpu.regs[3] = 0x2000;
+        cpu.regs[0] = 0x4a; // dec dx
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        for start in (0..900).step_by(9) {
+            engine.run_batch(&mut cpu, &mut bus, start, 9).unwrap();
+        }
+        assert_eq!(cpu.eip, 0x100);
+        assert!(engine.stats.native_pm16_steps > 700);
+        let dx = cpu.regs[2];
+        cpu.regs[3] = 0x102;
+        engine.run_batch(&mut cpu, &mut bus, 900, 3).unwrap();
+        assert_eq!(bus.ram[0x102], 0x4a);
+        assert_eq!(cpu.regs[2], dx - 1);
+        assert_eq!(cpu.tsc(), 903);
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_known_interpreter_entry_obeys_budget_and_code_writes() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x100, 0);
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x900, 0x9b));
+        cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0x10000, 0xffff, 0x93));
+        let mut bus = HostBus::new(0x20000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        // inc ax; pushf (interpreted); pop dx; jmp 100h
+        bus.ram[0x100..0x105].copy_from_slice(&[0x40, 0x9c, 0x5a, 0xeb, 0xfb]);
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        engine.run_batch(&mut cpu, &mut bus, 0, 1024).unwrap();
+        assert_eq!(cpu.eip, 0x100);
+        let sp = cpu.regs[4];
+        let a = engine.run_batch(&mut cpu, &mut bus, 1024, 1).unwrap();
+        assert_eq!(
+            (a.ran, cpu.eip, cpu.tsc(), cpu.regs[4]),
+            (1, 0x101, 1025, sp)
+        );
+        bus.write_phys_u8(PhysAddr(0x101), 0x43).unwrap(); // inc bx
+        let bx = cpu.regs[3];
+        engine.run_batch(&mut cpu, &mut bus, 1025, 1).unwrap();
+        assert_eq!((cpu.eip, cpu.regs[3], cpu.regs[4]), (0x102, bx + 1, sp));
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_vga_exchange_obeys_page_protection_and_dirty_bits() {
+        let mut bus = HostBus::new_firmware_with_display(2 << 20, FirmwareDisplay::Vga).unwrap();
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        bus.vga.io_write_u16(0x3c4, 0x0604, 0);
+        bus.vga.io_write_u16(0x3c4, 0x0f02, 0);
+        bus.vga.io_write_u16(0x3ce, 0x0506, 0);
+        bus.vga.io_write_u16(0x3ce, 0x0005, 0);
+        bus.vga.io_write_u16(0x3ce, 0xff08, 0);
+        // ES:0018 aliases VGA through a user PTE. xchg es:[di],al; jmp back.
+        write_ram_u32(&mut bus, 0x1000, 0x2007);
+        write_ram_u32(&mut bus, 0x2000, 0x4007);
+        write_ram_u32(&mut bus, 0x2080, 0xa0007);
+        bus.ram[0x4100..0x4105].copy_from_slice(&[0x26, 0x86, 0x05, 0xeb, 0xfb]);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x100, 0);
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(11, 0, 0xffff, 0xfb));
+        cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(19, 0, 0xffff, 0xf3));
+        cpu.set_seg_cache(SegmentReg::Es, SegmentCache::new(27, 0x20000, 0xffff, 0xf3));
+        cpu.cr3 = 0x1000;
+        cpu.cr0 |= CR0_PG;
+        cpu.regs[7] = 0x18;
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        assert_eq!(
+            engine.run_batch(&mut cpu, &mut bus, 0, 4096).unwrap().ran,
+            4096
+        );
+        assert!(engine.stats.native_pm16_steps > 1000);
+        let old = bus.vga.legacy_read_u8(0xa0018).unwrap();
+        let new = !old;
+        cpu.regs[0] = 0x1234_5600 | u32::from(new);
+        write_ram_u32(&mut bus, 0x2080, 0xa0025);
+        cpu.invalidate_translation_page(LinearAddr(0x20018));
+        let fault = engine.run_batch(&mut cpu, &mut bus, 4096, 2).unwrap();
+        assert!(matches!(fault.stop, BatchStop::Step {
+            instruction_eip: 0x100,
+            reason: BatchStepStop::Error(StepError::PageFault(page)), ..
+        } if page.code == 7 && page.linear == LinearAddr(0x20018)));
+        assert_eq!(cpu.regs[0], 0x1234_5600 | u32::from(new));
+        assert_eq!(bus.vga.legacy_read_u8(0xa0018), Some(old));
+
+        write_ram_u32(&mut bus, 0x2080, 0xa0007);
+        cpu.invalidate_translation_page(LinearAddr(0x20018));
+        cpu.eip = 0x100; // Restart the faulting instruction.
+        let retry = engine.run_batch(&mut cpu, &mut bus, 4097, 2).unwrap();
+        assert_eq!((retry.ran, retry.stop), (2, BatchStop::Budget));
+        assert_eq!(bus.ram[0x2080] & 0x60, 0x60);
+        assert_eq!(cpu.regs[0], 0x1234_5600 | u32::from(old));
+        assert_eq!(bus.vga.legacy_read_u8(0xa0018), Some(new));
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_paged_rep_stos_wraps_di_and_restarts_at_first_fault() {
+        for (offset, fault) in [(0xfffau32, false), (0xffa, true)] {
+            let mut bus = HostBus::new(0x10000);
+            bus.attention = false;
+            bus.next_attention_step = u64::MAX;
+            // CS:0100 -> 4100h. ES has base 20000h. Leave its second page absent.
+            write_ram_u32(&mut bus, 0x1000, 0x2003);
+            for (page, physical) in [(0, 0x4000), (0x20, 0x5000), (0x2f, 0x6000)] {
+                write_ram_u32(&mut bus, 0x2000 + page * 4, physical | 3);
+            }
+            bus.ram[0x4100..0x4102].copy_from_slice(&[0xf3, 0xab]);
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x100, 0);
+            cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0xffff, 0x9b));
+            cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0, 0xffff, 0x93));
+            cpu.set_seg_cache(SegmentReg::Es, SegmentCache::new(24, 0x20000, 0xffff, 0x93));
+            cpu.cr3 = 0x1000;
+            cpu.cr0 |= CR0_PG;
+            cpu.regs[0] = 0x1234_cdea;
+            cpu.regs[1] = 0x1234_0005;
+            cpu.regs[7] = 0x9876_0000 | offset;
+            let result = Interpreter::run_batch(&mut cpu, &mut bus, 0, 1);
+            assert_eq!((result.ran, cpu.tsc()), (1, 1));
+            if fault {
+                assert!(matches!(
+                    result.stop,
+                    BatchStop::Step {
+                        reason: BatchStepStop::Error(_),
+                        instruction_eip: 0x100,
+                        ..
+                    }
+                ));
+                assert_eq!(cpu.cr2, 0x21000);
+                assert_eq!((cpu.regs[1], cpu.regs[7]), (0x1234_0002, 0x9876_1000));
+                assert_eq!(
+                    &bus.ram[0x5ffa..0x6000],
+                    &[0xea, 0xcd, 0xea, 0xcd, 0xea, 0xcd]
+                );
+            } else {
+                assert_eq!(result.stop, BatchStop::Budget);
+                assert_eq!((cpu.regs[1], cpu.regs[7]), (0x1234_0000, 0x9876_0004));
+                assert_eq!(
+                    &bus.ram[0x6ffa..0x7000],
+                    &[0xea, 0xcd, 0xea, 0xcd, 0xea, 0xcd]
+                );
+                assert_eq!(&bus.ram[0x5000..0x5004], &[0xea, 0xcd, 0xea, 0xcd]);
+            }
+        }
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_cached_branch_observes_reloaded_cs_limit() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x100, 0);
+        cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0, 0xffff, 0x93));
+        let mut bus = HostBus::new(0x10000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        bus.ram[0x100..0x102].copy_from_slice(&[0x75, 10]); // jnz 10ch
+        bus.ram[0x10c..0x10e].copy_from_slice(&[0xeb, 0xf2]);
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x10d, 0x9b));
+        cpu.replace_eflags(2);
+        for start in (0..512).step_by(8) {
+            engine.run_batch(&mut cpu, &mut bus, start, 8).unwrap();
+        }
+        assert!(engine.stats.native_pm16_steps > 400);
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x105, 0x9b));
+        for (flags, taken) in [(0x42, false), (2, true)] {
+            cpu.eip = 0x100;
+            cpu.replace_eflags(flags);
+            let result = engine.run_batch(&mut cpu, &mut bus, 512, 1).unwrap();
+            if taken {
+                assert!(matches!(
+                    result.stop,
+                    BatchStop::Step {
+                        reason: BatchStepStop::Error(StepError::GeneralProtection {
+                            eip: 0x100,
+                            code: 0
+                        }),
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(cpu.eip, 0x102);
+            }
+        }
+    }
+
+    #[cfg(arm32_pm16)]
+    #[test]
+    fn arm_jit_pm16_rechecks_data_bounds_before_writing_or_advancing_di() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x100, 0);
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x200, 0x9b));
+        cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0, 0xffff, 0x93));
+        cpu.set_seg_cache(SegmentReg::Es, SegmentCache::new(24, 0x10000, 0xffff, 0x93));
+        cpu.regs[0] = 0x1234;
+        let mut bus = HostBus::new(0x30000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        bus.ram[0x100..0x103].copy_from_slice(&[0xab, 0xeb, 0xfd]); // stosw; jmp 100h
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        for start in (0..512).step_by(8) {
+            engine.run_batch(&mut cpu, &mut bus, start, 8).unwrap();
+        }
+        assert!(engine.stats.native_pm16_steps > 400);
+        for (selector, limit, flags, di) in [
+            (24, 0x700, 0x93, 0x700),  // last byte of a word exceeds the inclusive limit
+            (24, 0x700, 0x97, 0x700),  // expand-down lower bound
+            (24, 0xffff, 0x91, 0x700), // read-only ES
+            (0, 0xffff, 0x93, 0x700),  // null selector
+            (24, 0xffff, 0x93, 0xffff), // word straddles the 64 KiB boundary
+        ] {
+            cpu.eip = 0x100;
+            cpu.regs[7] = 0x9876_0000 | di;
+            let es = if selector == 0 {
+                SegmentCache::new(0, 0, 0, 0)
+            } else {
+                SegmentCache::new(selector, 0x10000, limit, flags)
+            };
+            cpu.set_seg_cache(SegmentReg::Es, es);
+            let registers = cpu.regs;
+            let addr = 0x10000 + di as usize;
+            bus.ram[addr..addr + 2].copy_from_slice(&[0x55, 0xaa]);
+            let result = engine.run_batch(&mut cpu, &mut bus, 512, 16).unwrap();
+            assert!(
+                matches!(
+                    result.stop,
+                    BatchStop::Step {
+                        reason: BatchStepStop::Error(StepError::GeneralProtection {
+                            eip: 0x100,
+                            ..
+                        }),
+                        ..
+                    }
+                ),
+                "selector {selector:#x} limit {limit:#x} flags {flags:#x} DI {di:#x}: {result:?}"
+            );
+            assert_eq!(cpu.regs, registers);
+            assert_eq!(&bus.ram[addr..addr + 2], &[0x55, 0xaa]);
         }
     }
 
@@ -13992,10 +14437,18 @@ mod host_bus_tests {
         }
     }
 
-    #[cfg(a64_jit)]
+    #[cfg(any(
+        a64_jit,
+        all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
+    ))]
     #[test]
     fn jit_if_transitions_deliver_pending_and_due_irqs_at_exact_boundaries() {
-        for code16 in [false, true] {
+        let modes: &[bool] = if cfg!(a64_jit) {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &code16 in modes {
             for opcode in [0xfb, 0x9d] {
                 // Pending PIC, timer at IF change, timer after the following
                 // instruction. Check large caller budgets and one-step calls.
@@ -14115,7 +14568,7 @@ mod host_bus_tests {
                                 0x1001
                             }
                         );
-                        if opcode == 0xfb || (!single && timing != 1) {
+                        if opcode == 0xfb || (cfg!(a64_jit) && !single && timing != 1) {
                             assert!(
                                 machine.jit.as_ref().unwrap().stats.native_steps > native_before
                             );

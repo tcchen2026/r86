@@ -9,15 +9,16 @@
 //! often share pages in firmware and drivers. Blocks live until the arena or
 //! the bounded block map is reset.
 //!
-//! Only control-transfer targets and instructions after an interpreter handoff
-//! are entries; straight-line cold code is interpreted up to the next transfer.
-//! A direct-mapped counter admits an entry on its sixteenth visit: with a
-//! 4 MiB arena, compiling lukewarm boot code thrashes the cache (measured on
-//! the TinyCore boot: admission at three visits compiled each block ~8 times).
+//! PM32 considers control-transfer targets and interpreter handoffs for
+//! admission after sixteen visits. With a 4 MiB arena, admission at three
+//! visits compiled each TinyCore boot block about eight times. For Win16, a
+//! cold or unsupported entry runs up to 128 interpreter steps or an earlier
+//! machine event. Three sampled visits qualify a Win16 entry for compilation.
 //!
 //! Blocks chain through a native table of [eip, code] pairs, one plane per
 //! privilege so supervisor-only code is never reached from CPL 3. An entry is
-//! inserted only after the full lookup above succeeds. Native code cannot
+//! inserted only after a full lookup succeeds. Hot unsupported Win16 targets
+//! can also return directly to the interpreter through that table. Native code cannot
 //! change mappings, CPL, CS, segment facts or watched code, so the table stays
 //! valid for a whole invocation; before each invocation the runtime clears it
 //! after any fact, CS base or global mapping change, drops non-global entries
@@ -28,9 +29,11 @@
 //! interpreter.
 
 use super::code::Arena;
-use super::compile::{self, EXIT_INTERPRET, Frame, STACK_FACT, TABLE_BITS};
+use super::compile::{self, CODE16, EXIT_INTERPRET, Frame, STACK_FACT, TABLE_BITS};
 use crate::machine::HostBus;
-use crate::x86::cpu::SegmentReg;
+#[cfg(feature = "jit-arm32-pm16")]
+use crate::x86::cpu::SEGMENT_FLAG_DEFAULT_BIG;
+use crate::x86::cpu::{CR0_PE, SegmentReg};
 use crate::x86::jit::decode;
 use crate::x86::{BatchResult, BatchStop, Bus, Cpu, Interpreter, LinearAddr};
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -41,7 +44,10 @@ use hashbrown::HashMap;
 use std::collections::HashMap;
 
 const HEAT: usize = 4096;
-const HOT: u8 = 16;
+pub(crate) const HOT: u8 = 16;
+// A cold Win16 entry is sampled after a shared interpreter slice. Several
+// such visits already represent substantially more execution than single steps.
+const PM16_COLD_STEPS: u64 = 128;
 /// Native blocks average a few hundred bytes, so the 4 MiB arena fills first.
 const BLOCKS: usize = 16384;
 const BLOCK_INSTRUCTIONS: usize = 32;
@@ -54,6 +60,21 @@ const PLANE: usize = 1 << TABLE_BITS;
 
 /// (EIP | facts << 32, backing).
 type Key = (u64, u64);
+
+#[cfg(feature = "jit-arm32-pm16")]
+extern "C" fn vga_xchg(frame: &Frame, linear: u32, value: u32) -> u32 {
+    // The invocation owns both objects until native code returns. Only
+    // control state, the resident page tables and the device are accessed.
+    let (cpu, bus) = unsafe {
+        (
+            &*(frame.cpu as *const Cpu),
+            &mut *(frame.bus as *mut HostBus),
+        )
+    };
+    crate::x86::mmu::resident_write_phys(cpu, bus, LinearAddr(linear))
+        .and_then(|phys| bus.vga_exchange_byte(phys, value as u8))
+        .map_or(256, u32::from)
+}
 
 /// Mixes the two key words; the default byte hasher is needlessly slow here.
 #[derive(Default)]
@@ -90,6 +111,10 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct Stats {
     pub native_steps: u64,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub native_pm16_steps: u64,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub pm16_resumes: u64,
     pub interpreted_steps: u64,
     pub invocations: u64,
     pub memory_exits: u64,
@@ -113,10 +138,14 @@ struct Context {
 }
 
 pub struct Engine {
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub(crate) pm16: bool,
     arena: Arena,
     entry: usize,
     dispatch: usize,
     miss: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    interpret: u32,
     shared_words: usize,
     blocks: HashMap<Key, Entry, BuildHasherDefault<KeyHasher>>,
     /// Visits of not yet admitted entries: (EIP, count), direct-mapped.
@@ -125,8 +154,7 @@ pub struct Engine {
     table: Box<[[u32; 2]]>,
     /// Table indices filled since the last clear.
     filled: Vec<u16>,
-    /// Per table slot: the block's linear page, bit 0 for a global
-    /// translation, and its CodePages version cell.
+    /// Linear page, bit 0 for global, bits 1..6 for block length, and version cell.
     pages: Box<[(u32, *const u64)]>,
     context: Option<Context>,
     mapping: u64,
@@ -167,13 +195,17 @@ impl Engine {
     pub(crate) fn with_capacity(bytes: usize) -> Result<Self, String> {
         let mut arena = Arena::new(bytes)?;
         let shared = compile::shared();
-        let entry = arena.publish(&shared.words).ok_or("JIT arena too small")?;
+        let entry = arena.publish(&shared.words)?.ok_or("JIT arena too small")?;
         let miss = (entry + shared.miss * 4) as u32;
         Ok(Self {
+            #[cfg(feature = "jit-arm32-pm16")]
+            pm16: true,
             arena,
             entry,
             dispatch: entry + shared.dispatch * 4,
             miss,
+            #[cfg(feature = "jit-arm32-pm16")]
+            interpret: (entry + shared.interpret * 4) as u32,
             shared_words: shared.words.len(),
             blocks: HashMap::default(),
             heat: alloc::vec![(0, 0); HEAT].into_boxed_slice(),
@@ -235,6 +267,11 @@ impl Engine {
     }
 
     fn facts(cpu: &Cpu) -> u32 {
+        if cfg!(feature = "jit-arm32-pm16") && cpu.code_default16() {
+            // Eligible CS limits fit in 16 bits. Bounds qualify both the
+            // compiled bytes and direct branch targets, including cached hits.
+            return CODE16 | (cpu.seg(SegmentReg::Cs).limit << 16);
+        }
         let (flat, flat_write) = cpu.jit_segment_masks();
         (flat | flat_write << 8) & FACTS
     }
@@ -289,6 +326,22 @@ impl Engine {
 
     /// Classify the current EIP, admitting or compiling it when hot.
     fn lookup(&mut self, cpu: &mut Cpu, bus: &mut HostBus) -> Result<Lookup, String> {
+        #[cfg(feature = "jit-arm32-pm16")]
+        if cpu.code_default16() {
+            let slot = usize::from(cpu.cpl() == 3) * PLANE + compile::table_slot(cpu.eip);
+            let [ip, address] = self.table[slot];
+            if ip == cpu.eip && address != self.miss {
+                return Ok(if address == self.interpret {
+                    Lookup::Interpret
+                } else {
+                    Lookup::Native(Native {
+                        address: address as usize,
+                        instructions: (self.pages[slot].0 >> 1) & 63,
+                        version: self.pages[slot].1,
+                    })
+                });
+            }
+        }
         let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
         // A miss stays an architectural fetch for the interpreter.
         let Some(hit) = cpu.fetch_cache_lookup(LinearAddr(linear)) else {
@@ -319,6 +372,11 @@ impl Engine {
                 self.unsupported[usize::from(entry.opcode)] += 1;
             }
             return Ok(if entry.address == 0 {
+                #[cfg(all(feature = "jit-arm32-pm16", not(feature = "jit-profile")))]
+                if cpu.code_default16() {
+                    let version = entry.version_ptr;
+                    self.remember(cpu, self.interpret, 0, version);
+                }
                 Lookup::Interpret
             } else {
                 Lookup::Native(Native {
@@ -335,7 +393,12 @@ impl Engine {
             return Ok(Lookup::Cold);
         }
         heat.1 += 1;
-        if heat.1 < HOT {
+        let threshold = if cfg!(feature = "jit-arm32-pm16") && cpu.code_default16() {
+            3
+        } else {
+            HOT
+        };
+        if heat.1 < threshold {
             return Ok(Lookup::Cold);
         }
         *heat = (0, 0);
@@ -346,11 +409,16 @@ impl Engine {
         let compilation_start = std::time::Instant::now();
         // Promotion revokes writable aliases before any native execution.
         let (offset, mut version, mut version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
+        let last = cpu.seg(SegmentReg::Cs).limit;
         let window = (4096 - (linear as usize & 4095))
             .min(WINDOW)
-            .min((u32::MAX - cpu.eip) as usize + 1);
+            .min((last - cpu.eip).saturating_add(1) as usize);
         let bytes = bus.jit_code_bytes(offset, window);
-        let decoded = decode::block(bytes, cpu.eip, BLOCK_INSTRUCTIONS);
+        let decoded = if cfg!(feature = "jit-arm32-pm16") && facts & CODE16 != 0 {
+            decode::block_arm_code16(bytes, cpu.eip, BLOCK_INSTRUCTIONS)
+        } else {
+            decode::block_arm(bytes, cpu.eip, BLOCK_INSTRUCTIONS)
+        };
         #[cfg(feature = "jit-profile")]
         let opcode = profile_key(bytes);
         let Some(compiled) = compile::block(&decoded, facts) else {
@@ -369,14 +437,14 @@ impl Engine {
             );
             return Ok(Lookup::Interpret);
         };
-        let address = match self.arena.publish(&compiled.words) {
+        let address = match self.arena.publish(&compiled.words)? {
             Some(address) => address,
             None => {
                 // No native code is active; every entry and watch is retired.
                 self.clear(bus)?;
                 (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
                 self.arena
-                    .publish(&compiled.words)
+                    .publish(&compiled.words)?
                     .ok_or("JIT block larger than the arena")?
             }
         };
@@ -404,10 +472,37 @@ impl Engine {
         }))
     }
 
-    /// Run a chain starting with the block at `address` if it fits `limit`.
-    /// Returns completed instructions and whether the chain stopped before an
-    /// instruction that the interpreter must execute.
-    fn invoke(&mut self, cpu: &mut Cpu, block: Native, limit: u64) -> Option<(u64, bool)> {
+    fn remember(&mut self, cpu: &Cpu, address: u32, instructions: u32, version: *const u64) {
+        let slot = usize::from(cpu.cpl() == 3) * PLANE + compile::table_slot(cpu.eip);
+        // A validated block may be reached from any chain in this context.
+        if cfg!(feature = "jit-arm32-pm16")
+            && cpu.code_default16()
+            && self.table[slot] == [cpu.eip, address]
+        {
+            return;
+        }
+        if self.table[slot][1] == self.miss {
+            self.filled.push(slot as u16);
+        }
+        self.table[slot] = [cpu.eip, address];
+        let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
+        // The fetch-cache entry found by lookup is still current.
+        let global = cpu.fetch_translation_is_global(LinearAddr(linear));
+        self.pages[slot] = (
+            linear & !4095 | (instructions << 1) | u32::from(global),
+            version,
+        );
+    }
+
+    fn invoke(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut HostBus,
+        block: Native,
+        start: u64,
+        limit: u64,
+        attention: bool,
+    ) -> Option<(BatchResult, u32)> {
         let Native {
             address,
             instructions,
@@ -416,17 +511,8 @@ impl Engine {
         if u64::from(instructions) > limit {
             return None;
         }
-        let slot = usize::from(cpu.cpl() == 3) * PLANE + compile::table_slot(cpu.eip);
-        // A validated block may be reached from any chain in this context.
-        if self.table[slot][1] == self.miss {
-            self.filled.push(slot as u16);
-        }
-        self.table[slot] = [cpu.eip, address as u32];
-        let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
-        // The fetch-cache entry found by lookup is still current.
-        let global = cpu.fetch_translation_is_global(LinearAddr(linear));
-        self.pages[slot] = (linear & !4095 | u32::from(global), version);
-        let plane = slot & !(PLANE - 1);
+        self.remember(cpu, address as u32, instructions, version);
+        let plane = usize::from(cpu.cpl() == 3) * PLANE;
         cpu.begin_instruction();
         cpu.segment_override = None;
         let budget = limit.min(u64::from(u32::MAX)) as u32;
@@ -436,6 +522,8 @@ impl Engine {
             remaining: budget,
             table: self.table[plane..].as_ptr() as usize as u32,
             dispatch: self.dispatch as u32,
+            popf_mask: crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0),
+            interrupts_quiet: u32::from(bus.batch_interrupts_quiet()),
             ..Frame::default()
         };
         frame.set_eflags(cpu.effective_eflags());
@@ -447,22 +535,98 @@ impl Engine {
         frame.based = fs_gs(based) | fs_gs(based_write) << 2;
         frame.bases = bases;
         frame.limits = limits;
-        // SAFETY: the entry, dispatcher and blocks were emitted for this ABI
-        // and published in the live arena; table entries name only blocks
-        // validated in the current context. The frame outlives the call. TLB
-        // pointers are HostBus RAM tokens whose write tags exclude watched
-        // code, and the translation cache is not modified during the call.
-        unsafe {
-            let entry: Invoke = core::mem::transmute(self.entry);
-            entry(&mut frame, address);
-        }
-        let executed = u64::from(budget - frame.remaining);
-        cpu.regs = frame.regs;
-        cpu.eip = frame.eip;
-        cpu.jit_commit_flags(frame.eflags());
-        cpu.advance_tsc(executed);
         self.stats.invocations += 1;
-        Some((executed, frame.exit == EXIT_INTERPRET))
+        #[allow(unused_mut)]
+        let (mut entry_address, mut accounted) = (address, 0u64);
+        loop {
+            #[cfg(feature = "jit-arm32-pm16")]
+            {
+                frame.pm16_segments = cpu.arm_pm16_segments.as_ptr() as usize as u32;
+                frame.vga_xchg = vga_xchg as *const () as usize as u32;
+                frame.cpu = core::ptr::from_ref(&*cpu) as usize as u32;
+                frame.bus = core::ptr::from_mut(&mut *bus) as usize as u32;
+            }
+            // The frame, code and table are live throughout this call. RAM
+            // write tags exclude watched code. The checks below qualify the
+            // continuation after an interpreted instruction.
+            unsafe {
+                let entry: Invoke = core::mem::transmute(self.entry);
+                entry(&mut frame, entry_address);
+            }
+            let ran = u64::from(budget - frame.remaining);
+            let native = ran - accounted;
+            cpu.regs = frame.regs;
+            cpu.eip = frame.eip;
+            cpu.jit_commit_flags(frame.eflags());
+            cpu.advance_tsc(native);
+            self.stats.native_steps += native;
+            #[cfg(feature = "jit-arm32-pm16")]
+            if cpu.code_default16() {
+                self.stats.native_pm16_steps += native;
+            }
+            #[cfg(feature = "jit-arm32-pm16")]
+            if matches!(frame.exit, compile::EXIT_RESUME | compile::EXIT_STRING) {
+                let code = bus.jit_code_epoch();
+                let mapping = cpu.jit_mapping_epoch();
+                let next_eip = cpu.eip.wrapping_add(frame.resume_info >> 8);
+                let suffix = frame.resume_info & 0xff;
+                let step = start.wrapping_add(ran);
+                self.stats.memory_exits += 1;
+                let one = if frame.exit == compile::EXIT_STRING {
+                    Interpreter::run_single_string16(cpu, bus, step, next_eip, frame.string_control)
+                } else {
+                    Interpreter::run_one(cpu, bus, step)
+                };
+                self.stats.interpreted_steps += one.ran;
+                let total = ran + one.ran;
+                let result = BatchResult {
+                    ran: total,
+                    stop: one.stop,
+                };
+                bus.sync_ioram(cpu);
+                if !matches!(one.stop, BatchStop::Budget)
+                    || cpu.eip != next_eip
+                    || bus.jit_code_epoch() != code
+                    || cpu.jit_mapping_epoch() != mapping
+                {
+                    return Some((result, compile::EXIT_BOUNDARY));
+                }
+                let left = u64::from(budget) - total;
+                if left == 0
+                    || left < u64::from(suffix)
+                    || bus
+                        .batch_attention_limit(start.wrapping_add(total), left)
+                        .unwrap_or((1, false))
+                        != (left, attention)
+                {
+                    return Some((result, compile::EXIT_BOUNDARY));
+                }
+                // The original block reserved its complete suffix; the miss
+                // refunded it. Charge it again before entering after the miss.
+                // Only straight-line instructions with stable segment facts resume.
+                cpu.begin_instruction();
+                cpu.segment_override = None;
+                frame.regs = cpu.regs;
+                frame.set_eflags(cpu.effective_eflags());
+                frame.remaining = left as u32 - suffix;
+                let (tlb, state) = cpu.translation_cache.jit_view();
+                frame.tlb = tlb as usize as u32;
+                frame.tlb_state = state as u32;
+                entry_address = frame.resume as usize;
+                accounted = total;
+                self.stats.pm16_resumes += 1;
+                continue;
+            }
+            #[cfg(not(feature = "jit-arm32-pm16"))]
+            let _ = (&bus, start, attention);
+            return Some((
+                BatchResult {
+                    ran,
+                    stop: BatchStop::Budget,
+                },
+                frame.exit,
+            ));
+        }
     }
 
     pub(crate) fn run_batch(
@@ -479,38 +643,76 @@ impl Engine {
         let mut cold = None::<u32>;
         while ran < budget {
             let shadowed = cpu.interrupt_shadow();
+            let cs = cpu.seg(SegmentReg::Cs);
+            #[cfg(feature = "jit-arm32-pm16")]
+            let pm16 = self.pm16
+                && cpu.code_default16()
+                && cs.limit <= 0xffff
+                && cpu.eip <= cs.limit
+                && cpu.seg(SegmentReg::Ss).flags & SEGMENT_FLAG_DEFAULT_BIG == 0;
+            #[cfg(not(feature = "jit-arm32-pm16"))]
+            let pm16 = false;
             let eligible = !shadowed
                 && !cpu.halted
-                && !cpu.code_default16()
-                && cpu.seg(SegmentReg::Cs).limit == u32::MAX
+                && cpu.cr0 & CR0_PE != 0
+                && (pm16 || (!cpu.code_default16() && cs.limit == u32::MAX))
                 && cpu.eflags & (TF | VM) == 0;
             let (limit, attention) = bus
                 .batch_attention_limit(start.wrapping_add(ran), budget - ran)
                 .unwrap_or((1, false));
             let sequential = cold.is_some_and(|eip| cpu.eip.wrapping_sub(eip).wrapping_sub(1) < 15);
             cold = None;
+            let mut sample = false;
             if eligible && sequential {
                 cold = Some(cpu.eip);
             } else if eligible {
                 self.sync(cpu, bus);
                 let native = match self.lookup(cpu, bus)? {
-                    Lookup::Native(block) => self.invoke(cpu, block, limit),
-                    Lookup::Interpret => None,
+                    Lookup::Native(block) => {
+                        self.invoke(cpu, bus, block, start.wrapping_add(ran), limit, attention)
+                    }
+                    Lookup::Interpret => {
+                        sample = pm16;
+                        None
+                    }
                     Lookup::Cold => {
-                        cold = Some(cpu.eip);
+                        if pm16 {
+                            sample = true;
+                        } else {
+                            cold = Some(cpu.eip);
+                        }
                         None
                     }
                 };
-                if let Some((executed, interpret)) = native {
+                if let Some((execution, exit)) = native {
+                    let executed = execution.ran;
                     ran += executed;
-                    self.stats.native_steps += executed;
+                    if !matches!(execution.stop, BatchStop::Budget) {
+                        return Ok(BatchResult {
+                            ran,
+                            stop: execution.stop,
+                        });
+                    }
                     if executed != 0 {
                         bus.begin_instruction(
                             start.wrapping_add(ran).wrapping_sub(1),
                             cpu.tsc().wrapping_sub(1),
                         );
                     }
-                    if executed == limit && attention {
+                    let sti = matches!(exit, compile::EXIT_STI | compile::EXIT_STI_SHADOW);
+                    if exit == compile::EXIT_STI_SHADOW {
+                        cpu.inhibit_maskable_interrupts();
+                    }
+                    if sti
+                        && crate::x86::interp::continue_after_interrupt_shadow(
+                            cpu,
+                            bus,
+                            executed < limit,
+                        )
+                    {
+                        continue;
+                    }
+                    if sti || (executed == limit && attention) {
                         return Ok(BatchResult {
                             ran,
                             stop: BatchStop::Attention {
@@ -519,13 +721,21 @@ impl Engine {
                             },
                         });
                     }
-                    if !interpret {
+                    if executed == limit || exit == compile::EXIT_BOUNDARY {
                         continue;
                     }
-                    self.stats.memory_exits += 1;
+                    self.stats.memory_exits += u64::from(exit == EXIT_INTERPRET);
+                    sample = pm16 && exit == compile::EXIT_UNSUPPORTED;
                 }
             }
-            let mut batch = if eligible || shadowed {
+            let mut batch = if sample {
+                Interpreter::run_batch(
+                    cpu,
+                    bus,
+                    start.wrapping_add(ran),
+                    (budget - ran).min(PM16_COLD_STEPS),
+                )
+            } else if eligible || shadowed {
                 Interpreter::run_one(cpu, bus, start.wrapping_add(ran))
             } else {
                 Interpreter::run_batch(cpu, bus, start.wrapping_add(ran), budget - ran)

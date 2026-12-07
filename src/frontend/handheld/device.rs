@@ -24,6 +24,10 @@ impl VmDisplay {
 /// Screen and keyboard of the handheld (or of a desktop window imitating it).
 pub trait Device {
     fn size(&self) -> (i32, i32);
+    /// Framebuffer samples across one square layout pixel.
+    fn horizontal_samples(&self) -> i32 {
+        1
+    }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String>;
     /// The local UI and optional guest pixels. Menus use `present`.
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
@@ -91,12 +95,14 @@ pub struct KeyEvent {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_os = "horizon"))]
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
 /// SIGTERM (the launcher's hold-ESC exit), SIGINT and SIGHUP request a clean
 /// stop. Without SA_RESTART, a blocked poll returns at once.
+#[cfg(not(target_os = "horizon"))]
 pub fn install_stop_signals() {
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic, which is signal-safe.

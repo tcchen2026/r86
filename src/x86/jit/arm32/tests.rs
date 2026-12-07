@@ -83,10 +83,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(bytes: &[u8]) -> Self {
-        let decoded = decode::block(bytes, 0x100, 64);
+        let decoded = decode::block_arm(bytes, 0x100, 64);
+        Self::from_block(bytes, decoded, ALL_FACTS)
+    }
+
+    fn from_block(bytes: &[u8], decoded: decode::Block, facts: u32) -> Self {
         assert_eq!(decoded.byte_len, bytes.len(), "decode {bytes:02x?}");
-        let compiled = compile::block(&decoded, ALL_FACTS)
-            .unwrap_or_else(|| panic!("native block {bytes:02x?}"));
+        let compiled =
+            compile::block(&decoded, facts).unwrap_or_else(|| panic!("native block {bytes:02x?}"));
         assert_eq!(
             compiled.instructions as usize,
             decoded.instructions.len(),
@@ -94,8 +98,8 @@ impl Fixture {
         );
         let mut arena = Arena::new(1 << 16).unwrap();
         let shared = compile::shared();
-        let entry = arena.publish(&shared.words).unwrap();
-        let block = arena.publish(&compiled.words).unwrap();
+        let entry = arena.publish(&shared.words).unwrap().unwrap();
+        let block = arena.publish(&compiled.words).unwrap().unwrap();
         let miss = (entry + shared.miss * 4) as u32;
         Self {
             _arena: arena,
@@ -116,14 +120,14 @@ impl Fixture {
             remaining: budget,
             table: self.table.as_ptr() as usize as u32,
             dispatch: self.dispatch as u32,
+            popf_mask: crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0),
             ..Frame::default()
         };
         frame.set_eflags(cpu.effective_eflags());
         let (tlb, state) = cpu.translation_cache.jit_view();
         frame.tlb = tlb as usize as u32;
         frame.tlb_state = state as u32;
-        // SAFETY: test-owned arena, table and frame; the TLB view is empty,
-        // so memory instructions take their precise exits.
+        // The test owns the arena, table, frame and any installed RAM grants.
         unsafe {
             let entry: unsafe extern "C" fn(*mut Frame, usize) = core::mem::transmute(self.entry);
             entry(&mut frame, self.block);
@@ -138,6 +142,135 @@ impl Fixture {
             assert_eq!(executed, self.count);
         }
         frame
+    }
+}
+
+#[test]
+fn arm_jit_kernel_stack_and_flags_match_interpretation() {
+    use crate::x86::LinearAddr;
+    use crate::x86::cpu::{EFLAGS_IF, SegmentCache, SegmentReg};
+    use crate::x86::mem::BackingToken;
+
+    for bytes in [&[0x60][..], &[0x61], &[0x9c], &[0x9d], &[0xfa], &[0xfb]] {
+        let fixture = Fixture::new(bytes);
+        for (ring, iopl) in [(0, 0), (3, 0), (3, 3)] {
+            for interrupt in [0, EFLAGS_IF] {
+                let mut cpu = initial(19);
+                cpu.set_seg_cache(
+                    SegmentReg::Cs,
+                    SegmentCache::new(8 | ring, 0, u32::MAX, 0xc09b | (ring << 5)),
+                );
+                cpu.regs[4] = 0x1081; // ARMv6 permits unaligned scalar words.
+                let flags = 0x0001_0897 | (iopl << 12) | interrupt;
+                cpu.replace_eflags(flags);
+                let mut oracle = cpu.clone();
+                let mut reference = Bytes((0..0x2000).map(|i| (i ^ (i >> 4)) as u8).collect());
+                reference.0[0x100] = bytes[0];
+                let image = 0x0025_7cd7u32; // RF, IOPL and status bits, TF and IF clear.
+                reference.0[0x1081..0x1085].copy_from_slice(&image.to_le_bytes());
+                let mut memory = reference.0.clone();
+                cpu.fill_cached_write_translation(
+                    LinearAddr(0x1000),
+                    BackingToken(memory[0x1000..].as_mut_ptr() as usize as u64),
+                    ring == 3,
+                );
+                let (frame, ran) = fixture.run_with(&mut cpu, 1);
+                if ring > iopl as u16 && matches!(bytes[0], 0xfa | 0xfb) {
+                    assert_eq!(
+                        (ran, frame.exit, frame.eip),
+                        (0, compile::EXIT_INTERPRET, 0x100)
+                    );
+                    assert_eq!(frame.eflags(), flags);
+                    continue;
+                }
+                let expected = Interpreter::run_one(&mut oracle, &mut reference, 0);
+                assert_eq!(ran as u64, expected.ran);
+                assert_eq!(
+                    (frame.eip, frame.regs, frame.eflags()),
+                    (oracle.eip, oracle.regs, oracle.effective_eflags()),
+                    "opcode {:02x} ring {ring}",
+                    bytes[0]
+                );
+                assert_eq!(memory, reference.0);
+                if bytes[0] == 0xfb {
+                    assert_eq!(
+                        frame.exit == compile::EXIT_STI_SHADOW,
+                        oracle.interrupt_shadow()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn arm_jit_stack_guards_precede_effects() {
+    use crate::x86::LinearAddr;
+    use crate::x86::mem::BackingToken;
+
+    for (opcode, esp, image) in [
+        (0x60, 0x1008, 0u32),
+        (0x61, 0x1ff0, 0),
+        (0x9d, 0x1100, 1 << 8),
+        (0x9d, 0x1100, 1 << 9),
+    ] {
+        let mut cpu = initial(3);
+        cpu.replace_eflags(2);
+        cpu.regs[4] = esp;
+        let mut memory = alloc::vec![0x5a; 0x3000];
+        memory[esp as usize..esp as usize + 4].copy_from_slice(&image.to_le_bytes());
+        let untouched = memory.clone();
+        let first_page = if opcode == 0x60 { 0 } else { 0x1000 };
+        cpu.fill_cached_write_translation(
+            LinearAddr(first_page),
+            BackingToken(memory[first_page as usize..].as_mut_ptr() as usize as u64),
+            false,
+        );
+        let (frame, ran) = Fixture::new(&[opcode]).run_with(&mut cpu, 1);
+        assert_eq!(
+            (ran, frame.exit, frame.eip),
+            (0, compile::EXIT_INTERPRET, 0x100)
+        );
+        assert_eq!((frame.regs, frame.eflags()), (cpu.regs, 2));
+        assert_eq!(memory, untouched);
+    }
+}
+
+#[cfg(arm32_pm16)]
+#[test]
+fn arm_jit_pm16_carry_rotates_and_loop_counts_match_interpreter() {
+    use crate::x86::cpu::{SegmentCache, SegmentReg};
+    for bytes in [
+        &[0xd0, 0xd0][..],
+        &[0xd0, 0xdc],
+        &[0xd1, 0xd3],
+        &[0xd1, 0xda],
+        &[0xe0, 0x10],
+        &[0xe1, 0x10],
+        &[0xe2, 0x10],
+        &[0x67, 0xe2, 0x10],
+    ] {
+        let decoded = decode::block_arm_code16(bytes, 0x100, 1);
+        let fixture = Fixture::from_block(bytes, decoded, compile::CODE16 | 0xffff0000);
+        let mut mem = Bytes(alloc::vec![0; 0x1000]);
+        mem.0[0x100..0x100 + bytes.len()].copy_from_slice(bytes);
+        for seed in 0..64 {
+            let mut cpu = initial(seed);
+            cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0xffff, 0x9b));
+            cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0, 0xffff, 0x93));
+            cpu.regs[1] = [0, 1, 2, 0x43210001][seed as usize % 4];
+            let mut oracle = cpu.clone();
+            let got = fixture.run(&mut cpu);
+            assert_eq!(
+                Interpreter::run_batch(&mut oracle, &mut mem, 0, 1).stop,
+                BatchStop::Budget
+            );
+            assert_eq!(
+                (got.eip, got.regs, got.eflags() | 2),
+                (oracle.eip, oracle.regs, oracle.effective_eflags()),
+                "{bytes:02x?} seed={seed}"
+            );
+        }
     }
 }
 

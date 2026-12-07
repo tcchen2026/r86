@@ -24,12 +24,16 @@ handheld-frontend = ["host", "toml/display"]
 # The same app in a desktop window with ./tmp/handheld data, for trying it
 # without the device.
 handheld-sdl = ["handheld-frontend"]
+# Nintendo 3DS hardware for the shared handheld frontend.
+3ds-frontend = ["handheld-frontend", "mcu", "jit-arm32-pm16"]
 # The C API linked into the Mac app (apple/), built as a staticlib.
 apple = ["host", "toml/display"]
 # The Windows app (win32/, amd64 and arm64): VM library and VM windows on
 # Win32 and GDI, built with MinGW.
 win32-frontend = ["host", "toml/display"]
 jit = ["dep:hashbrown", "dep:dlmalloc"]
+# ARM11 translation of protected-mode code with 16-bit code and stack segments.
+jit-arm32-pm16 = ["jit"]
 # Compilation timing and unsupported-opcode counts, excluded from timing builds.
 jit-profile = ["jit"]
 # Thumb-2 backend for Armv7-M/Armv8-M Mainline cores (Cortex-M33 class). On

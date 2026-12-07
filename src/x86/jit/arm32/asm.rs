@@ -403,6 +403,10 @@ impl Assembler {
         self.emit(0xe12f_ff10 | u32::from(rm.0));
     }
 
+    pub fn blx(&mut self, rm: Reg) {
+        self.emit(0xe12f_ff30 | u32::from(rm.0));
+    }
+
     pub fn mrs(&mut self, rd: Reg) {
         self.emit(0xe10f_0000 | u32::from(rd.0) << 12);
     }

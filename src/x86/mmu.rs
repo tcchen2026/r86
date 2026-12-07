@@ -547,15 +547,64 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
         test,
         all(feature = "wasm-jit", target_arch = "wasm32"),
         all(feature = "r86chip", target_arch = "riscv32"),
+        arm32_pm16,
         a64_jit
     )
 ))]
+// ARM11 fills need only the physical address. TLB-refill backends also use
+// the page-table words and backing tokens to revalidate their translations.
+#[cfg_attr(all(arm32_pm16, not(test)), allow(dead_code))]
 struct ResidentPage {
     root: BackingToken,
     leaf: BackingToken,
     pde: u32,
     pte: u32,
     phys: PhysAddr,
+}
+
+/// A byte RMW may call the VGA device directly only after the writable
+/// translation is resident. The ordinary walker owns faults and A/D updates.
+#[cfg(all(arm32_pm16, feature = "machine"))]
+pub(crate) fn resident_write_phys(
+    cpu: &Cpu,
+    bus: &mut impl Bus,
+    linear: LinearAddr,
+) -> Option<PhysAddr> {
+    // XCHG reads before it writes. A still-valid read grant takes precedence
+    // over newer guest page-table contents until the guest invalidates it.
+    if cpu
+        .translation_cache
+        .lookup(linear, cpu.cpl() == 3, false)
+        .is_some()
+    {
+        return None;
+    }
+    if cpu.cr0 & CR0_PG == 0 {
+        Some(PhysAddr(u64::from(linear.0)))
+    } else {
+        resident_page(cpu, bus, linear, true).map(|page| page.phys)
+    }
+}
+
+/// A paged Win16 fill can reach a device that has no direct write pointer.
+/// Inspect only resident page tables. The scalar store owns faults, A/D work
+/// and devices that cannot accept the entire ordered fill.
+#[cfg(arm32_pm16)]
+pub(crate) fn try_pm16_device_fill<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    width: u8,
+    value: u32,
+    units: u32,
+) -> Result<bool, Fault> {
+    let Some(page) = resident_page(cpu, bus, linear, true) else {
+        return Ok(false);
+    };
+    if !bus.device_write_width_supported(page.phys, units * u32::from(width)) {
+        return Ok(false);
+    }
+    write_probed_phys_repeat(cpu, bus, page.phys, width, value, units)
 }
 
 /// Qualify only the current execute page without fetching an instruction or
@@ -599,6 +648,7 @@ pub(crate) fn try_resident_fetch_translation<B: Bus>(
         test,
         all(feature = "wasm-jit", target_arch = "wasm32"),
         all(feature = "r86chip", target_arch = "riscv32"),
+        arm32_pm16,
         a64_jit
     )
 ))]

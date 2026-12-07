@@ -41,7 +41,7 @@ impl AudioOutput {
     }
 
     /// Sound is optional on handhelds: without an audio device the VM runs silent.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "horizon")))]
     pub fn handheld() -> Self {
         // The handheld owns SDL video through dlopen. Do not create an sdl2
         // crate Sdl owner here: its final drop calls SDL_Quit for all subsystems.
@@ -49,6 +49,19 @@ impl AudioOutput {
             .inspect_err(|err| eprintln!("r86: {err}; continuing without sound"))
             .ok()
             .map(Playback::Dynamic);
+        Self {
+            wav: None,
+            playback,
+            samples: Vec::new(),
+            dropped: 0,
+            volume: 100,
+            rendering: false,
+        }
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub fn handheld() -> Self {
+        let playback = Playback::new().inspect_err(|e| eprintln!("{e}")).ok();
         Self {
             wav: None,
             playback,
@@ -162,20 +175,46 @@ impl Drop for Wav {
     }
 }
 
+#[cfg(target_os = "horizon")]
+unsafe extern "C" {
+    fn r86_3ds_audio_open() -> i32;
+    fn r86_3ds_audio_write(samples: *const i16, frames: usize);
+    fn r86_3ds_audio_close();
+}
+#[cfg(target_os = "horizon")]
+struct Ndsp;
+#[cfg(target_os = "horizon")]
+impl Drop for Ndsp {
+    fn drop(&mut self) {
+        unsafe { r86_3ds_audio_close() }
+    }
+}
+
 enum Playback {
+    #[cfg(target_os = "horizon")]
+    Ndsp(Ndsp),
     #[cfg(feature = "sdl2-frontend")]
     Linked(LinkedPlayback),
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "horizon")))]
     Dynamic(dynamic::Playback),
 }
 
 impl Playback {
     fn new() -> Result<Self, String> {
+        #[cfg(target_os = "horizon")]
+        {
+            let rc = unsafe { r86_3ds_audio_open() };
+            return if rc == 0 {
+                Ok(Self::Ndsp(Ndsp))
+            } else {
+                Err(format!("3DS audio unavailable ({rc:#x})"))
+            };
+        }
         #[cfg(feature = "sdl2-frontend")]
         {
             return LinkedPlayback::new().map(Self::Linked);
         }
-        #[cfg(all(unix, not(feature = "sdl2-frontend")))]
+        #[cfg(all(unix, not(target_os = "horizon"), not(feature = "sdl2-frontend")))]
         {
             return dynamic::Playback::new().map(Self::Dynamic);
         }
@@ -187,9 +226,14 @@ impl Playback {
 
     fn write(&mut self, samples: &[i16]) -> Result<(), String> {
         match self {
+            #[cfg(target_os = "horizon")]
+            Self::Ndsp(_) => {
+                unsafe { r86_3ds_audio_write(samples.as_ptr(), samples.len() / 2) };
+                Ok(())
+            }
             #[cfg(feature = "sdl2-frontend")]
             Self::Linked(p) => p.write(samples),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "horizon")))]
             Self::Dynamic(p) => p.write(samples),
             #[cfg(all(not(unix), not(feature = "sdl2-frontend")))]
             _ => {
@@ -200,7 +244,7 @@ impl Playback {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "horizon")))]
 mod dynamic {
     use super::SAMPLE_RATE;
     use std::ffi::{CStr, c_char, c_int, c_void};
@@ -403,7 +447,7 @@ mod tests {
     #[test]
     #[ignore = "requires SDL2; set SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy"]
     fn sound_sdl_audio_abi_and_queue() {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "horizon")))]
         // SAFETY: the SDL2 declarations match SDL.h; this test owns and closes
         // a video-subsystem reference to model the handheld's separate owner.
         unsafe {

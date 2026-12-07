@@ -1,6 +1,8 @@
 //! Persistent VM definitions (`<library>/<name>/vm.toml`), independent of any
 //! UI. A VM owns its directory; its disk may live inside it or elsewhere.
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
+#[cfg(not(target_os = "horizon"))]
+use std::fs::{OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,8 @@ pub struct Vm {
     pub os: String,
     pub memory: u32,
     pub disk: PathBuf,
+    /// Guest writes to a frozen base live in RAM for one session.
+    pub frozen: bool,
     pub disk_mib: u64,
     pub iso: Option<PathBuf>,
     pub cdrom: bool,
@@ -69,7 +73,10 @@ pub fn list(root: &Path) -> Vec<Result<Vm, String>> {
     let mut vms: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.join(CONFIG).is_file())
+        .filter(|path| {
+            path.join(CONFIG).is_file()
+                || cfg!(target_os = "horizon") && path.join("vm.toml.prev").is_file()
+        })
         .map(|path| {
             let label = path.file_name().unwrap_or_default().to_string_lossy();
             Vm::load(path.clone()).map_err(|err| format!("{label}: {err}"))
@@ -133,6 +140,12 @@ pub fn suggested_name(root: &Path, base: &str) -> String {
         .unwrap()
 }
 
+#[cfg(target_os = "horizon")]
+pub fn lock_vm(directory: &Path) -> Result<r86::horizon::PathLock, String> {
+    r86::horizon::PathLock::acquire(directory, true).map_err(|e| format!("Cannot lock VM: {e}"))
+}
+
+#[cfg(not(target_os = "horizon"))]
 pub fn lock_vm(directory: &Path) -> Result<File, String> {
     let file = OpenOptions::new()
         .create(true)
@@ -156,6 +169,7 @@ impl Vm {
         let directory = root.join(&name);
         Self {
             disk: directory.join(format!("{name}.vhd")),
+            frozen: false,
             directory,
             name,
             os: preset.name.into(),
@@ -206,7 +220,16 @@ impl Vm {
     }
 
     pub fn load(directory: PathBuf) -> Result<Self, String> {
-        let text = fs::read_to_string(directory.join(CONFIG)).map_err(|err| err.to_string())?;
+        let text = fs::read_to_string(directory.join(CONFIG));
+        #[cfg(target_os = "horizon")]
+        let text = text.or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                fs::read_to_string(directory.join("vm.toml.prev"))
+            } else {
+                Err(e)
+            }
+        });
+        let text = text.map_err(|err| err.to_string())?;
         Self::from_toml(directory, &text)
     }
 
@@ -235,6 +258,15 @@ impl Vm {
             match table.get(key) {
                 None => Ok(None),
                 Some(Value::String(value)) if !value.is_empty() => {
+                    #[cfg(target_os = "horizon")]
+                    {
+                        if let Some(rest) = value.strip_prefix("sdmc:/") {
+                            return Ok(Some(Path::new("/").join(rest)));
+                        }
+                        if value.starts_with("romfs:/") {
+                            return Ok(Some(PathBuf::from(value)));
+                        }
+                    }
                     let p = PathBuf::from(value);
                     Ok(Some(if p.is_absolute() {
                         p
@@ -253,6 +285,11 @@ impl Vm {
                 .map_err(|_| "Memory value is too large")?,
             disk_mib: number("disk-mib")?,
             disk: path("disk")?.ok_or("Missing disk path")?,
+            frozen: match table.get("hdd-frozen") {
+                None => false,
+                Some(Value::Boolean(value)) => *value,
+                _ => return Err("Invalid hdd-frozen setting".into()),
+            },
             iso: path("iso")?,
             bios: path("bios")?,
             vga_bios: path("vga-bios")?,
@@ -319,6 +356,9 @@ impl Vm {
         ] {
             table.insert(key.into(), Value::Integer(value as i64));
         }
+        if self.frozen {
+            table.insert("hdd-frozen".into(), Value::Boolean(true));
+        }
         table.insert("cdrom".into(), Value::Boolean(self.cdrom));
         table.insert("network".into(), Value::Boolean(self.network));
         table.insert("usb-tablet".into(), Value::Boolean(self.usb_tablet));
@@ -346,10 +386,31 @@ impl Vm {
             let mut file = File::create(&temp)?;
             file.write_all(config.as_bytes())?;
             file.sync_all()?;
-            fs::rename(&temp, self.directory.join(CONFIG))?;
+            drop(file);
+            let dest = self.directory.join(CONFIG);
+            #[cfg(target_os = "horizon")]
+            {
+                // libctru replaces an SD file by deleting the destination first.
+                // Keep the last complete definition readable through either rename.
+                let prev = self.directory.join("vm.toml.prev");
+                if dest.exists() {
+                    fs::rename(&dest, &prev)?;
+                }
+                if let Err(error) = fs::rename(&temp, &dest) {
+                    if prev.is_file() {
+                        fs::rename(&prev, &dest)?;
+                    }
+                    return Err(error);
+                }
+                if prev.is_file() {
+                    fs::remove_file(prev)?;
+                }
+            }
+            #[cfg(not(target_os = "horizon"))]
+            fs::rename(&temp, dest)?;
             // Makes the rename durable. Windows cannot open a directory as a
             // file and std offers no equivalent there.
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "horizon")))]
             File::open(&self.directory)?.sync_all()?;
             Ok(())
         })();
@@ -502,9 +563,9 @@ impl Vm {
             0x000c_0000,
             &read(self.vga_bios.as_deref().unwrap_or(&firmware.join(vga_bios)))?,
         )?;
-        let disk = Disk::open(&self.disk, true)
+        let disk = Disk::open(&self.disk, !self.frozen)
             .map_err(|err| format!("Cannot open disk {}: {err}", self.disk.display()))?;
-        machine.attach_disk(disk);
+        machine.attach_disk(if self.frozen { disk.frozen() } else { disk });
         if self.cdrom {
             match &self.iso {
                 Some(iso) => {
@@ -565,15 +626,28 @@ mod tests {
         assert_eq!((reopened.volume, reopened.network), (25, false));
         assert!(reopened.usb_tablet);
         assert!(reopened.iso.is_none());
+        assert!(!reopened.frozen);
         let lock = lock_vm(&vm.directory).unwrap();
         assert!(vm.save().is_err());
         assert!(vm.delete().is_err());
         drop(lock);
         vm.memory = 32;
+        vm.frozen = true;
         vm.save().unwrap();
         let listed = list(&root);
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].as_ref().unwrap().memory, 32);
+        let saved = listed[0].as_ref().unwrap();
+        assert_eq!(saved.memory, 32);
+        assert!(saved.frozen);
+        {
+            let mut machine = saved
+                .machine(Path::new("firmware/seabios"), "vgabios-stdvga.bin")
+                .unwrap();
+            let disk = machine.hdd_mut().unwrap();
+            disk.write(0, &[0x5a; 512]).unwrap();
+            disk.flush().unwrap();
+        }
+        assert_eq!(fs::read(&vm.disk).unwrap(), original);
         vm.delete().unwrap();
         assert!(list(&root).is_empty());
         fs::remove_dir_all(root).unwrap();

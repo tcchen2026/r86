@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,11 @@ use crate::vm_store::{self, Vm};
 use crate::ws_frontend::Remote;
 
 /// Guest instructions between input polls: a few milliseconds on a Cortex-A53.
-const SLICE_STEPS: u64 = 200_000;
+const SLICE_STEPS: u64 = if cfg!(target_os = "horizon") {
+    32_768
+} else {
+    200_000
+};
 const FRAME_INTERVAL: Duration = Duration::from_millis(40);
 const TOAST: Duration = Duration::from_secs(4);
 /// The shared VGA BIOS offers twice the CardputerZero panel size, 640x340,
@@ -123,6 +128,8 @@ struct Session<'a> {
     native_text: bool,
     blink_phase: u128,
     remote: Option<Remote>,
+    #[cfg(target_os = "horizon")]
+    remote_start: Option<std::thread::JoinHandle<Result<Remote, String>>>,
     /// What the panel last showed for a remote-held VM: (off, clients).
     remote_shown: Option<(bool, usize)>,
     /// The last display mode shown, for the run's events.
@@ -187,7 +194,7 @@ fn run_locked(
     audio.set_volume(&mut machine, vm.volume);
     let remote = if remote {
         machine.power_off()?;
-        Some(start_remote(ctx)?)
+        Some(start_remote(ctx.iso.clone(), ctx.share.join(TOOLS_ISO))?)
     } else {
         None
     };
@@ -217,7 +224,11 @@ fn run_locked(
         modifiers: Modifiers::default(),
         rgba: Vec::new(),
         frame: (0, 0),
-        guest: Canvas::new(canvas.width, canvas.height),
+        guest: Canvas::with_horizontal_samples(
+            canvas.width,
+            canvas.height,
+            device.horizontal_samples(),
+        ),
         overlay: None,
         labels: Rc::new(RefCell::new(OverlayLabels::default())),
         toast: None,
@@ -225,6 +236,8 @@ fn run_locked(
         native_text: false,
         blink_phase: 0,
         remote,
+        #[cfg(target_os = "horizon")]
+        remote_start: None,
         remote_shown: None,
         display: None,
         osk: Osk::new(),
@@ -257,7 +270,25 @@ impl Session<'_> {
         let mut events = Vec::new();
         let mut next_frame = Instant::now();
         let started = Instant::now();
+        #[cfg(target_os = "horizon")]
+        let mut progress = super::ctr::VmProgress::new(self.machine.step_count());
         loop {
+            #[cfg(target_os = "horizon")]
+            progress.update(&self.machine);
+            #[cfg(target_os = "horizon")]
+            if self
+                .remote_start
+                .as_ref()
+                .is_some_and(|job| job.is_finished())
+            {
+                let job = self.remote_start.take().unwrap();
+                let result = job
+                    .join()
+                    .unwrap_or_else(|_| Err("Remote startup failed".into()));
+                self.finish_remote_start(result);
+                *self.labels.borrow_mut() = self.current_labels(device);
+                self.redraw = true;
+            }
             if stop_requested() {
                 return Ok(End::Signal);
             }
@@ -557,20 +588,7 @@ impl Session<'_> {
                 w as usize,
                 whole,
             ),
-            View::Aspect => {
-                // Shrink to fit, keeping the aspect ratio; never enlarge past 2x.
-                let scale = (c.width as f32 / w as f32)
-                    .min(c.height as f32 / h as f32)
-                    .min(2.0);
-                let (dw, dh) = ((w as f32 * scale) as i32, (h as f32 * scale) as i32);
-                let to = Rect {
-                    x: (c.width - dw) / 2,
-                    y: (c.height - dh) / 2,
-                    w: dw,
-                    h: dh,
-                };
-                c.blit_rgba(to, &self.rgba, w as usize, whole);
-            }
+            View::Aspect => c.blit_aspect_rgba(&self.rgba, w as usize, whole),
             View::Integer => {
                 let k = if w <= c.width {
                     (c.width / w).min(c.height / h).max(1)
@@ -621,7 +639,7 @@ impl Session<'_> {
     fn refresh_display(&mut self, device: &dyn Device) {
         let (w, h) = device.guest_size();
         if (w, h) != (self.guest.width, self.guest.height) {
-            self.guest = Canvas::new(w, h);
+            self.guest = Canvas::with_horizontal_samples(w, h, device.horizontal_samples());
         }
         if device.display() != VmDisplay::Hdmi {
             self.render_guest();
@@ -946,18 +964,27 @@ impl Session<'_> {
                     remote.close(&mut self.machine);
                     self.event("remote management stopped");
                     self.notify("Remote management stopped");
+                    #[cfg(target_os = "horizon")]
+                    super::ctr::remote_status("Remote off");
                 } else {
-                    match start_remote(self.ctx) {
-                        Ok(mut remote) => {
-                            self.event(&format!("remote management at {}", remote.url()));
-                            remote.set_running(&self.machine, true);
-                            self.remote = Some(remote);
-                            close = false;
+                    let iso = self.ctx.iso.clone();
+                    let tools = self.ctx.share.join(TOOLS_ISO);
+                    #[cfg(target_os = "horizon")]
+                    if self.remote_start.is_none() {
+                        super::ctr::remote_status("Starting remote console...");
+                        match std::thread::Builder::new()
+                            .stack_size(256 << 10)
+                            .spawn(move || start_remote(iso, tools))
+                        {
+                            Ok(job) => self.remote_start = Some(job),
+                            Err(e) => {
+                                self.finish_remote_start(Err(e.to_string()));
+                            }
                         }
-                        Err(err) => {
-                            self.event(&err);
-                            self.notify(&err);
-                        }
+                    }
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        close = !self.finish_remote_start(start_remote(iso, tools));
                     }
                 }
             }
@@ -968,6 +995,27 @@ impl Session<'_> {
         *self.labels.borrow_mut() = self.current_labels(device);
         self.redraw = true;
         Ok(None)
+    }
+
+    fn finish_remote_start(&mut self, result: Result<Remote, String>) -> bool {
+        match result {
+            Ok(mut remote) => {
+                let url = remote.url();
+                self.event(&format!("remote management at {url}"));
+                #[cfg(target_os = "horizon")]
+                super::ctr::remote_status(&url);
+                remote.set_running(&self.machine, true);
+                self.remote = Some(remote);
+                true
+            }
+            Err(err) => {
+                #[cfg(target_os = "horizon")]
+                super::ctr::remote_status(&err);
+                self.event(&err);
+                self.notify(&err);
+                false
+            }
+        }
     }
 }
 
@@ -981,11 +1029,11 @@ pub fn console_listener() -> Result<TcpListener, String> {
 }
 
 /// Discs from the browser are saved in the CD folder, beside the others.
-fn start_remote(ctx: &Ctx) -> Result<Remote, String> {
+fn start_remote(iso: PathBuf, tools: PathBuf) -> Result<Remote, String> {
     let listener = console_listener()?;
-    let (iso, tools) = (Some(ctx.iso.clone()), ctx.share.join(TOOLS_ISO));
-    let remote = Remote::new(listener, SLICE_STEPS, None, false, iso, tools, None)?;
-    // The device log also gets the address, for setups without a view of the panel.
+    let remote = Remote::new(listener, SLICE_STEPS, None, false, Some(iso), tools, None)?;
+    // On 3DS the UI thread displays the address on the lower LCD.
+    #[cfg(not(target_os = "horizon"))]
     eprintln!("r86-handheld: remote management at {}", remote.url());
     Ok(remote)
 }

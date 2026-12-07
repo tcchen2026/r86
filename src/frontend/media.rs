@@ -15,7 +15,11 @@ use r86::iso9660::{IsoBuilder, IsoTime};
 
 /// Largest image one upload may stage. An in-memory image stays in host
 /// memory while inserted.
-pub const MEDIA_LIMIT: u64 = 1 << 30;
+pub const MEDIA_LIMIT: u64 = if cfg!(target_os = "horizon") {
+    4 << 20
+} else {
+    1 << 30
+};
 const SECTOR: u64 = 2048;
 /// Disk image extensions an import accepts, as the New VM wizard lists them.
 #[allow(dead_code)] // The handheld's import page; r86-run has none.
@@ -130,7 +134,7 @@ impl Upload {
 
     pub fn begin_file(&mut self, path: &str, size: u64) -> Result<(), String> {
         let (builder, open) = self.files_mut()?;
-        if builder.len() + size.div_ceil(SECTOR) * SECTOR > MEDIA_LIMIT {
+        if size.div_ceil(SECTOR) > MEDIA_LIMIT.saturating_sub(builder.len()) / SECTOR {
             return Err(limit_error());
         }
         builder.begin_file(path, size)?;
@@ -326,7 +330,21 @@ fn safe_stem(name: &str, ext: &str) -> String {
 }
 
 /// Bytes available to this user in `dir`'s file system.
-#[cfg(unix)]
+#[cfg(target_os = "horizon")]
+fn free_space(dir: &Path) -> std::io::Result<u64> {
+    unsafe extern "C" {
+        fn r86_3ds_free_space(dir: *const std::ffi::c_char, free: &mut u64) -> i32;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut free = 0;
+    if unsafe { r86_3ds_free_space(path.as_ptr(), &mut free) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
+#[cfg(all(unix, not(target_os = "horizon")))]
 fn free_space(dir: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;

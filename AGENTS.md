@@ -86,12 +86,14 @@ Read r86chip/README.md if you are working on it.
   correctness and measured benefit on these workloads, not by native ISA coverage.
 - Rule: real mode and virtual-8086 mode are interpreter-only for every code
   generator. A 16-bit protected-mode code segment (CS default size 16)
-  compiles only on A64, and only with a 16-bit stack (SS.B=0); ARMv6K, Wasm
-  and r86chip leave it to the interpreter. The test is the code segment's
-  default size, not the operand size: 32-bit code using 16-bit operands or
-  66h/67h prefixes compiles everywhere. A64's exception rests on Windows 95
-  apps after boot running 10.5% faster on the Pi 5 (task J16, 2026-11-17);
-  extend it to another generator only with a measurement on that target.
+  compiles on A64 and the 3DS ARMv6K backend with a 16-bit stack (SS.B=0).
+  ARMv6K also requires an inclusive CS limit of at most 0xffff. Wasm and
+  r86chip interpret these segments. In a 32-bit code segment, 16-bit operands
+  and 66h/67h prefixes compile everywhere. The A64 decision rests on Windows
+  95 apps after boot running 10.5% faster on the Pi 5 (task J16, 2026-11-17).
+  The [ARMv6K validation](design/VALIDATION.md#optional-armv6k-3ds-jit-checks)
+  records the physical 3DS measurement. Extend this to another generator only
+  with a measurement on that target.
 - BIOS/setup paths, mode transitions, cold code and uncommon/complex
   instructions may also stay in the shared interpreter. Native coverage for
   every x86 mode is not a requirement for either JIT or the FPGA extensions.

@@ -1,5 +1,12 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(target_os = "horizon")]
+#[path = "ctr/socket.rs"]
+mod ctr_socket;
+#[cfg(target_os = "horizon")]
+use ctr_socket::Socket;
+#[cfg(not(target_os = "horizon"))]
+type Socket = TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,7 +77,7 @@ pub enum Message {
 }
 
 pub struct WebSocket {
-    stream: TcpStream,
+    stream: Socket,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -89,13 +96,14 @@ impl WebSocket {
     // HTTP and WebSocket share a port. Only the embedded page is served; no
     // guest or host files are exposed by URL. Each connection has its own I/O
     // worker so a slow reader never holds the machine thread.
-    pub fn accept(
-        mut stream: TcpStream,
-        access: Option<&AccessCode>,
-    ) -> Result<Option<Self>, String> {
+    pub fn accept(stream: TcpStream, access: Option<&AccessCode>) -> Result<Option<Self>, String> {
         stream
             .set_nodelay(true)
             .map_err(|err| format!("failed to set TCP_NODELAY: {err}"))?;
+        #[cfg(not(target_os = "horizon"))]
+        let mut stream = stream;
+        #[cfg(target_os = "horizon")]
+        let mut stream = Socket::new(stream).map_err(|e| e.to_string())?;
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
@@ -180,11 +188,17 @@ impl WebSocket {
             )?;
             return Ok(None);
         }
-        Self::upgrade(stream, &request).map(Some)
+        Self::upgrade_socket(stream, &request).map(Some)
     }
 
     /// Upgrade after the caller has checked its route, Host and Origin.
-    pub fn upgrade(mut stream: TcpStream, request: &str) -> Result<Self, String> {
+    pub fn upgrade(stream: TcpStream, request: &str) -> Result<Self, String> {
+        #[cfg(target_os = "horizon")]
+        let stream = Socket::new(stream).map_err(|e| e.to_string())?;
+        Self::upgrade_socket(stream, request)
+    }
+
+    fn upgrade_socket(mut stream: Socket, request: &str) -> Result<Self, String> {
         if !header_value(request, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
             || header_value(request, "sec-websocket-version") != Some("13")
         {
@@ -393,7 +407,7 @@ pub struct HttpRequest {
 impl HttpRequest {
     /// Bounded HTTP/1.1 request, preserving binary bytes read with the headers.
     /// Chunked transfer/pipelining is not part of these local endpoints.
-    pub fn read(stream: &mut TcpStream, max_body: usize) -> Result<Self, String> {
+    pub fn read(stream: &mut impl Read, max_body: usize) -> Result<Self, String> {
         let mut bytes = Vec::new();
         let mut tmp = [0u8; 512];
         let end = loop {
@@ -436,12 +450,12 @@ impl HttpRequest {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<String, String> {
+fn read_http_request(stream: &mut impl Read) -> Result<String, String> {
     HttpRequest::read(stream, 0).map(|request| request.headers)
 }
 
 pub fn http_reply(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: &str,
     mime: &str,
     body: &[u8],
@@ -450,7 +464,7 @@ pub fn http_reply(
 }
 
 pub fn http_reply_headers(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: &str,
     mime: &str,
     headers: &str,

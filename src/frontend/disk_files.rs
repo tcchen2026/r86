@@ -80,6 +80,16 @@ pub fn list(disk: &mut Disk, path: &str) -> Result<String, String> {
 pub fn read(disk: &mut Disk, path: &str) -> Result<Vec<u8>, String> {
     on_drive(disk, path, |root, path, _| {
         let mut file = root.open_file(path)?;
+        #[cfg(target_os = "horizon")]
+        {
+            use std::io::{Seek, SeekFrom};
+            if file.seek(SeekFrom::End(0))? > super::media::MEDIA_LIMIT {
+                return Err(std::io::Error::other(
+                    "File exceeds the handheld transfer buffer",
+                ));
+            }
+            file.seek(SeekFrom::Start(0))?;
+        }
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
         Ok(data)

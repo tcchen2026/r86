@@ -1629,6 +1629,8 @@ pub struct Remote {
     port: u16,
     /// Bound to loopback: only this computer can connect.
     local: bool,
+    #[cfg(target_os = "horizon")]
+    lan_host: Option<String>,
     access: Option<Arc<ws::AccessCode>>,
     stop: Arc<AtomicBool>,
 }
@@ -1664,6 +1666,8 @@ impl Remote {
         let local = listener
             .local_addr()
             .is_ok_and(|addr| addr.ip().is_loopback());
+        #[cfg(target_os = "horizon")]
+        let lan_host = if local { None } else { lan_address() };
         let access = access.map(Arc::new);
         let (rx, port, stop) = listen(listener, access.clone())?;
         let mut service = Service::new();
@@ -1677,6 +1681,8 @@ impl Remote {
             record,
             port,
             local,
+            #[cfg(target_os = "horizon")]
+            lan_host,
             access,
             stop,
         })
@@ -1689,7 +1695,11 @@ impl Remote {
         let host = if self.local {
             "127.0.0.1".into()
         } else {
-            lan_address().unwrap_or_else(|| "this-device".into())
+            #[cfg(target_os = "horizon")]
+            let host = self.lan_host.clone();
+            #[cfg(not(target_os = "horizon"))]
+            let host = lan_address();
+            host.unwrap_or_else(|| "this-device".into())
         };
         let mut url = format!("http://{host}:{}/", self.port);
         if let Some(access) = &self.access {
@@ -2034,52 +2044,79 @@ impl Drop for Import {
     }
 }
 
+fn socket_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    let builder = std::thread::Builder::new();
+    #[cfg(target_os = "horizon")]
+    let builder = builder.stack_size(256 << 10);
+    builder.spawn(work)
+}
+
 /// Accepts page and WebSocket connections on `listener`; each socket gets its
 /// own worker thread, which owns only the socket and bounded messages.
 fn listen(
     listener: TcpListener,
     access: Option<Arc<ws::AccessCode>>,
 ) -> Result<(mpsc::Receiver<Request>, u16, Arc<AtomicBool>), String> {
+    // The 3DS shares one SOC IPC session across the UI and socket threads.
+    #[cfg(target_os = "horizon")]
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (tx, rx) = mpsc::sync_channel(64);
+    let (tx, rx) = mpsc::sync_channel(if cfg!(target_os = "horizon") { 4 } else { 64 });
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
-    std::thread::spawn(move || {
+    socket_thread(move || {
         let active = Arc::new(AtomicUsize::new(0));
         for (id, stream) in listener.incoming().enumerate() {
             if stopping.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(stream) = stream else {
-                break;
+            let stream = match stream {
+                Ok(stream) => stream,
+                #[cfg(target_os = "horizon")]
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             };
-            if active.load(Ordering::Relaxed) >= 32 {
+            if active.load(Ordering::Relaxed) >= if cfg!(target_os = "horizon") { 4 } else { 32 } {
                 continue;
             }
             active.fetch_add(1, Ordering::Relaxed);
-            let active = active.clone();
+            let count = active.clone();
             let tx = tx.clone();
             let access = access.clone();
-            std::thread::spawn(move || {
+            if socket_thread(move || {
                 let _ = connection(stream, id, &tx, access.as_deref());
                 let _ = tx.send(Request::Disconnect(id));
+                count.fetch_sub(1, Ordering::Relaxed);
+            })
+            .is_err()
+            {
                 active.fetch_sub(1, Ordering::Relaxed);
-            });
+            }
         }
-    });
+    })
+    .map_err(|e| format!("Cannot start remote listener: {e}"))?;
     Ok((rx, port, stop))
 }
 
 /// Wakes the accept loop so it sees the stop flag.
 fn stop_listening(stop: &AtomicBool, port: u16) {
     stop.store(true, Ordering::Relaxed);
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    if !cfg!(target_os = "horizon") {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
 }
 
 /// The address other devices reach this host at: the source address of the
 /// default route (connecting a UDP socket sends nothing), else, on a Unix LAN
 /// without one, an interface's IPv4 address, preferring interfaces that are up.
 #[allow(dead_code)]
+#[cfg(not(target_os = "horizon"))]
 fn lan_address() -> Option<String> {
     let routed = || {
         let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
@@ -2093,7 +2130,16 @@ fn lan_address() -> Option<String> {
     routed()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "horizon")]
+fn lan_address() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostid() -> u32;
+    }
+    let ip = std::net::Ipv4Addr::from(unsafe { gethostid() }.to_ne_bytes());
+    (!ip.is_unspecified() && !ip.is_broadcast()).then(|| ip.to_string())
+}
+
+#[cfg(all(unix, not(target_os = "horizon")))]
 #[allow(dead_code)]
 fn interface_address() -> Option<String> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -2260,7 +2306,7 @@ fn connection(
     let reading = in_flight.clone();
     // A separate reader notices disconnect even during a long debugger job.
     // Request pipelining is rejected; every command owns its JSON/binary reply.
-    let reader_thread = std::thread::spawn(move || {
+    let reader_thread = socket_thread(move || {
         loop {
             let request = match reader.read_message() {
                 Ok(ws::Message::Text(text)) => {
@@ -2306,7 +2352,8 @@ fn connection(
             }
         }
         let _ = requests.send(Request::Disconnect(id));
-    });
+    })
+    .map_err(|e| format!("Cannot start remote reader: {e}"))?;
     let result = (|| {
         while let Ok(reply) = reply_rx.recv() {
             if !reply.unsolicited {

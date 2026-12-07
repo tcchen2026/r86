@@ -10,9 +10,9 @@
 //! Frame.result/auxiliary from their last live writer.
 //!
 //! Flags are spilled before any instruction that can exit, so every exit sees
-//! complete Frame flags. A software TLB miss, unsupported segment or other slow
-//! case leaves before the instruction, which the interpreter then executes with
-//! its own fault and device semantics. Native code writes guest RAM only through
+//! complete Frame flags. Unresolved memory or segment guards leave before
+//! the instruction so the interpreter can execute it with full fault and
+//! device semantics. Native code writes guest RAM only through
 //! write-tag hits; those exclude watched code pages, so compiled bytes cannot
 //! change during an invocation. DS/ES/SS accesses require the block's compiled
 //! flat-segment facts; FS/GS check their dynamic base, limit and permission.
@@ -25,10 +25,12 @@
 use super::asm::{
     Assembler, Cond, Dp, LR, Label, Operand, PC, R0, R1, R2, R3, R12, Reg, Shift, encode_imm, regs,
 };
-use crate::x86::cpu::{LINEAR_TRANSLATION_CACHE_BITS, LinearTranslationCacheEntry, SegmentReg};
+use crate::x86::cpu::{
+    EFLAGS_IF, LINEAR_TRANSLATION_CACHE_BITS, LinearTranslationCacheEntry, SegmentReg,
+};
 use crate::x86::jit::compile::{STATUS, flag_requirements};
 use crate::x86::jit::decode::{
-    Address, Alu, Block, BranchCondition, ExchangeOp, Op, Register, Value,
+    Address, Alu, Block, BranchCondition, ExchangeOp, Op, Register, StringOp, Value,
 };
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
@@ -41,6 +43,8 @@ const N_BIT: u32 = 1 << 31;
 const PF_AF: u32 = 0x14;
 /// Block fact: SS is a flat, writable 32-bit stack.
 pub const STACK_FACT: u32 = 1 << 6;
+/// PM16 block key. Bits 16..31 hold this code segment's inclusive limit.
+pub const CODE16: u32 = 1 << 15;
 
 /// Native invocation state. Generated code uses only these explicit offsets.
 #[repr(C, align(8))]
@@ -70,6 +74,24 @@ pub struct Frame {
     pub based: u32,
     pub bases: [u32; 2],
     pub limits: [u32; 2],
+    pub popf_mask: u32,
+    pub interrupts_quiet: u32,
+    /// Address of the segment-load proofs: rights, base and inclusive bounds.
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub pm16_segments: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub resume: u32,
+    /// Low byte: instructions in the suffix. High byte: length of the missed instruction.
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub resume_info: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub string_control: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub vga_xchg: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub cpu: u32,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub bus: u32,
 }
 
 const fn field(offset: usize) -> i32 {
@@ -118,10 +140,34 @@ impl Frame {
     }
 }
 
+// Called with the guest GPRs still in callee-saved ARM registers.
+extern "C" fn pushfd_image(frame: &Frame) -> u32 {
+    frame.eflags() & !(3 << 16) // RF and VM are clear in the stack image.
+}
+
+extern "C" fn try_popfd(frame: &mut Frame, image: u32) -> u32 {
+    let flags = (image & !(1 << 16) & frame.popf_mask) | (frame.eflags & !frame.popf_mask) | 2;
+    if flags & (1 << 8) != 0
+        || (flags & !frame.eflags & EFLAGS_IF != 0 && frame.interrupts_quiet == 0)
+    {
+        return 0;
+    }
+    // All six status flags are writable at every eligible privilege level.
+    frame.set_eflags(flags);
+    1
+}
+
 /// The chain returned at a block boundary: dispatch miss or end of budget.
 pub const EXIT_BOUNDARY: u32 = 0;
 /// The chain stopped before an instruction that needs the interpreter.
 pub const EXIT_INTERPRET: u32 = 1;
+#[cfg(feature = "jit-arm32-pm16")]
+pub const EXIT_RESUME: u32 = 2;
+pub const EXIT_UNSUPPORTED: u32 = 3;
+#[cfg(feature = "jit-arm32-pm16")]
+pub const EXIT_STRING: u32 = 4;
+pub const EXIT_STI: u32 = 5;
+pub const EXIT_STI_SHADOW: u32 = 6;
 
 /// log2 of the dispatch table entries per privilege plane.
 pub const TABLE_BITS: u8 = 13;
@@ -135,6 +181,8 @@ pub struct Shared {
     pub words: Vec<u32>,
     pub dispatch: usize,
     pub miss: usize,
+    #[cfg(feature = "jit-arm32-pm16")]
+    pub interpret: usize,
 }
 
 pub fn shared() -> Shared {
@@ -164,10 +212,22 @@ pub fn shared() -> Shared {
     a.str(R0, FRAME, EXIT);
     a.stm(FRAME, GUESTS);
     a.pop(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 15]));
+    #[cfg(feature = "jit-arm32-pm16")]
+    let interpret = {
+        let at = a.offset();
+        a.str(R0, FRAME, EIP);
+        a.mov(R0, Operand::Imm(EXIT_UNSUPPORTED));
+        a.str(R0, FRAME, EXIT);
+        a.stm(FRAME, GUESTS);
+        a.pop(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 15]));
+        at
+    };
     Shared {
         words: a.finish().unwrap(),
         dispatch,
         miss,
+        #[cfg(feature = "jit-arm32-pm16")]
+        interpret,
     }
 }
 
@@ -254,6 +314,17 @@ fn mask(bits: u8) -> u32 {
     u32::MAX >> (32 - bits)
 }
 
+fn address16(segment: SegmentReg, base: u8, displacement: u32) -> Address {
+    Address {
+        bits: 16,
+        segment,
+        base: Some(base),
+        index: None,
+        displacement,
+        scale: 0,
+    }
+}
+
 struct Lower {
     a: Assembler,
     flags: Flags,
@@ -276,11 +347,18 @@ impl Lower {
     }
 
     fn segment(&self, segment: SegmentReg, write: bool) -> bool {
+        if self.code16() {
+            return segment != SegmentReg::Cs;
+        }
         match segment {
             SegmentReg::Fs | SegmentReg::Gs => true,
             SegmentReg::Cs => false,
             segment => self.facts & 1 << (segment as u32 + if write { 8 } else { 0 }) != 0,
         }
+    }
+
+    fn code16(&self) -> bool {
+        cfg!(feature = "jit-arm32-pm16") && self.facts & CODE16 != 0
     }
 
     fn value(&self, value: Value, write: bool) -> bool {
@@ -301,9 +379,12 @@ impl Lower {
             | Op::SignExtendPair { .. }
             | Op::IncDec { .. }
             | Op::Not { .. }
-            | Op::Negate { .. }
-            | Op::Branch { .. } => true,
+            | Op::Negate { .. } => true,
+            Op::Branch { target, .. } => !self.code16() || target <= self.facts >> 16,
+            Op::Loop { target, .. } => self.code16() && target <= self.facts >> 16,
             Op::Mov { src, .. } | Op::Extend { src, .. } => self.value(src, false),
+            #[cfg(feature = "jit-arm32-pm16")]
+            Op::Xlat { address } => self.code16() && self.segment(address.segment, false),
             Op::Store { address, .. } => self.segment(address.segment, true),
             Op::Alu { kind, dst, src } => {
                 (dst.bits == 32 || !matches!(kind, Alu::Adc | Alu::Sbb)) && self.value(src, false)
@@ -328,7 +409,13 @@ impl Lower {
                             shift: 0
                         })
                 ) && match dst {
-                    Value::Register(dst) => kind <= 2 || (kind <= 4 && dst.bits == 32),
+                    Value::Register(dst) => {
+                        kind <= 2
+                            || (kind <= 4 && (dst.bits == 32 || self.code16()))
+                            || (self.code16()
+                                && dst.bits < 32
+                                && matches!(count, Value::Immediate(1)))
+                    }
                     Value::Memory { address, .. } => {
                         kind <= 2 && self.segment(address.segment, true)
                     }
@@ -340,7 +427,10 @@ impl Lower {
                 dst.bits == 32 && self.value(lhs, false) && self.value(rhs, false)
             }
             Op::Multiply { src, bits: 32, .. } => self.value(src, false),
-            Op::Exchange { dst, src, .. } => src.bits == 32 && self.value(dst, true),
+            Op::Exchange { kind, dst, src } => {
+                (src.bits == 32 || (self.code16() && kind == ExchangeOp::Swap))
+                    && self.value(dst, true)
+            }
             Op::ConditionalMove { dst, src, .. } => dst.bits == 32 && self.value(src, false),
             Op::SetCondition { dst, .. } => self.value(dst, true),
             Op::BitTest {
@@ -358,15 +448,35 @@ impl Lower {
                 segment,
                 ..
             } => self.segment(segment, false) && self.segment(SegmentReg::Es, true),
+            Op::String {
+                kind: StringOp::Load | StringOp::Store,
+                repeat: None,
+                segment,
+                ..
+            } => self.code16() && segment != SegmentReg::Cs,
+            Op::Push { src, bits: 16 } => self.code16() && self.value(src, false),
+            Op::Pop { dst } if self.code16() => dst.bits == 16,
+            Op::Call {
+                target: Value::Immediate(target),
+                bits: 16,
+            } => self.code16() && target <= self.facts >> 16,
+            Op::Return { bits: 16, .. } | Op::Leave { bits: 16 } => self.code16(),
             Op::Push { src, bits: 32 } => stack && self.value(src, false),
+            Op::PushFlags { bits: 32 }
+            | Op::PopFlags { bits: 32 }
+            | Op::PushAll { bits: 32 }
+            | Op::PopAll { bits: 32 } => stack,
+            Op::ClearInterrupt | Op::SetInterrupt => !self.code16(),
             Op::Pop { dst } => stack && dst.bits == 32,
             Op::Call { target, bits: 32 } => stack && self.value(target, false),
             Op::Return { bits: 32, .. } | Op::Leave { bits: 32 } => stack,
             Op::IndirectJump { src } => {
-                matches!(
-                    src,
-                    Value::Register(Register { bits: 32, .. }) | Value::Memory { bits: 32, .. }
-                ) && self.value(src, false)
+                !self.code16()
+                    && matches!(
+                        src,
+                        Value::Register(Register { bits: 32, .. }) | Value::Memory { bits: 32, .. }
+                    )
+                    && self.value(src, false)
             }
             _ => false,
         }
@@ -382,14 +492,32 @@ impl Lower {
         self.a.b_cond(Cond::Cc, budget);
         self.a.str(R0, FRAME, REMAINING);
         let mut terminated = false;
+        #[cfg(feature = "jit-arm32-pm16")]
+        let mut continuations = Vec::new();
         for (index, instruction) in block.instructions.iter().enumerate() {
             terminated =
                 self.instruction(index, instruction.op, instruction.next_eip, needed[index]);
+            #[cfg(feature = "jit-arm32-pm16")]
+            if self.code16()
+                && !terminated
+                && (index + 1 < count as usize || matches!(instruction.op, Op::String { .. }))
+                && self
+                    .misses
+                    .last()
+                    .is_some_and(|&(_, n)| n == index as u32 + 1)
+            {
+                // Both the fast path and a resumed interpreter instruction
+                // enter the next operation with its flags in the frame.
+                self.clobber();
+                continuations.push((index, self.a.offset()));
+            }
         }
         if !terminated {
             let last = block.instructions.last().unwrap();
             self.exit_to(last.next_eip);
         }
+        #[cfg(feature = "jit-arm32-pm16")]
+        let mut continuations = continuations.into_iter().peekable();
         for (label, code) in core::mem::take(&mut self.misses) {
             let index = code as usize - 1;
             self.a.bind(label);
@@ -399,7 +527,39 @@ impl Lower {
             self.a.str(R1, FRAME, REMAINING);
             self.a.mov_imm(R0, block.instructions[index].eip);
             self.a.str(R0, FRAME, EIP);
-            self.a.mov(R0, Operand::Imm(EXIT_INTERPRET));
+            #[allow(unused_mut)]
+            let mut exit = EXIT_INTERPRET;
+            #[cfg(feature = "jit-arm32-pm16")]
+            if let Some((_, resume)) = continuations.next_if(|&(i, _)| i == index) {
+                let instruction = block.instructions[index];
+                let delta = (resume as u32)
+                    .wrapping_sub(self.a.offset() as u32 + 2)
+                    .wrapping_mul(4);
+                self.a.mov(R0, PC); // ARM reads this instruction's address + 8.
+                self.a.add_imm(R0, R0, delta, R12);
+                self.a.str(R0, FRAME, field(offset_of!(Frame, resume)));
+                let length = instruction.next_eip.wrapping_sub(instruction.eip);
+                self.a.mov_imm(R0, length << 8 | (count - code));
+                self.a.str(R0, FRAME, field(offset_of!(Frame, resume_info)));
+                exit = EXIT_RESUME;
+                if let Op::String {
+                    kind,
+                    bits,
+                    segment,
+                    ..
+                } = instruction.op
+                {
+                    let operation = if kind == StringOp::Store { 1 } else { 2 };
+                    self.a.mov_imm(
+                        R0,
+                        (segment as u32) << 16 | u32::from(bits / 8) << 8 | operation,
+                    );
+                    self.a
+                        .str(R0, FRAME, field(offset_of!(Frame, string_control)));
+                    exit = EXIT_STRING;
+                }
+            }
+            self.a.mov(R0, Operand::Imm(exit));
             self.a.b(self.tail);
         }
         self.a.bind(budget);
@@ -445,6 +605,15 @@ impl Lower {
     fn clobber(&mut self) {
         self.spill();
         self.flags = Flags::Frame;
+    }
+
+    /// AAPCS call with Frame in R0 and the callee in R12. Preserve the frame
+    /// register (LR) and the eight-byte stack alignment of the entry stub.
+    fn call_frame(&mut self) {
+        self.a.mov(R0, FRAME);
+        self.a.push(regs(&[3, 14]));
+        self.a.blx(R12);
+        self.a.pop(regs(&[3, 14]));
     }
 
     /// Put x86 CF into ARM C (`direct`) or its inverse, using `temp`.
@@ -689,38 +858,77 @@ impl Lower {
                 return dst;
             }
         };
-        if address.displacement == 0 {
-            return base;
+        let offset = if address.displacement == 0 {
+            base
+        } else {
+            self.a.add_imm(dst, base, address.displacement, R12);
+            dst
+        };
+        if address.bits == 16 {
+            self.a.extend(16, false, dst, offset, 0);
+            dst
+        } else {
+            offset
         }
-        self.a.add_imm(dst, base, address.displacement, R12);
-        dst
     }
 
     /// Linear address in `dst` (R0 or R1) or a bare guest register. FS/GS
     /// check permission and offset + width against the limit before adding
-    /// the base, without 32-bit offset wrap. Uses R2 and R12.
-    fn linear(&mut self, address: Address, bytes: u32, write: bool, miss: Label, dst: Reg) -> Reg {
-        let offset = self.offset(address, dst);
-        let index = match address.segment {
-            SegmentReg::Fs => 0,
-            SegmentReg::Gs => 1,
-            _ => return offset,
+    /// the base, without 32-bit offset wrap. Uses R2, R3 and R12.
+    fn linear(
+        &mut self,
+        address: Address,
+        offset: Reg,
+        bytes: u32,
+        write: bool,
+        miss: Label,
+        dst: Reg,
+    ) -> Reg {
+        let (descriptors, rights, permission, base, high) = if self.code16() {
+            #[cfg(feature = "jit-arm32-pm16")]
+            {
+                let desc = address.segment as i32 * 16;
+                self.a
+                    .ldr(R3, FRAME, field(offset_of!(Frame, pm16_segments)));
+                self.a.ldr(R12, R3, desc + 8);
+                self.a.cmp(offset, R12);
+                self.a.b_cond(Cond::Cc, miss);
+                (R3, desc, if write { 2 } else { 1 }, desc + 4, desc + 12)
+            }
+            #[cfg(not(feature = "jit-arm32-pm16"))]
+            unreachable!()
+        } else {
+            let index = match address.segment {
+                SegmentReg::Fs => 0,
+                SegmentReg::Gs => 1,
+                _ => return offset,
+            };
+            (
+                FRAME,
+                BASED,
+                1 << (index + if write { 2 } else { 0 }),
+                BASES + index * 4,
+                LIMITS + index * 4,
+            )
         };
         let a = &mut self.a;
-        a.ldr(R12, FRAME, BASED);
-        a.tst(R12, Operand::Imm(1 << (index + if write { 2 } else { 0 })));
+        a.ldr(R12, descriptors, rights);
+        a.tst(R12, Operand::Imm(permission));
         a.b_cond(Cond::Eq, miss);
         let end = if bytes > 1 {
-            a.dp(Dp::Add, true, R2, offset, Operand::Imm(bytes - 1));
-            a.b_cond(Cond::Cs, miss);
+            let wide = address.bits == 32;
+            a.dp(Dp::Add, wide, R2, offset, Operand::Imm(bytes - 1));
+            if wide {
+                a.b_cond(Cond::Cs, miss);
+            }
             R2
         } else {
             offset
         };
-        a.ldr(R12, FRAME, LIMITS + index * 4);
+        a.ldr(R12, descriptors, high);
         a.cmp(end, R12);
         a.b_cond(Cond::Hi, miss);
-        a.ldr(R12, FRAME, BASES + index * 4);
+        a.ldr(R12, descriptors, base);
         a.dp(Dp::Add, false, dst, offset, R12);
         dst
     }
@@ -757,7 +965,8 @@ impl Lower {
 
     /// Guarded access preparation. The caller has spilled flags.
     fn access(&mut self, address: Address, bits: u8, write: bool, miss: Label, dst: Reg) -> Reg {
-        let linear = self.linear(address, u32::from(bits / 8), write, miss, dst);
+        let offset = self.offset(address, dst);
+        let linear = self.linear(address, offset, u32::from(bits / 8), write, miss, dst);
         self.guard(linear, u32::from(bits / 8), write, miss);
         linear
     }
@@ -878,6 +1087,26 @@ impl Lower {
     fn instruction(&mut self, index: usize, op: Op, next: u32, needed: u32) -> bool {
         match op {
             Op::Nop => {}
+            #[cfg(feature = "jit-arm32-pm16")]
+            Op::Xlat { address } => {
+                self.clobber();
+                let miss = self.miss(index);
+                self.a.uxtab(R0, guest(3), guest(0));
+                if address.bits == 16 {
+                    self.a.extend(16, false, R0, R0, 0);
+                }
+                let linear = self.linear(address, R0, 1, false, miss, R0);
+                self.guard(linear, 1, false, miss);
+                self.a.load_indexed(8, false, R1, R3, linear);
+                self.write_low(
+                    Register {
+                        index: 0,
+                        shift: 0,
+                        bits: 8,
+                    },
+                    R1,
+                );
+            }
             Op::Mov { dst, src } => self.mov(index, dst, src),
             Op::Store { address, bits, src } => {
                 self.clobber();
@@ -1166,6 +1395,110 @@ impl Lower {
                     self.a.dp_cond(Cond::Ne, Dp::Sub, false, reg, reg, step);
                 }
             }
+            Op::String {
+                kind,
+                bits,
+                segment,
+                ..
+            } => {
+                let store = kind == StringOp::Store;
+                let pointer = if store { 7 } else { 6 };
+                let reg = guest(pointer);
+                self.clobber();
+                let miss = self.miss(index);
+                let linear = self.access(address16(segment, pointer, 0), bits, store, miss, R0);
+                if store {
+                    self.a.store_indexed(bits, guest(0), R3, linear);
+                } else {
+                    self.a.load_indexed(bits, false, R1, R3, linear);
+                    self.write_low(
+                        Register {
+                            index: 0,
+                            bits,
+                            shift: 0,
+                        },
+                        R1,
+                    );
+                }
+                let step = Operand::Imm(u32::from(bits / 8));
+                self.a.ldr(R12, FRAME, EFLAGS);
+                self.a.tst(R12, Operand::Imm(1 << 10));
+                self.a.dp_cond(Cond::Eq, Dp::Add, false, R0, reg, step);
+                self.a.dp_cond(Cond::Ne, Dp::Sub, false, R0, reg, step);
+                self.a.pkhbt(reg, R0, reg);
+            }
+            Op::PushFlags { .. } => {
+                self.clobber();
+                let miss = self.miss(index);
+                self.a
+                    .mov_imm(R12, pushfd_image as *const () as usize as u32);
+                self.call_frame();
+                self.a.mov(R1, R0);
+                self.push(R1, miss);
+            }
+            Op::PopFlags { .. } => {
+                self.clobber();
+                let miss = self.miss(index);
+                self.guard(ESP, 4, false, miss);
+                self.a.load_indexed(32, false, R1, R3, ESP);
+                self.a.mov_imm(R12, try_popfd as *const () as usize as u32);
+                self.call_frame();
+                self.a.cmp(R0, Operand::Imm(0));
+                self.a.b_cond(Cond::Eq, miss);
+                self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(4));
+            }
+            Op::PushAll { .. } | Op::PopAll { .. } => {
+                self.clobber();
+                let miss = self.miss(index);
+                let push = matches!(op, Op::PushAll { .. });
+                let start = if push {
+                    self.a.dp(Dp::Sub, false, R0, ESP, Operand::Imm(32));
+                    R0
+                } else {
+                    ESP
+                };
+                // Establish the complete span before changing a register or
+                // writing memory. A split page uses the precise interpreter.
+                self.guard(start, 32, push, miss);
+                self.a.dp(Dp::Add, false, R1, R3, start);
+                for reg in 0..8 {
+                    let offset = 4 * i32::from(7 - reg);
+                    if push {
+                        self.a.str(guest(reg), R1, offset);
+                    } else if reg != 4 {
+                        self.a.ldr(guest(reg), R1, offset);
+                    }
+                }
+                if push {
+                    self.a.mov(ESP, start);
+                } else {
+                    self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(32));
+                }
+            }
+            Op::ClearInterrupt | Op::SetInterrupt => {
+                self.clobber();
+                let miss = self.miss(index);
+                self.a.ldr(R1, FRAME, field(offset_of!(Frame, popf_mask)));
+                self.a.tst(R1, Operand::Imm(EFLAGS_IF));
+                self.a.b_cond(Cond::Eq, miss);
+                self.a.ldr(R1, FRAME, EFLAGS);
+                if matches!(op, Op::ClearInterrupt) {
+                    self.a.dp(Dp::Bic, false, R1, R1, Operand::Imm(EFLAGS_IF));
+                    self.a.str(R1, FRAME, EFLAGS);
+                } else {
+                    // STI terminates its block. IF rising installs a shadow
+                    // even if the next dispatch misses or exhausts its budget.
+                    self.a.tst(R1, Operand::Imm(EFLAGS_IF));
+                    self.a.dp(Dp::Orr, false, R1, R1, Operand::Imm(EFLAGS_IF));
+                    self.a.str(R1, FRAME, EFLAGS);
+                    self.a.mov_imm(R1, next);
+                    self.a.str(R1, FRAME, EIP);
+                    self.a.mov(R0, Operand::Imm(EXIT_STI));
+                    self.a.mov_cond(Cond::Eq, R0, Operand::Imm(EXIT_STI_SHADOW));
+                    self.a.b(self.tail);
+                    return true;
+                }
+            }
             Op::Push { src, .. } => {
                 let value = match self.load(src, index) {
                     Src::Imm(value) => {
@@ -1182,18 +1515,34 @@ impl Lower {
             Op::Pop { dst } => {
                 self.clobber();
                 let miss = self.miss(index);
-                self.guard(ESP, 4, false, miss);
-                self.a.load_indexed(32, false, R0, R3, ESP);
-                self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(4));
-                self.a.mov(guest(dst.index), R0);
+                if self.code16() {
+                    let linear = self.access(address16(SegmentReg::Ss, 4, 0), 16, false, miss, R0);
+                    self.a.load_indexed(16, false, R1, R3, linear);
+                    self.a.dp(Dp::Add, false, R0, ESP, Operand::Imm(2));
+                    self.a.pkhbt(ESP, R0, ESP);
+                    self.write_low(dst, R1);
+                } else {
+                    self.guard(ESP, 4, false, miss);
+                    self.a.load_indexed(32, false, R0, R3, ESP);
+                    self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(4));
+                    self.a.mov(guest(dst.index), R0);
+                }
             }
             Op::Leave { .. } => {
                 self.clobber();
                 let miss = self.miss(index);
-                self.guard(EBP, 4, false, miss);
-                self.a.load_indexed(32, false, R0, R3, EBP);
-                self.a.dp(Dp::Add, false, ESP, EBP, Operand::Imm(4));
-                self.a.mov(EBP, R0);
+                if self.code16() {
+                    let linear = self.access(address16(SegmentReg::Ss, 5, 0), 16, false, miss, R0);
+                    self.a.load_indexed(16, false, R1, R3, linear);
+                    self.a.dp(Dp::Add, false, R0, EBP, Operand::Imm(2));
+                    self.a.pkhbt(ESP, R0, ESP);
+                    self.a.pkhbt(EBP, R1, EBP);
+                } else {
+                    self.guard(EBP, 4, false, miss);
+                    self.a.load_indexed(32, false, R0, R3, EBP);
+                    self.a.dp(Dp::Add, false, ESP, EBP, Operand::Imm(4));
+                    self.a.mov(EBP, R0);
+                }
             }
             Op::Call { target, .. } => {
                 // The target is read before the push. Frame.eip is only
@@ -1219,16 +1568,56 @@ impl Lower {
             Op::Return { pop, .. } => {
                 self.clobber();
                 let miss = self.miss(index);
-                self.guard(ESP, 4, false, miss);
-                self.a.load_indexed(32, false, R0, R3, ESP);
-                self.a.add_imm(ESP, ESP, 4 + u32::from(pop), R12);
-                self.exit_with(R0);
+                if self.code16() {
+                    let linear = self.access(address16(SegmentReg::Ss, 4, 0), 16, false, miss, R0);
+                    self.a.load_indexed(16, false, R1, R3, linear);
+                    if self.facts >> 16 < 0xffff {
+                        self.a.mov_imm(R12, self.facts >> 16);
+                        self.a.cmp(R1, R12);
+                        self.a.b_cond(Cond::Hi, miss);
+                    }
+                    self.a.add_imm(R0, ESP, 2 + u32::from(pop), R12);
+                    self.a.pkhbt(ESP, R0, ESP);
+                    self.exit_with(R1);
+                } else {
+                    self.guard(ESP, 4, false, miss);
+                    self.a.load_indexed(32, false, R0, R3, ESP);
+                    self.a.add_imm(ESP, ESP, 4 + u32::from(pop), R12);
+                    self.exit_with(R0);
+                }
                 return true;
             }
             Op::IndirectJump { src } => {
                 let value = self.load(src, index);
                 let value = self.low(value, R0);
                 self.exit_with(value);
+                return true;
+            }
+            Op::Loop {
+                target,
+                counter_bits,
+                zero,
+            } => {
+                self.clobber();
+                self.a.dp(Dp::Sub, false, R0, guest(1), Operand::Imm(1));
+                if counter_bits == 16 {
+                    self.a.pkhbt(guest(1), R0, guest(1));
+                    self.a.extend(16, false, R0, R0, 0);
+                } else {
+                    self.a.mov(guest(1), R0);
+                }
+                let fallthrough = self.a.label();
+                self.a.cmp(R0, Operand::Imm(0));
+                self.a.b_cond(Cond::Eq, fallthrough);
+                if let Some(want_zero) = zero {
+                    self.a.ldr(R12, FRAME, NZCV);
+                    self.a.tst(R12, Operand::Imm(Z_BIT));
+                    self.a
+                        .b_cond(if want_zero { Cond::Eq } else { Cond::Ne }, fallthrough);
+                }
+                self.exit_to(target);
+                self.a.bind(fallthrough);
+                self.exit_to(next);
                 return true;
             }
             Op::Branch { condition, target } => {
@@ -1239,9 +1628,14 @@ impl Lower {
                 self.spill();
                 let cond = match condition {
                     BranchCondition::Flags(cc) => self.condition(cc),
-                    BranchCondition::EcxZero { bits: _ } => {
+                    BranchCondition::EcxZero { bits } => {
                         self.clobber();
-                        self.a.cmp(guest(1), Operand::Imm(0));
+                        if bits == 16 {
+                            self.a.extend(16, false, R0, guest(1), 0);
+                            self.a.cmp(R0, Operand::Imm(0));
+                        } else {
+                            self.a.cmp(guest(1), Operand::Imm(0));
+                        }
                         Cond::Eq
                     }
                 };
@@ -1414,6 +1808,52 @@ impl Lower {
     /// SHR/SAR on the zero/sign-extended value, so ARM N/Z/C are x86 SF/ZF/CF
     /// for every count up to 31.
     fn shift(&mut self, index: usize, dst: Value, kind: u8, count: Value, needed: u32) {
+        if kind == 5 || kind == 6 {
+            let Value::Register(reg) = dst else {
+                unreachable!()
+            };
+            let left = kind == 5;
+            let sign = 1 << (reg.bits - 1);
+            self.a
+                .extend(reg.bits, false, R1, guest(reg.index), reg.shift);
+            let carry = self.condition(2);
+            self.a.mov(
+                R0,
+                Operand::Reg(R1, if left { Shift::Lsl(1) } else { Shift::Lsr(1) }),
+            );
+            self.a.dp_cond(
+                carry,
+                Dp::Orr,
+                false,
+                R0,
+                R0,
+                Operand::Imm(if left { 1 } else { sign }),
+            );
+            if needed & 0x801 != 0 {
+                self.clobber();
+                self.a.ldr(R12, FRAME, NZCV);
+                self.a
+                    .dp(Dp::Bic, false, R12, R12, Operand::Imm(C_BIT | V_BIT));
+                self.a.tst(R1, Operand::Imm(if left { sign } else { 1 }));
+                self.a
+                    .dp_cond(Cond::Eq, Dp::Orr, false, R12, R12, Operand::Imm(C_BIT));
+                // RCL compares the two old high bits; RCR compares the two new ones.
+                let value = if left { R1 } else { R0 };
+                self.a.dp(
+                    Dp::Eor,
+                    false,
+                    R2,
+                    value,
+                    Operand::Reg(value, Shift::Lsl(1)),
+                );
+                self.a.tst(R2, Operand::Imm(sign));
+                self.a
+                    .dp_cond(Cond::Ne, Dp::Orr, false, R12, R12, Operand::Imm(V_BIT));
+                self.a.str(R12, FRAME, NZCV);
+            }
+            self.write_low(reg, R0);
+            return;
+        }
         let amount = match count {
             Value::Immediate(0) => return,
             Value::Immediate(count) => Some(count as u8),
@@ -1443,6 +1883,17 @@ impl Lower {
                     }
                 } else {
                     self.a.extend(bits, kind == 2, R1, source, dst.shift);
+                    if rotate {
+                        // Repeat the byte or word through R1. A 32-bit rotate
+                        // then has the result and the carry/overflow bits in
+                        // the same positions as the existing full-width path.
+                        if bits == 8 {
+                            self.a
+                                .dp(Dp::Orr, false, R1, R1, Operand::Reg(R1, Shift::Lsl(8)));
+                        }
+                        self.a
+                            .dp(Dp::Orr, false, R1, R1, Operand::Reg(R1, Shift::Lsl(16)));
+                    }
                 }
                 R1
             }
@@ -1670,19 +2121,47 @@ impl Lower {
         match (kind, dst) {
             (ExchangeOp::Swap, Value::Register(dst)) => {
                 let target = guest(dst.index);
-                if target != source {
+                if src.bits < 32 && dst != src {
+                    self.a.extend(src.bits, false, R0, target, dst.shift);
+                    self.a.extend(src.bits, false, R1, source, src.shift);
+                    self.write_low(dst, R1);
+                    self.write_low(src, R0);
+                } else if target != source {
                     self.a.mov(R0, target);
                     self.a.mov(target, source);
                     self.a.mov(source, R0);
                 }
             }
-            (ExchangeOp::Swap, Value::Memory { address, .. }) => {
+            (ExchangeOp::Swap, Value::Memory { address, bits }) => {
                 self.clobber();
                 let miss = self.miss(index);
-                let linear = self.access(address, 32, true, miss, R0);
-                self.a.load_indexed(32, false, R1, R3, linear);
-                self.a.store_indexed(32, source, R3, linear);
-                self.a.mov(source, R1);
+                let offset = self.offset(address, R0);
+                let linear = self.linear(address, offset, u32::from(bits / 8), true, miss, R0);
+                #[cfg(feature = "jit-arm32-pm16")]
+                let vga = (self.code16() && bits == 8).then(|| self.a.label());
+                #[cfg(not(feature = "jit-arm32-pm16"))]
+                let vga = None;
+                self.guard(linear, u32::from(bits / 8), true, vga.unwrap_or(miss));
+                let value = self.low(register(src), R2);
+                self.a.load_indexed(bits, false, R1, R3, linear);
+                self.a.store_indexed(bits, value, R3, linear);
+                #[cfg(feature = "jit-arm32-pm16")]
+                if let Some(vga) = vga {
+                    let done = self.a.label();
+                    self.a.b(done);
+                    self.a.bind(vga);
+                    self.a.ldr(R12, FRAME, field(offset_of!(Frame, vga_xchg)));
+                    self.a.cmp(R12, Operand::Imm(0));
+                    self.a.b_cond(Cond::Eq, miss);
+                    self.a.mov(R1, linear);
+                    self.a.extend(8, false, R2, guest(src.index), src.shift);
+                    self.call_frame();
+                    self.a.cmp(R0, Operand::Imm(256));
+                    self.a.b_cond(Cond::Cs, miss);
+                    self.a.mov(R1, R0);
+                    self.a.bind(done);
+                }
+                self.write_low(src, R1);
             }
             (ExchangeOp::Add, Value::Register(dst)) => {
                 let target = guest(dst.index);
@@ -1793,9 +2272,22 @@ impl Lower {
         self.flags = Flags::Frame;
     }
 
-    /// PUSH a 32-bit value held outside the guard's registers.
+    /// Store before committing SP or ESP. The source may itself be ESP.
     fn push(&mut self, value: Reg, miss: Label) {
         assert!(![R0, R2, R3, R12].contains(&value));
+        if self.code16() {
+            let linear = self.access(
+                address16(SegmentReg::Ss, 4, 0u32.wrapping_sub(2)),
+                16,
+                true,
+                miss,
+                R0,
+            );
+            self.a.store_indexed(16, value, R3, linear);
+            self.a.dp(Dp::Sub, false, R0, ESP, Operand::Imm(2));
+            self.a.pkhbt(ESP, R0, ESP);
+            return;
+        }
         self.a.dp(Dp::Sub, false, R0, ESP, Operand::Imm(4));
         self.guard(R0, 4, true, miss);
         self.a.store_indexed(32, value, R3, R0);

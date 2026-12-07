@@ -55,6 +55,8 @@ pub mod iso9660;
 pub mod linux_boot;
 #[cfg(feature = "machine")]
 pub mod machine;
+#[cfg(all(feature = "host", target_os = "horizon"))]
+pub mod horizon;
 #[cfg(feature = "host")]
 #[path = "frontend/network.rs"]
 pub mod network;

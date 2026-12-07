@@ -428,6 +428,9 @@ pub struct Cpu {
     jit_mapping_epoch: u64,
     #[cfg(feature = "jit")]
     jit_global_epoch: u64,
+    /// Rights, base and inclusive offset bounds used by ARM11 Win16 memory operands.
+    #[cfg(arm32_pm16)]
+    pub(crate) arm_pm16_segments: [[u32; 4]; 6],
     #[cfg(feature = "jit")]
     jit_invalidated_range: Option<(u32, u32)>,
     pub cache_stats: CpuCacheStats,
@@ -823,7 +826,12 @@ impl LinearTranslationCache {
     }
 
     #[inline(always)]
-    fn lookup(&self, linear: LinearAddr, user: bool, write: bool) -> Option<BackingToken> {
+    pub(super) fn lookup(
+        &self,
+        linear: LinearAddr,
+        user: bool,
+        write: bool,
+    ) -> Option<BackingToken> {
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         if user == (self.state & LINEAR_TRANSLATION_USER != 0) {
             let hit = if write {
@@ -1313,6 +1321,8 @@ impl Cpu {
             jit_mapping_epoch: 0,
             #[cfg(feature = "jit")]
             jit_global_epoch: 0,
+            #[cfg(arm32_pm16)]
+            arm_pm16_segments: [[0; 4]; 6],
             #[cfg(feature = "jit")]
             jit_invalidated_range: None,
             cache_stats: CpuCacheStats::new(),
@@ -1374,6 +1384,10 @@ impl Cpu {
         self.xmm = [[0; 2]; 8];
         self.segment_override = None;
         self.segments = [real_seg; 6];
+        #[cfg(arm32_pm16)]
+        {
+            self.arm_pm16_segments = [[0; 4]; 6];
+        }
         self.flat_segment_read_mask = 0;
         self.flat_segment_write_mask = 0;
         #[cfg(feature = "jit")]
@@ -1584,6 +1598,11 @@ impl Cpu {
             crate::chipinterp::native::disable_guest();
         }
         self.segments[seg as usize] = cache;
+        #[cfg(arm32_pm16)]
+        {
+            let (rights, base, low, high) = self.jit_data_segment_range(seg);
+            self.arm_pm16_segments[seg as usize] = [rights, base, low, high];
+        }
         self.update_flat_segment_mask(seg);
         if matches!(seg, SegmentReg::Cs) {
             let was_user = self.cached_cpl == 3;
@@ -1698,7 +1717,10 @@ impl Cpu {
 
     /// Checked JIT data access: read/write permission, base, inclusive bounds.
     /// Empty expand-down ranges and unsupported descriptors get no permission.
-    #[cfg(feature = "jit-t32")]
+    #[cfg(any(
+        feature = "jit-t32",
+        all(feature = "jit-arm32-pm16", target_arch = "arm")
+    ))]
     pub(crate) fn jit_data_segment_range(&self, seg: SegmentReg) -> (u32, u32, u32, u32) {
         let cache = self.seg(seg);
         let access = cache.flags & 0xff;

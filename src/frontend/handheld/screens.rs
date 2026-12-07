@@ -27,7 +27,7 @@ pub struct Ctx {
     pub vhd: PathBuf,
     /// Where CD image choosers start; catalog downloads are kept here.
     pub iso: PathBuf,
-    /// Largest guest memory offered, in MiB (half the host RAM).
+    /// Largest guest memory offered by this device, in MiB.
     pub memory_limit: u32,
     /// The chord that opens the in-VM menu, for hints.
     pub menu_keys: &'static str,
@@ -182,6 +182,9 @@ fn list_key(key: UiKey) -> UiKey {
     }
 }
 
+#[cfg(target_os = "horizon")]
+const LIST_HINT: &str = "D-pad move   A select   B back";
+#[cfg(not(target_os = "horizon"))]
 const LIST_HINT: &str = "F/X move  C/Enter OK  Z/Esc back";
 
 fn list_screen(c: &mut Canvas, title: &str, note: &str, menu: &mut Menu, hint: &str) {
@@ -258,7 +261,11 @@ impl View for Home {
             "r86 - x86 PCs",
             &note,
             &mut self.menu,
-            "F/X move  C/Enter open",
+            if cfg!(target_os = "horizon") {
+                "D-pad move   A open"
+            } else {
+                "F/X move  C/Enter open"
+            },
         );
     }
 
@@ -555,6 +562,15 @@ pub struct Wizard {
     pending: Pending,
 }
 
+fn new_vm_memory(preset: u32, ctx: &Ctx) -> u32 {
+    let desired = if cfg!(target_os = "horizon") {
+        64
+    } else {
+        preset
+    };
+    desired.min(ctx.memory_limit)
+}
+
 impl Wizard {
     fn new(_ctx: &Ctx) -> Self {
         let mut wizard = Self {
@@ -576,6 +592,7 @@ impl Wizard {
 
     fn steps(&self) -> &'static [Step] {
         match self.source {
+            Source::Free if CATALOG.len() == 1 => &[Step::Source, Step::Summary],
             Source::Free => &[Step::Source, Step::Free, Step::Summary],
             Source::Iso => &[
                 Step::Source,
@@ -609,16 +626,29 @@ impl Wizard {
         self.os = os;
         self.memory = os.memory_mib;
         if let Some(ctx) = ctx {
-            self.memory = self.memory.min(ctx.memory_limit);
+            self.memory = new_vm_memory(self.memory, ctx);
         }
         self.disk_mib = os.disk_mib;
+    }
+
+    fn choose_free(&mut self, os: &'static FreeOs, ctx: &Ctx) {
+        self.free = Some(os);
+        self.choose_os(guest_os::by_name(os.preset), Some(ctx));
+        self.memory = new_vm_memory(os.memory_mib, ctx);
+        self.disk_mib = os.disk_mib;
+        self.name = vm_store::suggested_name(&ctx.library, os.name);
+        self.enter(Step::Summary, Some(ctx));
     }
 
     fn enter(&mut self, step: Step, ctx: Option<&Ctx>) {
         self.step = step;
         self.menu = match step {
             Step::Source => Menu::new(vec![
-                Item::new("Get a free OS").detail("ReactOS, FreeDOS"),
+                if let [os] = CATALOG {
+                    Item::new(os.title).detail("included")
+                } else {
+                    Item::new("Get a free OS").detail("ReactOS, FreeDOS")
+                },
                 Item::new("Install from a CD image").detail(".iso"),
                 Item::new("Use an existing disk").detail(".vhd .img"),
             ])
@@ -724,6 +754,10 @@ impl Wizard {
             }
             Source::Disk => {
                 vm.disk = self.media.clone().unwrap();
+                #[cfg(target_os = "horizon")]
+                {
+                    vm.frozen = vm.disk == Path::new("/3ds/r86/micro95.img");
+                }
                 vm.disk_mib = fs::metadata(&vm.disk).map_or(0, |m| m.len() >> 20).max(1);
                 if let Err(err) = vm.create_existing() {
                     return message("Cannot create the VM", err);
@@ -769,7 +803,11 @@ impl View for Wizard {
                 self.media = None;
                 self.detected = None;
                 if self.source == Source::Free {
-                    self.enter(Step::Free, Some(ctx));
+                    if let [os] = CATALOG {
+                        self.choose_free(os, ctx);
+                    } else {
+                        self.enter(Step::Free, Some(ctx));
+                    }
                     return Nav::Stay;
                 }
                 self.pending = Pending::Media;
@@ -789,13 +827,7 @@ impl View for Wizard {
                 ))
             }
             Step::Free => {
-                let os = &CATALOG[selected];
-                self.free = Some(os);
-                self.choose_os(guest_os::by_name(os.preset), Some(ctx));
-                self.memory = os.memory_mib.min(ctx.memory_limit);
-                self.disk_mib = os.disk_mib;
-                self.name = vm_store::suggested_name(&ctx.library, os.name);
-                self.enter(Step::Summary, Some(ctx));
+                self.choose_free(&CATALOG[selected], ctx);
                 Nav::Stay
             }
             Step::Os => {
@@ -914,10 +946,27 @@ impl Picker {
             .filter(|mib| **mib <= ctx.memory_limit.min(256))
             .map(|mib| u64::from(*mib))
             .collect();
+        #[cfg(target_os = "horizon")]
+        let values = {
+            let mut values = values;
+            values.extend(
+                [48, 80, 112, 120, u64::from(ctx.memory_limit / 4 * 4)]
+                    .into_iter()
+                    .filter(|n| *n >= 16 && *n <= u64::from(ctx.memory_limit)),
+            );
+            values.sort_unstable();
+            values.dedup();
+            values
+        };
         let items = values
             .iter()
             .map(|mib| {
-                let note = if *mib == os.memory_mib as u64 {
+                let recommended = if cfg!(target_os = "horizon") {
+                    new_vm_memory(os.memory_mib, ctx)
+                } else {
+                    os.memory_mib
+                };
+                let note = if *mib == u64::from(recommended) {
                     "recommended"
                 } else {
                     ""
@@ -1252,11 +1301,24 @@ impl View for TextInput {
         ui::header(c, &self.title, "");
         let w = c.width - 24;
         self.field.draw(c, 12, 60, w);
-        ui::footer(c, "Type  Enter OK  Esc cancel");
+        ui::footer(
+            c,
+            if cfg!(target_os = "horizon") {
+                "A edit name   B cancel"
+            } else {
+                "Type  Enter OK  Esc cancel"
+            },
+        );
     }
 
     fn key(&mut self, key: UiKey, _ctx: &Ctx) -> Nav {
         match key {
+            #[cfg(target_os = "horizon")]
+            UiKey::Enter => match super::ctr::edit_text(&self.field.text, self.field.max) {
+                Some(text) => Nav::Pop(Some(Reply::Text(text.trim().to_owned()))),
+                None => Nav::Stay,
+            },
+            #[cfg(not(target_os = "horizon"))]
             UiKey::Enter => Nav::Pop(Some(Reply::Text(self.field.text.trim().to_string()))),
             UiKey::Back => Nav::Pop(None),
             key => {

@@ -27,8 +27,11 @@ pub(super) struct FileDisk {
     file: File,
     vhd: Option<Vhd>,
     failed: Option<String>,
+    #[cfg(target_os = "horizon")]
+    _lock: crate::horizon::PathLock,
 }
 
+#[cfg(not(target_os = "horizon"))]
 impl Drop for FileDisk {
     fn drop(&mut self) {
         // A concurrent fork can briefly inherit this descriptor before exec.
@@ -105,6 +108,7 @@ fn valid_footer(footer: &[u8; 512]) -> bool {
 impl FileDisk {
     pub(super) fn open(path: &Path, writable: bool) -> io::Result<(Self, u64)> {
         let file = OpenOptions::new().read(true).write(writable).open(path)?;
+        #[cfg(not(target_os = "horizon"))]
         if writable {
             file.try_lock()
         } else {
@@ -114,6 +118,8 @@ impl FileDisk {
             io::Error::other(format!("cannot lock disk {}: {error}", path.display()))
         })?;
         let mut disk = Self {
+            #[cfg(target_os = "horizon")]
+            _lock: crate::horizon::PathLock::acquire(path, writable)?,
             file,
             vhd: None,
             failed: None,
@@ -180,7 +186,7 @@ impl FileDisk {
         put32(&mut footer, 60, 3);
         // This is an image identity, not a secret. Time + PID + per-process
         // sequence avoids depending on guest entropy or a UUID library.
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let identity = now.as_nanos()
             ^ ((u128::from(std::process::id())) << 64)
             ^ (u128::from(SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) << 96);
@@ -201,8 +207,11 @@ impl FileDisk {
             .write(true)
             .create_new(true)
             .open(path)?;
+        #[cfg(not(target_os = "horizon"))]
         file.try_lock().map_err(io::Error::other)?;
         let mut disk = Self {
+            #[cfg(target_os = "horizon")]
+            _lock: crate::horizon::PathLock::acquire(path, true)?,
             file,
             vhd: None,
             failed: None,
@@ -232,6 +241,8 @@ impl FileDisk {
     }
 
     pub(super) fn read(&mut self, sector: u64, data: &mut [u8]) -> io::Result<()> {
+        #[cfg(target_os = "horizon")]
+        let _io = crate::horizon::DiskOperation::start(data.len(), 0);
         self.healthy()?;
         match &mut self.vhd {
             Some(vhd) => vhd.read(&mut self.file, sector, data),
@@ -240,6 +251,8 @@ impl FileDisk {
     }
 
     pub(super) fn write(&mut self, sector: u64, data: &[u8]) -> io::Result<()> {
+        #[cfg(target_os = "horizon")]
+        let _io = crate::horizon::DiskOperation::start(0, data.len());
         self.healthy()?;
         let result = match &mut self.vhd {
             Some(vhd) => vhd.write(&mut self.file, sector, data),
@@ -249,6 +262,8 @@ impl FileDisk {
     }
 
     pub(super) fn flush(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "horizon")]
+        let _io = crate::horizon::DiskOperation::start(0, 0);
         self.healthy()?;
         let result = self.file.sync_all();
         self.mutation_result(result)

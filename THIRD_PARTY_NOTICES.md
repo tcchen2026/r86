@@ -497,10 +497,10 @@ follows.
 
 ## IBM VGA font data — public domain
 
-`src/frontend/handheld/vgafont.rs` uses the printable ASCII glyphs of the
-IBM VGA 8x8 and 8x16 fonts. The same data is in SeaBIOS's
-`vgasrc/vgafonts.c`. This notice identifies Joseph Gil's fntcol16 collection;
-the individual fonts are public domain.
+`src/frontend/handheld/vgafont.rs` uses the full IBM VGA 8x8 font and the
+printable ASCII glyphs of the 8x16 font. The same data is in SeaBIOS's
+`vgasrc/vgafonts.c`. The individual fonts in Joseph Gil's fntcol16 collection
+are public domain.
 
 ```text
 #include "vgautil.h" // vgafont8

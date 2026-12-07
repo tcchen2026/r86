@@ -573,6 +573,37 @@ impl Interpreter {
         instruction_step: u64,
         resume: &RepeatContinuation,
     ) -> BatchResult {
+        Self::run_decoded_string::<B, false>(cpu, bus, instruction_step, resume)
+    }
+
+    /// A validated Win16 LODS/STOS misses before its first and only access.
+    #[cfg(arm32_pm16)]
+    pub(crate) fn run_single_string16<B: Bus>(
+        cpu: &mut Cpu,
+        bus: &mut B,
+        step: u64,
+        next_eip: u32,
+        control: u32,
+    ) -> BatchResult {
+        Self::run_decoded_string::<B, true>(
+            cpu,
+            bus,
+            step,
+            &RepeatContinuation {
+                control,
+                completed: 0,
+                next_eip,
+            },
+        )
+    }
+
+    #[cfg(feature = "jit")]
+    fn run_decoded_string<B: Bus, const SINGLE16: bool>(
+        cpu: &mut Cpu,
+        bus: &mut B,
+        instruction_step: u64,
+        resume: &RepeatContinuation,
+    ) -> BatchResult {
         let instruction_eip = cpu.eip;
         bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(instruction_eip));
         let attention = bus.batch_attention_limit(instruction_step, 1);
@@ -593,7 +624,10 @@ impl Interpreter {
         debug_assert!(matches!(width, 1 | 2 | 4));
         debug_assert!(resume.completed < MAX_STRING_REPEAT_UNITS_PER_STEP);
         cpu.segment_override = matches!(kind, 0 | 2 | 5 | 6).then_some(segment);
-        let prefix = if matches!(kind, 4 | 6) {
+        let prefix = if SINGLE16 {
+            debug_assert!(matches!(kind, 1 | 2));
+            Prefix::None
+        } else if matches!(kind, 4 | 6) {
             Prefix::Repne
         } else {
             Prefix::Rep
@@ -611,7 +645,7 @@ impl Interpreter {
             bus,
             prefix,
             width,
-            false,
+            SINGLE16,
             instruction_eip,
             resume.completed,
         );
@@ -6270,8 +6304,14 @@ fn try_stos_fast_chunk<B: Bus>(
     eip: u32,
     max_units: u32,
 ) -> Result<Option<u32>, StepError> {
+    let paged_word_address = address16 && cpu.cr0 & CR0_PG != 0;
     if !repeat_string_io(prefix)
-        || (address16 && cpu.cr0 & CR0_PG != 0)
+        || (paged_word_address
+            && !(cfg!(arm32_pm16)
+                && cpu.code_default16()
+                && cpu.cr0 & CR0_PE != 0
+                && cpu.eflags & EFLAGS_VM == 0
+                && cpu.seg(SegmentReg::Ss).flags & SEGMENT_FLAG_DEFAULT_BIG == 0))
         || cpu.flag(EFLAGS_DF)
         || max_units < 2
         || !matches!(width, 1 | 2 | 4)
@@ -6286,7 +6326,10 @@ fn try_stos_fast_chunk<B: Bus>(
     let edi = string_index(cpu, Reg32::Edi, address16);
     let dst = dest_string_mem(cpu, edi);
     let linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
+    // Without paging this is already a physical device window. Win16 instead
+    // qualifies its translated destination below, one page and one DI span at a time.
     if address16
+        && !paged_word_address
         && !bus.device_write_width_supported(PhysAddr(u64::from(linear.0)), u32::from(width))
     {
         return Ok(None);
@@ -6309,38 +6352,33 @@ fn try_stos_fast_chunk<B: Bus>(
         return Ok(None);
     }
 
-    if !mmu::try_cached_repeat(
-        cpu,
-        bus,
-        linear,
-        width,
-        read_accumulator_value(cpu, width),
-        units,
-    ) {
-        let translation = mmu::translate_detailed_with_priv(
-            cpu,
-            bus,
-            linear,
-            AccessKind::Write,
-            mmu::AccessPriv::from_cpl(cpu.cpl()),
-        )?;
-        // Publish before the commit: a page-table write may retire this row.
-        mmu::fill_linear_translation_cache(
-            cpu,
-            bus,
-            linear,
-            AccessKind::Write,
-            mmu::AccessPriv::from_cpl(cpu.cpl()),
-            translation,
-        );
-        if !mmu::write_probed_phys_repeat(
-            cpu,
-            bus,
-            translation.phys,
-            width,
-            read_accumulator_value(cpu, width),
-            units,
-        )? {
+    let value = read_accumulator_value(cpu, width);
+    if !mmu::try_cached_repeat(cpu, bus, linear, width, value, units) {
+        let filled = if paged_word_address {
+            #[cfg(arm32_pm16)]
+            {
+                mmu::try_pm16_device_fill(cpu, bus, linear, width, value, units)?
+            }
+            #[cfg(not(arm32_pm16))]
+            {
+                false
+            }
+        } else {
+            let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
+            let translation =
+                mmu::translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+            // Publish before the commit: a page-table write may retire this row.
+            mmu::fill_linear_translation_cache(
+                cpu,
+                bus,
+                linear,
+                AccessKind::Write,
+                priv_,
+                translation,
+            );
+            mmu::write_probed_phys_repeat(cpu, bus, translation.phys, width, value, units)?
+        };
+        if !filled {
             return Ok(None);
         }
     }

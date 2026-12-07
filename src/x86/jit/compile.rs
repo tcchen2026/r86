@@ -2825,6 +2825,8 @@ pub fn block(
                     soft::code_limit(&mut a, LHS, site.as_ref().unwrap().code_miss.unwrap());
                 }
             }
+            #[cfg(arm32_pm16)]
+            Op::Xlat { .. } => unreachable!("XLAT is emitted only by the ARM11 Win16 decoder"),
             Op::Branch { .. } => {}
             Op::Loop { counter_bits, .. } => {
                 if counter_bits == 16 {

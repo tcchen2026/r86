@@ -128,6 +128,10 @@ pub enum BranchCondition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
     Nop,
+    #[cfg(arm32_pm16)]
+    Xlat {
+        address: Address,
+    },
     /// Unprefixed MMX. A 64-bit register operand names MM0..MM7; MOVD uses
     /// a 32-bit GPR. Immediate shifts use the equivalent binary opcode/count.
     Mmx {
@@ -332,6 +336,8 @@ pub enum Op {
 impl Op {
     pub fn reads_memory(self) -> bool {
         match self {
+            #[cfg(arm32_pm16)]
+            Self::Xlat { .. } => true,
             Self::Mmx { opcode, rm, .. } => !matches!(opcode, 0x7e | 0x7f) && rm.is_memory(),
             Self::Mov { src, .. }
             | Self::ConditionalMove { src, .. }
@@ -593,7 +599,7 @@ impl Reader<'_> {
         ))
     }
 
-    fn instruction(&mut self, eip: u32) -> Option<Instruction> {
+    fn instruction<const ARM11: bool>(&mut self, eip: u32) -> Option<Instruction> {
         let start = self.at;
         let mut bits = if self.code16 { 16 } else { 32 };
         self.address16 = self.code16;
@@ -626,11 +632,26 @@ impl Reader<'_> {
         if repeat && !matches!(opcode, 0xa4..=0xa6 | 0xaa..=0xaf) {
             return None;
         }
-        // PM16 strings keep their shared interpreter boundary.
-        if self.code16 && matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf) {
+        // The ARM11 trial lowers single LODS/STOS with SI/DI. Its other
+        // strings, including address-size overrides, use the interpreter.
+        if self.code16
+            && matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf)
+            && !(ARM11 && self.address16 && !repeat && matches!(opcode, 0xaa..=0xad))
+        {
             return None;
         }
         let op = match opcode {
+            #[cfg(arm32_pm16)]
+            0xd7 if ARM11 && self.code16 => Op::Xlat {
+                address: Address {
+                    bits: if self.address16 { 16 } else { 32 },
+                    segment: segment.unwrap_or(SegmentReg::Ds),
+                    base: Some(3),
+                    index: Some(0),
+                    scale: 0,
+                    displacement: 0,
+                },
+            },
             0x0e | 0x16 if self.extended => Op::PushSegment {
                 segment: if opcode == 0x0e {
                     SegmentReg::Cs
@@ -788,8 +809,8 @@ impl Reader<'_> {
                 src: Value::Register(Register::encoded(opcode & 7, bits)),
                 bits,
             },
-            0x60 if self.extended => Op::PushAll { bits },
-            0x61 if self.extended => Op::PopAll { bits },
+            0x60 if self.extended || ARM11 => Op::PushAll { bits },
+            0x61 if self.extended || ARM11 => Op::PopAll { bits },
             0x68 | 0x6a => Op::Push {
                 src: Value::Immediate(if opcode == 0x6a {
                     self.byte()? as i8 as i32 as u32
@@ -1287,20 +1308,36 @@ impl Reader<'_> {
 }
 
 pub fn block(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block(bytes, eip, limit, false, false)
+    read_block::<false>(bytes, eip, limit, false, false)
 }
 
 /// As `block`, plus the operations lowered by AArch64 and Thumb-2.
 pub fn block_extended(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block(bytes, eip, limit, true, false)
+    read_block::<false>(bytes, eip, limit, true, false)
 }
 
-/// A64 protected-mode entry. Other generators keep calling the 32-bit entry.
+/// Protected-mode 16-bit defaults with string operations left to the interpreter.
 pub fn block_code16(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block(bytes, eip, limit, true, true)
+    read_block::<false>(bytes, eip, limit, true, true)
 }
 
-fn read_block(bytes: &[u8], eip: u32, limit: usize, extended: bool, code16: bool) -> Block {
+#[cfg(all(target_arch = "arm", not(feature = "jit-t32")))]
+pub(super) fn block_arm(bytes: &[u8], eip: u32, limit: usize) -> Block {
+    read_block::<true>(bytes, eip, limit, false, false)
+}
+
+#[cfg(all(target_arch = "arm", not(feature = "jit-t32")))]
+pub(super) fn block_arm_code16(bytes: &[u8], eip: u32, limit: usize) -> Block {
+    read_block::<true>(bytes, eip, limit, true, true)
+}
+
+fn read_block<const ARM11: bool>(
+    bytes: &[u8],
+    eip: u32,
+    limit: usize,
+    extended: bool,
+    code16: bool,
+) -> Block {
     let mut reader = Reader {
         bytes,
         at: 0,
@@ -1314,7 +1351,7 @@ fn read_block(bytes: &[u8], eip: u32, limit: usize, extended: bool, code16: bool
     };
     let mut pc = eip;
     for _ in 0..limit {
-        let Some(instruction) = reader.instruction(pc) else {
+        let Some(instruction) = reader.instruction::<ARM11>(pc) else {
             break;
         };
         if result.instructions.is_empty() {

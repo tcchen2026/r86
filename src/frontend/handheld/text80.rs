@@ -1,7 +1,6 @@
-//! Native 80-column VGA text on a 320-pixel-wide panel: every character cell
-//! becomes 4x6 pixels, read from the guest's text buffer instead of scaling
-//! the 720x400 image. The guest still runs a standard 80x25 mode; only the
-//! host draws it differently.
+//! Native VGA text from the guest's character and attribute bytes.
+//! The wide 3DS uses the 8x8 VGA ROM font at one sample per glyph dot.
+//! On compact panels each character occupies a 4x6 cell.
 //!
 //! Printable ASCII uses a hand-designed 3x5 font (lowercase descenders use
 //! the sixth row); the blank fourth column separates letters, as the ninth
@@ -17,6 +16,7 @@ use std::sync::OnceLock;
 use r86::devices::TextSnapshot;
 
 use super::ui::{Canvas, Rect};
+use super::vgafont::FONT8;
 
 pub const CELL_W: i32 = 4;
 pub const CELL_H: i32 = 6;
@@ -31,8 +31,15 @@ pub fn fits(text: &TextSnapshot, canvas: &Canvas) -> bool {
 
 /// Draw `text` centered on `c`. `colors` are the 16 attribute colors.
 pub fn draw(c: &mut Canvas, text: &TextSnapshot, colors: &[u16; 16], cursor_visible: bool) {
-    let font = FONT.get_or_init(build_font);
     let (cols, rows) = (i32::from(text.cols), i32::from(text.rows));
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    if c.columns() > c.width && cols * 10 <= c.columns() && rows * 8 <= c.height {
+        draw_wide(c, text, colors, cursor_visible);
+        return;
+    }
+    let font = FONT.get_or_init(build_font);
     let x0 = (c.width - cols * CELL_W) / 2;
     let height = c.height.min(rows * (CELL_H + 1));
     let y0 = (c.height - height) / 2;
@@ -55,7 +62,7 @@ pub fn draw(c: &mut Canvas, text: &TextSnapshot, colors: &[u16; 16], cursor_visi
                 };
                 for dx in 0..CELL_W {
                     if bits >> (3 - dx) & 1 != 0 {
-                        c.pixels[((y + dy) * c.width + x + dx) as usize] = fg;
+                        c.pixel(x + dx, y + dy, fg);
                     }
                 }
             }
@@ -75,6 +82,59 @@ pub fn draw(c: &mut Canvas, text: &TextSnapshot, colors: &[u16; 16], cursor_visi
             },
             colors[usize::from(attr & 0x0f)],
         );
+    }
+}
+
+/// 80x25 fills 800x240 with ten half-width samples per cell and 9 or 10
+/// scanlines. Ordinary glyphs have a one-sample gutter on each side.
+fn draw_wide(c: &mut Canvas, text: &TextSnapshot, colors: &[u16; 16], blink_on: bool) {
+    let (cols, rows) = (usize::from(text.cols), usize::from(text.rows));
+    let pitch = c.columns() as usize;
+    let left = (pitch - cols * 10) / 2;
+    let height = (c.height as usize).min(rows * 10);
+    let top = (c.height as usize - height) / 2;
+    let cursor = text.cursor.filter(|_| blink_on);
+    let bg_mask = if text.blink_enabled { 7 } else { 15 };
+
+    for (row, cells) in text.raw_cells.chunks_exact(cols).take(rows).enumerate() {
+        let y = row * height / rows;
+        let h = (row + 1) * height / rows - y;
+        let inset = (h - 8) / 2;
+        for dy in 0..h {
+            let scan = dy.saturating_sub(inset).min(7);
+            let start = (top + y + dy) * pitch + left;
+            let line = &mut c.pixels[start..start + cols * 10];
+            for (col, (&[ch, attr], dst)) in cells.iter().zip(line.chunks_exact_mut(10)).enumerate()
+            {
+                let fg = colors[usize::from(attr & 15)];
+                let bg = colors[usize::from((attr >> 4) & bg_mask)];
+                if dy + 1 == h && cursor == Some((col as u16, row as u16)) {
+                    dst.fill(fg);
+                    continue;
+                }
+                if ch == b' ' || (text.blink_enabled && attr & 0x80 != 0 && !blink_on) {
+                    dst.fill(bg);
+                    continue;
+                }
+                let glyph = &FONT8[usize::from(ch)];
+                let bits = u16::from(glyph[scan]);
+                let mask = match ch {
+                    // Anchor the repeating stipple to the grid so it crosses cell boundaries.
+                    0xb0..=0xb2 => {
+                        let tile =
+                            u16::from(glyph[(y + dy) % 8].rotate_left((col * 10 % 8) as u32));
+                        (tile << 2) | (tile >> 6)
+                    }
+                    // Extend border and block glyphs through all four gutters.
+                    0xb3..=0xdf => (bits << 1) | ((bits & 0x80) << 2) | (bits & 1),
+                    _ if (inset..inset + 8).contains(&dy) => bits << 1,
+                    _ => 0,
+                };
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    *pixel = if mask & (1 << (9 - x)) != 0 { fg } else { bg };
+                }
+            }
+        }
     }
 }
 
@@ -383,5 +443,51 @@ mod tests {
         // 170 lines / 25 rows: row 1 spans y 6..13. Its 'E' has bars at y 6
         // and 10, then two blank lines before row 2's 'E'.
         assert!(lit(4, 6) && lit(4, 10) && !lit(4, 11) && !lit(4, 12) && lit(4, 13));
+    }
+
+    #[test]
+    fn wide_80x25_preserves_native_dots_frames_attributes_and_cursor() {
+        let mut cells = vec![[b' ', 0x1e]; 80 * 25];
+        for row in cells.chunks_exact_mut(80) {
+            row[0][0] = 0xb3; // vertical line
+            row[1][0] = 0xb0; // light shade, two cells wide
+            row[2][0] = 0xb0;
+            row[3][0] = 0xdb; // full block
+        }
+        cells[4][0] = 0xc4;
+        cells[5][0] = 0xc4;
+        cells[6][0] = 0x82; // é
+        cells[7][0] = b'e';
+        cells[8] = [b'M', 0x9e];
+        let mut text = TextSnapshot {
+            cols: 80,
+            rows: 25,
+            cursor_offset: 1999,
+            cells: Vec::new(),
+            raw_cells: cells,
+            cursor: Some((79, 24)),
+            blink_enabled: false,
+        };
+        let colors = std::array::from_fn(|i| i as u16);
+        let mut c = Canvas::with_horizontal_samples(400, 240, 2);
+        draw(&mut c, &text, &colors, true);
+        let p = |x: usize, y: usize| c.pixels[y * 800 + x];
+        assert!((0..240).all(|y| p(4, y) == 14 && p(5, y) == 14));
+        assert!((0..240).all(|y| (30..40).all(|x| p(x, y) == 14)));
+        assert!((40..60).all(|x| p(x, 4) == 14));
+        for y in 0..240 {
+            for x in 10..30 {
+                let lit = if y % 2 == 0 { x % 4 == 2 } else { x % 4 == 0 };
+                assert_eq!(p(x, y), if lit { 14 } else { 1 });
+            }
+        }
+        assert_eq!((p(64, 0), p(74, 0)), (14, 1)); // native accent, plain e
+        assert_eq!((p(80, 0), p(81, 0), p(82, 0), p(83, 0)), (9, 14, 14, 9));
+        assert!(c.pixels[240 * 800 - 10..].iter().all(|&p| p == 14));
+
+        text.blink_enabled = true;
+        draw(&mut c, &text, &colors, false);
+        assert!(c.pixels[80..90].iter().all(|&p| p == 1));
+        assert!(c.pixels[240 * 800 - 10..].iter().all(|&p| p == 1));
     }
 }

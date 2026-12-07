@@ -4,7 +4,7 @@
 //! Linux maps anonymous RWX memory and publishes with the ARM cacheflush
 //! syscall. Horizon (3DS) changes a page-aligned heap allocation to RWX with
 //! svcControlProcessMemory, cleans it with svcFlushProcessDataCache and
-//! invalidates the instruction cache with Luma3DS's custom SVC 0x93. The
+//! invalidates the whole instruction cache with Luma3DS. The
 //! Horizon path requires Luma3DS and is not exercised by the QEMU tests.
 
 pub struct Arena {
@@ -39,20 +39,32 @@ impl Arena {
     }
 
     /// Copy and publish code; returns its address or None when full.
-    pub fn publish(&mut self, words: &[u32]) -> Option<usize> {
+    pub fn publish(&mut self, words: &[u32]) -> Result<Option<usize>, alloc::string::String> {
         if words.len() > self.words - self.used {
-            return None;
+            return Ok(None);
         }
         // SAFETY: the range is inside this exclusively owned mapping, and no
         // generated code runs while the owner publishes.
         let start = unsafe { self.base.add(self.used) };
         unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), start, words.len()) };
-        self.used += words.len();
         #[cfg(target_os = "horizon")]
-        platform::publish(self.process, start as usize, words.len() * 4);
+        platform::publish(self.process, start as usize, words.len() * 4)?;
         #[cfg(not(target_os = "horizon"))]
-        platform::publish(start as usize, words.len() * 4);
-        Some(start as usize)
+        platform::publish(start as usize, words.len() * 4)?;
+        self.used += words.len();
+        Ok(Some(start as usize))
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        let bytes = self.words * 4;
+        #[cfg(target_os = "horizon")]
+        platform::unmap(self.base, bytes, self.process);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::munmap(self.base.cast(), bytes);
+        }
     }
 }
 
@@ -79,12 +91,15 @@ mod platform {
         Ok((base.cast(), 0))
     }
 
-    pub fn publish(start: usize, bytes: usize) {
+    pub fn publish(start: usize, bytes: usize) -> Result<(), alloc::string::String> {
         // ARM-private cacheflush(start, end, 0): clean D, invalidate I.
         const CACHEFLUSH: libc::c_long = 0x0f_0002;
         // SAFETY: the range lies inside our own mapping.
         let result = unsafe { libc::syscall(CACHEFLUSH, start, start + bytes, 0) };
-        assert_eq!(result, 0, "ARM cacheflush failed");
+        if result != 0 {
+            return Err(alloc::format!("ARM cacheflush: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 
@@ -96,46 +111,80 @@ mod platform {
     const MEMOP_PROT: u32 = 6;
     const MEMPERM_RWX: u32 = 7;
 
+    unsafe extern "C" {
+        fn svcFlushProcessDataCache(process: u32, addr: u32, size: u32) -> i32;
+        fn svcDuplicateHandle(out: &mut u32, handle: u32) -> i32;
+        fn svcCloseHandle(handle: u32) -> i32;
+        fn svcControlProcessMemory(
+            process: u32,
+            addr: u32,
+            mirror: u32,
+            bytes: u32,
+            op: u32,
+            perm: u32,
+        ) -> i32;
+    }
+
     pub fn map(bytes: usize) -> Result<(*mut u32, u32), alloc::string::String> {
         let layout = core::alloc::Layout::from_size_align(bytes, 4096)
             .map_err(|_| alloc::string::String::from("JIT code layout"))?;
-        // SAFETY: nonzero, page-aligned layout; the arena owns it for life.
         let base = unsafe { alloc::alloc::alloc(layout) };
         if base.is_null() {
             return Err("JIT code allocation failed".into());
         }
-        let (mut result, process): (i32, u32);
-        // SAFETY: svcDuplicateHandle(r1 = original) returns r0 = result,
-        // r1 = handle; SVCs preserve other registers.
-        unsafe {
-            asm!("svc 0x27", inout("r0") 0i32 => result, inout("r1") CURRENT_PROCESS => process,
-                 out("r2") _, out("r3") _, options(nostack));
+        let mut process = 0;
+        let mut rc = unsafe { svcDuplicateHandle(&mut process, CURRENT_PROCESS) };
+        if rc >= 0 {
+            rc = unsafe {
+                svcControlProcessMemory(
+                    process,
+                    base as u32,
+                    base as u32,
+                    bytes as u32,
+                    MEMOP_PROT,
+                    MEMPERM_RWX,
+                )
+            };
+            if rc >= 0 {
+                return Ok((base.cast(), process));
+            }
+            unsafe { svcCloseHandle(process) };
         }
-        if result < 0 {
-            return Err(alloc::format!("svcDuplicateHandle: {result:#x}"));
-        }
-        // SAFETY: svcControlProcessMemory(process, addr0, addr1, size, op, perm)
-        // changes only the permissions of this owned, page-aligned range.
-        unsafe {
-            asm!("svc 0x70", inout("r0") process => result, inout("r1") base as u32 => _,
-                 inout("r2") base as u32 => _, inout("r3") bytes as u32 => _,
-                 in("r4") MEMOP_PROT, in("r5") MEMPERM_RWX, options(nostack));
-        }
-        if result < 0 {
-            return Err(alloc::format!(
-                "svcControlProcessMemory (Luma3DS required): {result:#x}"
-            ));
-        }
-        Ok((base.cast(), process))
+        unsafe { alloc::alloc::dealloc(base, layout) };
+        Err(alloc::format!(
+            "Cannot allocate executable JIT memory ({rc:#x})"
+        ))
     }
 
-    pub fn publish(process: u32, start: usize, bytes: usize) {
-        // SAFETY: cache maintenance on our own range has no other effect.
-        unsafe {
-            asm!("svc 0x54", inout("r0") process => _, inout("r1") start as u32 => _,
-                 inout("r2") bytes as u32 => _, out("r3") _, options(nostack));
-            asm!("svc 0x93", inout("r0") start as u32 => _, inout("r1") bytes as u32 => _,
-                 out("r2") _, out("r3") _, options(nostack));
+    pub fn unmap(base: *mut u32, bytes: usize, process: u32) {
+        // No generated block can execute during drop. Return ordinary RW pages to newlib.
+        let rc = unsafe {
+            svcControlProcessMemory(
+                process,
+                base as u32,
+                base as u32,
+                bytes as u32,
+                MEMOP_PROT,
+                3,
+            )
+        };
+        unsafe { svcCloseHandle(process) };
+        assert!(rc >= 0, "restore JIT heap permissions: {rc:#x}");
+        let layout = core::alloc::Layout::from_size_align(bytes, 4096).unwrap();
+        unsafe { alloc::alloc::dealloc(base.cast(), layout) };
+    }
+
+    pub fn publish(process: u32, start: usize, bytes: usize) -> Result<(), alloc::string::String> {
+        // Clean the data written by the compiler before any CPU fetches it.
+        let rc = unsafe { svcFlushProcessDataCache(process, start as u32, bytes as u32) };
+        if rc < 0 {
+            return Err(alloc::format!("JIT data cache flush: {rc:#x}"));
         }
+        // Luma's process-independent whole-I-cache operation does not require
+        // our virtual address to be mapped on other cores during the broadcast.
+        unsafe {
+            asm!("svc 0x94", out("r0") _, out("r1") _, out("r2") _, out("r3") _, options(nostack));
+        }
+        Ok(())
     }
 }

@@ -72,8 +72,8 @@ JSON command model
 Each client request is one JSON text frame with a ``cmd`` field. The server
 replies with one JSON text frame. Wait for its complete reply (including any
 binary frame) before sending another request on the same connection. Request
-pipelining is rejected. Up to 32 connections share one machine; HTTP and slow
-WebSocket readers do not hold the machine thread, except that remote CD fetches
+pipelining is rejected. Up to 32 connections share one machine (four on Nintendo
+3DS). HTTP and slow WebSocket readers do not hold the machine thread, except that remote CD fetches
 wait synchronously for their source. The dedicated remote-CD connection uses
 the server-initiated read protocol described under Virtual media. Common response fields:
 
@@ -299,6 +299,8 @@ unmounts it.
 
 Virtual media
 =============
+On Nintendo 3DS, in-memory media and single file downloads are limited to 4 MiB.
+Disk and ISO uploads to SD storage stream directly to the destination.
 
 The CD drive works like a server BMC's virtual media. ``media`` reports
 ``drive``, ``inserted``, ``tray_open``, ``locked`` (by the guest), ``name``

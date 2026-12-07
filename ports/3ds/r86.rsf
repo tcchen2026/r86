@@ -1,0 +1,94 @@
+BasicInfo:
+  Title: r86
+  ProductCode: CTR-P-R086
+  Logo: Homebrew
+
+TitleInfo:
+  Category: Application
+  UniqueId: 0xF8686
+
+Option:
+  UseOnSD: true
+  EnableCrypt: false
+  EnableCompress: false
+
+RomFs:
+  RootPath: $(R86_ROMFS)
+
+SystemControlInfo:
+  StackSize: 0x200000
+  SaveDataSize: 0KB
+  RemasterVersion: 0
+  Dependency:
+    ac:     0x0004013000002402
+    cfg:    0x0004013000001702
+    dsp:    0x0004013000001a02
+    gsp:    0x0004013000001c02
+    hid:    0x0004013000001d02
+    ir:     0x0004013000003302
+    ptm:    0x0004013000002202
+    socket: 0x0004013000002e02
+
+AccessControlInfo:
+  CoreVersion: 2
+  DescVersion: 2
+  # Kernel 2.44 selects the linear mapping that spans all New 3DS RAM.
+  ReleaseKernelMajor: 2
+  ReleaseKernelMinor: 44
+  MemoryType: Application
+  ResourceLimitCategory: Application
+  SystemMode: 96MB
+  SystemModeExt: 178MB
+  CpuSpeed: 804MHz
+  EnableL2Cache: true
+  IdealProcessor: 0
+  AffinityMask: 1
+  Priority: 16
+  HandleTableSize: 0x200
+  MemoryMapping:
+    - 1f000000-1f5fffff:r
+  IORegisterMapping:
+    - 1ff00000-1ff7ffff
+  FileSystemAccess:
+    - DirectSdmc
+    - DirectSdmcWrite
+  ServiceAccessControl:
+    - APT:U
+    - ac:u
+    - cfg:u
+    - dsp::DSP
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+    - ir:rst
+    - ptm:sysm
+    - soc:U
+  SystemCallAccess:
+    ControlMemory: 0x01
+    QueryMemory: 0x02
+    ExitProcess: 0x03
+    CreateThread: 0x08
+    ExitThread: 0x09
+    SleepThread: 0x0a
+    ReleaseMutex: 0x14
+    CreateEvent: 0x17
+    SignalEvent: 0x18
+    ClearEvent: 0x19
+    CreateMemoryBlock: 0x1e
+    MapMemoryBlock: 0x1f
+    UnmapMemoryBlock: 0x20
+    CreateAddressArbiter: 0x21
+    ArbitrateAddress: 0x22
+    CloseHandle: 0x23
+    WaitSynchronization1: 0x24
+    WaitSynchronizationN: 0x25
+    DuplicateHandle: 0x27
+    GetSystemTick: 0x28
+    ConnectToPort: 0x2d
+    SendSyncRequest: 0x32
+    GetResourceLimit: 0x38
+    GetResourceLimitLimitValues: 0x39
+    GetResourceLimitCurrentValues: 0x3a
+    Break: 0x3c
+    FlushProcessDataCache: 0x54
+    ControlProcessMemory: 0x70

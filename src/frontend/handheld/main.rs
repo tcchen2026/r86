@@ -26,14 +26,21 @@ mod ws;
 #[path = "../ws_frontend.rs"]
 mod ws_frontend;
 
+#[cfg(not(target_os = "horizon"))]
 mod cardputer;
+#[cfg(target_os = "horizon")]
+#[path = "../ctr/device.rs"]
+mod ctr;
 mod device;
 mod keymap;
+#[cfg(not(target_os = "horizon"))]
 mod lcd;
 mod osk;
 mod screens;
+#[cfg(not(target_os = "horizon"))]
 mod sdl;
 mod session;
+#[cfg(not(target_os = "horizon"))]
 mod term512;
 mod text80;
 mod ui;
@@ -44,10 +51,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use device::{Device, stop_requested};
+#[cfg(not(target_os = "horizon"))]
 use lcd::{Framebuffer, Keyboard};
 use screens::{Ctx, Home, Message, Outcome, Stack};
 use session::End;
 
+#[cfg(not(target_os = "horizon"))]
 const USAGE: &str = "usage: r86-handheld [--fb PATH] [--input PATH]... [--data DIR] [--share DIR]
 
 --fb       framebuffer device; a regular file acts as a 320x170 RGB565 panel for
@@ -66,12 +75,16 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            #[cfg(target_os = "horizon")]
+            ctr::report_error(&err);
+            #[cfg(not(target_os = "horizon"))]
             eprintln!("r86-handheld: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
+#[cfg(not(target_os = "horizon"))]
 struct Options {
     fb: Option<PathBuf>,
     inputs: Vec<PathBuf>,
@@ -79,6 +92,7 @@ struct Options {
     share: Option<PathBuf>,
 }
 
+#[cfg(not(target_os = "horizon"))]
 fn options() -> Result<Options, String> {
     let mut options = Options {
         fb: None,
@@ -106,6 +120,7 @@ fn options() -> Result<Options, String> {
 
 /// Offer a guest host RAM less 128 MiB for the host system and r86 itself
 /// (192 MiB on the CardputerZero's 352 MiB).
+#[cfg(not(target_os = "horizon"))]
 fn memory_limit() -> u32 {
     let total_kib = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -118,8 +133,10 @@ fn memory_limit() -> u32 {
 }
 
 /// The desktop simulator keeps everything under ./tmp/handheld.
+#[cfg(not(target_os = "horizon"))]
 const SIMULATOR: bool = cfg!(feature = "handheld-sdl");
 
+#[cfg(not(target_os = "horizon"))]
 fn open_device(options: &Options) -> Result<Box<dyn Device>, String> {
     if SIMULATOR {
         return Ok(Box::new(sdl::Window::simulator(3)?));
@@ -152,6 +169,7 @@ fn open_device(options: &Options) -> Result<Box<dyn Device>, String> {
     }
 }
 
+#[cfg(not(target_os = "horizon"))]
 fn run() -> Result<(), String> {
     let options = options()?;
     let simulator = PathBuf::from("tmp/handheld");
@@ -173,21 +191,45 @@ fn run() -> Result<(), String> {
         std::path::absolute(&dir).map_err(|err| format!("Cannot resolve {}: {err}", dir.display()))
     };
     let (data, share) = (absolute(data)?, absolute(share)?);
+    device::install_stop_signals();
+    library(data, share, open_device(&options)?, memory_limit())
+}
+
+#[cfg(target_os = "horizon")]
+fn run() -> Result<(), String> {
+    let device = ctr::Console::open()?;
+    let data = PathBuf::from("/3ds/r86");
+    let limit = r86::horizon::guest_limit_mib();
+    if limit < 16 {
+        return Err(format!(
+            "Only {limit} MiB available for a VM; 16 MiB required."
+        ));
+    }
+    println!("\nGuest RAM limit  {limit} MiB");
+    ctr::import_micro95(&data)?;
+    library(data, PathBuf::from("romfs:/"), Box::new(device), limit)
+}
+
+fn library(
+    data: PathBuf,
+    share: PathBuf,
+    mut device: Box<dyn Device>,
+    memory_limit: u32,
+) -> Result<(), String> {
     let (library, vhd, iso) = (data.join("VMs"), data.join("vhd"), data.join("iso"));
     for dir in [&library, &vhd, &iso] {
         fs::create_dir_all(dir).map_err(|err| format!("Cannot create {}: {err}", dir.display()))?;
     }
-    device::install_stop_signals();
-    let mut device = open_device(&options)?;
     let (width, height) = device.size();
-    let mut canvas = ui::Canvas::new(width, height);
+    let mut canvas =
+        ui::Canvas::with_horizontal_samples(width, height, device.horizontal_samples());
     let ctx = Ctx {
         library,
         logs: data.join("logs"),
         share,
         vhd,
         iso,
-        memory_limit: memory_limit(),
+        memory_limit,
         menu_keys: device.menu_keys(),
         help: device.help(),
     };
@@ -205,6 +247,8 @@ fn run() -> Result<(), String> {
         let mut outcome = stack.tick(&ctx);
         dirty |= stack.take_changed();
         device.read(&mut events);
+        // The library uses keys. Consume trackpad motion before starting a VM.
+        let _ = device.pointer_motion();
         for event in events.drain(..) {
             if matches!(event.code, keymap::LEFT_SHIFT | keymap::RIGHT_SHIFT) {
                 shift = event.value != 0;

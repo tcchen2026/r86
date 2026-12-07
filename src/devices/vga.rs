@@ -1579,28 +1579,35 @@ impl PcVga {
     }
 
     fn render_planar(&self, out: &mut [u8], info: &VgaModeInfo, start: usize) {
+        // One plane byte contributes one bit to each of eight palette indices.
+        const PLANE_BITS: [u32; 256] = {
+            let mut table = [0; 256];
+            let mut i = 1;
+            while i < 256 {
+                table[i] = (table[i >> 1] << 4) | (i as u32 & 1);
+                i += 1;
+            }
+            table
+        };
         let width = info.width as usize;
-        for y in 0..info.height as usize {
-            for byte_x in 0..width.div_ceil(8) {
-                let addr = (start + y * info.stride as usize + byte_x) << 2;
-                let p0 = self.vram.get(addr).copied().unwrap_or(0);
-                let p1 = self.vram.get(addr | 1).copied().unwrap_or(0);
-                let p2 = self.vram.get(addr | 2).copied().unwrap_or(0);
-                let p3 = self.vram.get(addr | 3).copied().unwrap_or(0);
-                for bit in 0..8.min(width - byte_x * 8) {
-                    let mask = 0x80 >> bit;
-                    let mut idx = 0u8;
-                    idx |= u8::from((p0 & mask) != 0);
-                    idx |= u8::from((p1 & mask) != 0) << 1;
-                    idx |= u8::from((p2 & mask) != 0) << 2;
-                    idx |= u8::from((p3 & mask) != 0) << 3;
-                    put_rgba(
-                        out,
-                        width,
-                        byte_x * 8 + bit,
-                        y,
-                        self.attribute_rgba(idx & self.attr[0x12]),
-                    );
+        if width == 0 {
+            return;
+        }
+        let palette: [_; 16] =
+            core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]));
+        let (vram, _) = self.vram.as_chunks::<4>();
+        let (pixels, _) = out[..width * info.height as usize * 4].as_chunks_mut::<4>();
+        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+            let row_start = start + y * info.stride as usize;
+            for (x, group) in row.chunks_mut(8).enumerate() {
+                let [p0, p1, p2, p3] = vram.get(row_start + x).copied().unwrap_or([0; 4]);
+                let mut indices = PLANE_BITS[p0 as usize]
+                    | (PLANE_BITS[p1 as usize] << 1)
+                    | (PLANE_BITS[p2 as usize] << 2)
+                    | (PLANE_BITS[p3 as usize] << 3);
+                for pixel in group {
+                    *pixel = palette[(indices >> 28) as usize];
+                    indices <<= 4;
                 }
             }
         }
@@ -2608,6 +2615,41 @@ mod tests {
         vga.render_rgba(&mut pixels).unwrap();
         assert_eq!(&pixels[..4], &[0, 0, 170, 255]);
         assert_eq!(&pixels[pixels.len() - 4..], &[170, 0, 0, 255]);
+    }
+
+    #[test]
+    fn planar_scanout_observes_plane_enable_and_palette_at_vram_end() {
+        let mut vga = planar_probe();
+        write_vbe(&mut vga, VBE_INDEX_XRES, 16);
+        write_vbe(&mut vga, VBE_INDEX_YRES, 2);
+        write_vbe(&mut vga, VBE_INDEX_BPP, 4);
+        write_vbe(&mut vga, VBE_INDEX_ENABLE, VBE_ENABLED);
+        write_vbe(&mut vga, VBE_INDEX_VIRT_WIDTH, 1024);
+        write_vbe(
+            &mut vga,
+            VBE_INDEX_Y_OFFSET,
+            (VRAM_SIZE / 4 / 128 - 1) as u16,
+        );
+        write_vbe(&mut vga, VBE_INDEX_X_OFFSET, 126 * 8);
+        // The last two groups contain indices 0 through 15. The next row is absent.
+        vga.vram[VRAM_SIZE - 8..].copy_from_slice(&[0x55, 0x33, 0x0f, 0, 0x55, 0x33, 0x0f, 0xff]);
+        for (planes, background_red) in [(0xf, 3), (0x5, 47)] {
+            vga.io_read_u8(0x3da, 0);
+            vga.io_write_u8(0x3c0, 0x32, 0);
+            vga.io_write_u8(0x3c0, planes, 0);
+            vga.io_write_u8(0x3c8, 0, 0);
+            vga.io_write_u8(0x3c9, background_red, 0);
+            let mut pixels = [0xa5; 16 * 2 * 4];
+            vga.render_rgba(&mut pixels).unwrap();
+            for (x, pixel) in pixels.chunks_exact(4).enumerate() {
+                let index = if x < 16 { x as u8 & planes } else { 0 };
+                assert_eq!(
+                    pixel,
+                    vga.attribute_rgba(index),
+                    "pixel {x}, planes {planes}"
+                );
+            }
+        }
     }
 
     #[test]

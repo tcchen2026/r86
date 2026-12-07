@@ -15,7 +15,19 @@ fn main() {
     {
         windows_resources(&version);
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("horizon")
+        && env::var_os("CARGO_FEATURE_3DS_FRONTEND").is_some()
+    {
+        ctr_platform();
+    }
     println!("cargo::rustc-check-cfg=cfg(a64_jit)");
+    println!("cargo::rustc-check-cfg=cfg(arm32_pm16)");
+    if env::var_os("CARGO_FEATURE_JIT_ARM32_PM16").is_some()
+        && env::var_os("CARGO_FEATURE_JIT_T32").is_none()
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm")
+    {
+        println!("cargo::rustc-cfg=arm32_pm16");
+    }
     if env::var_os("CARGO_FEATURE_HOST").is_some()
         && env::var_os("CARGO_FEATURE_JIT").is_some()
         && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
@@ -25,6 +37,57 @@ fn main() {
         )
     {
         println!("cargo::rustc-cfg=a64_jit");
+    }
+}
+
+fn ctr_platform() {
+    println!("cargo::rerun-if-env-changed=DEVKITPRO");
+    println!("cargo::rerun-if-env-changed=DEVKITARM");
+    let devkit = PathBuf::from(env::var_os("DEVKITPRO").unwrap_or_else(|| "/opt/devkitpro".into()));
+    let arm = env::var_os("DEVKITARM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| devkit.join("devkitARM"));
+    let sdk = devkit.join("libctru");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let arch = [
+        "-march=armv6k",
+        "-mtune=mpcore",
+        "-mfloat-abi=hard",
+        "-mfpu=vfp",
+        "-mtp=soft",
+    ];
+    for name in ["platform", "tls"] {
+        let source = format!("src/frontend/ctr/{name}.c");
+        let object = out.join(format!("ctr-{name}.o"));
+        println!("cargo::rerun-if-changed={source}");
+        let status = Command::new(arm.join("bin/arm-none-eabi-gcc"))
+            .args(arch)
+            .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-D__3DS__", "-I"])
+            .arg(sdk.join("include"))
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .expect("run devkitARM compiler");
+        assert!(status.success(), "compile {source}");
+        println!(
+            "cargo::rustc-link-arg-bin=r86-handheld={}",
+            object.display()
+        );
+    }
+    println!(
+        "cargo::rustc-link-arg-bin=r86-handheld=-Wl,--wrap=pthread_create,--wrap=pthread_exit"
+    );
+    for flag in arch {
+        println!("cargo::rustc-link-arg-bin=r86-handheld={flag}");
+    }
+    println!(
+        "cargo::rustc-link-arg-bin=r86-handheld=-L{}",
+        sdk.join("lib").display()
+    );
+    for lib in ["ctru", "m"] {
+        println!("cargo::rustc-link-arg-bin=r86-handheld=-l{lib}");
     }
 }
 
