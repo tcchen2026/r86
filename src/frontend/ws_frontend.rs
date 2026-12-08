@@ -7,7 +7,7 @@ use super::keys::{InputKey, inject_input_key, parse_named_key};
 use super::media::{Image, ImageKind, MEDIA_LIMIT, Upload};
 use super::protocol::*;
 use super::ws;
-use r86::devices::Ps2ButtonState;
+use r86::devices::{Ps2ButtonState, Viewer};
 use r86::machine::{GuestStepStatus, Machine};
 use r86::remote_cd::{RemoteCd, Stats as RemoteStats};
 use std::collections::{BTreeMap, VecDeque};
@@ -205,9 +205,8 @@ struct Service {
     events: VecDeque<(u64, String)>,
     event_next: u64,
     frame: Option<Arc<[u8]>>,
-    scanout: r86::scanout::Scanout,
+    scanout: Option<r86::devices::vga::Scanout>,
     frame_id: u64,
-    sampled_step: u64,
     frame_requested: bool,
     display_clock: r86::display_clock::DisplayClock,
     text_queue: VecDeque<PendingText>,
@@ -307,9 +306,8 @@ impl Service {
             events: VecDeque::new(),
             event_next: 0,
             frame: None,
-            scanout: r86::scanout::Scanout::default(),
+            scanout: None,
             frame_id: 0,
-            sampled_step: 0,
             frame_requested: false,
             display_clock: r86::display_clock::DisplayClock::new(
                 Instant::now(),
@@ -1100,35 +1098,32 @@ impl Service {
         }
     }
 
-    fn display_tick(&mut self, machine: &Machine, now: Instant) {
+    fn display_tick(&mut self, machine: &mut Machine, now: Instant) {
         if self.display_clock.tick(now)
             && std::mem::take(&mut self.frame_requested)
             && !self.clients.is_empty()
-            // Paused polls can share the same still-open device epoch.
-            && (self.frame.is_none() || self.sampled_step != machine.step_count())
-            && self.scanout.pending(machine.vga())
+            && machine.vga().frame_dirty_for(Viewer::Remote)
         {
             self.publish_frame(machine);
             self.display_clock.tick(Instant::now());
         }
     }
 
-    fn publish_frame(&mut self, machine: &Machine) {
+    fn publish_frame(&mut self, machine: &mut Machine) {
         let info = machine.vga().mode_info();
         let width = u32::from(info.width);
         let height = u32::from(info.height);
         let len = ws::FRAME_HEADER_LEN + width as usize * height as usize * 4;
-        self.sampled_step = machine.step_count();
         let fresh = self.frame.as_ref().is_none_or(|frame| frame.len() != len);
         if fresh {
             self.frame = Some(vec![0; len].into());
-            self.scanout.invalidate();
+            self.scanout = None;
         }
         let frame = Arc::make_mut(self.frame.as_mut().unwrap());
         let (header, pixels) = frame.split_at_mut(ws::FRAME_HEADER_LEN);
-        let rows = self
-            .scanout
-            .render_rows(machine.vga(), pixels)
+        let rows = machine
+            .vga()
+            .render_changed_rows(pixels, &mut self.scanout, Viewer::Remote)
             .expect("sized remote RGBA buffer");
         if fresh || !rows.is_empty() {
             header.copy_from_slice(&ws::rgba_frame_header(
@@ -1139,6 +1134,7 @@ impl Service {
             ));
             self.frame_id += 1;
         }
+        machine.clear_frame_dirty_for(Viewer::Remote);
     }
 
     fn retire_remote(&mut self, reason: &str) {
@@ -2442,15 +2438,15 @@ mod import_tests {
         let start = Instant::now();
         service.display_clock =
             r86::display_clock::DisplayClock::new(start, Duration::from_millis(50));
-        service.display_tick(&machine, start);
+        service.display_tick(&mut machine, start);
         let first = poll(&mut service, &mut machine);
         machine.run_steps(2000).unwrap();
-        assert!(service.scanout.pending(machine.vga()));
-        service.display_tick(&machine, start + Duration::from_millis(49));
+        assert!(machine.vga().frame_dirty_for(Viewer::Remote));
+        service.display_tick(&mut machine, start + Duration::from_millis(49));
         assert_eq!(poll(&mut service, &mut machine), first);
-        service.display_tick(&machine, start + Duration::from_millis(50));
+        service.display_tick(&mut machine, start + Duration::from_millis(50));
         assert_eq!(poll(&mut service, &mut machine), first + 1);
-        service.display_tick(&machine, start + Duration::from_millis(200));
+        service.display_tick(&mut machine, start + Duration::from_millis(200));
         assert_eq!(poll(&mut service, &mut machine), first + 1);
     }
 

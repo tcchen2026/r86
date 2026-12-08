@@ -72,12 +72,12 @@ unsafe extern "C" {
     fn gfxIsWide() -> bool;
     fn C3D_FrameCounter(screen: i32) -> u32;
     fn r86_3ds_present(pixels: *const u16, count: usize) -> bool;
-    fn r86_3ds_guest_regions(
+    fn r86_3ds_guest(
         rgba: *const u8,
         w: i32,
         h: i32,
-        regions: *const Rect,
-        region_count: u32,
+        first: i32,
+        end: i32,
         src: Rect,
         dst: Rect,
         canvas: *const u16,
@@ -96,7 +96,7 @@ pub(super) fn release_guest_video() {
 pub(super) fn present_guest(
     rgba: &[u8],
     size: (i32, i32),
-    regions: &[Rect],
+    rows: std::ops::Range<usize>,
     src: Rect,
     dst: Rect,
     canvas: &Canvas,
@@ -105,24 +105,19 @@ pub(super) fn present_guest(
     let (w, h) = size;
     debug_assert_eq!(rgba.len(), w as usize * h as usize * 4);
     debug_assert!(
-        regions.iter().all(|r| r.x >= 0
-            && r.y >= 0
-            && r.w > 0
-            && r.h > 0
-            && r.x + r.w <= w
-            && r.y + r.h <= h)
+        rows.end <= h as usize
             && src.x >= 0
             && src.y >= 0
             && src.x + src.w <= w
             && src.y + src.h <= h
     );
     if unsafe {
-        r86_3ds_guest_regions(
+        r86_3ds_guest(
             rgba.as_ptr(),
             w,
             h,
-            regions.as_ptr(),
-            regions.len() as u32,
+            rows.start as i32,
+            rows.end as i32,
             src,
             dst,
             canvas.pixels.as_ptr(),
@@ -219,9 +214,6 @@ impl Device for Console {
     }
     fn horizontal_samples(&self) -> i32 {
         if unsafe { gfxIsWide() } { 2 } else { 1 }
-    }
-    fn sparse_guest_updates(&self) -> bool {
-        true
     }
     fn guest_frame_slot(&mut self, _elapsed: Duration) -> u64 {
         // citro3d advances this counter from the top LCD's VBlank interrupt.

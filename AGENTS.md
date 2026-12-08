@@ -149,8 +149,8 @@ Read r86chip/README.md if you are working on it.
   internal invariants. Keep checks needed for guest semantics or memory safety.
 - Handle expected guest exceptions as guest behavior. Report emulator bugs
   clearly; do not hide them with catch-all recovery, retries, or silent fallback.
-- Frontends own [display refresh timing](README.md#display-refresh). VGA records
-  damage once in guest time.
+- Frontends own [display refresh timing](README.md#display-refresh). Guest VGA I/O
+  records damage for each viewer.
 - Keep guest time deterministic. Retain no_std compatibility for code that runs
   bare-metal; select platform facilities at build time.
 - Keep unsafe and assembly boundaries small and explicit. Any recoverable native

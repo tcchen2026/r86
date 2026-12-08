@@ -44,12 +44,11 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
 
 ## P2: specific guests or drivers; smaller or unmeasured cost; bad input
 
-- **perf** The SDL2, Apple, browser and remote graphics frontends convert one
-  full-width band between the first and last dirty rows. In a 640×340 Windows
-  2000 Minesweeper restore, 8,334 pixels changed across rows 123–311. The
-  smallest such band contains 120,960 pixels.
+- **perf** VGA converts one full-width band between the first and last dirty
+  rows. In a 640×340 Windows 2000 Minesweeper restore, 8,334 pixels changed
+  across rows 123–311. The smallest such band contains 120,960 pixels.
   Changing two opposite corners in a probe converted all 217,600 pixels.
-  [Frontend scanout](src/frontend/scanout.rs)
+  [VGA scanout](src/devices/vga.rs)
 - **perf** In 32-bit VBE mode, writing a VGA palette entry or rewriting the
   current pixel mask marks the entire frame dirty. Each operation triggered
   a 640×340 conversion with zero changed output pixels in the probe.

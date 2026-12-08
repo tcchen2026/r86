@@ -13,7 +13,7 @@ pub mod usb;
 pub mod vga;
 
 pub use ps2::{I8042, Ps2ButtonState, Ps2Key};
-pub use vga::{PcVga, RenderMode, TextSnapshot, VgaModeInfo};
+pub use vga::{PcVga, RenderMode, TextSnapshot, VgaModeInfo, Viewer};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceEffect {

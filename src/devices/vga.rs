@@ -14,7 +14,6 @@ pub const DEFAULT_LFB_LEN: u64 = if cfg!(feature = "mcu") {
 };
 pub const VRAM_SIZE: usize = DEFAULT_LFB_LEN as usize;
 const VRAM_PAGES: usize = VRAM_SIZE / 4096;
-pub(crate) const FRAME_TICKS: u64 = super::TICKS_PER_SECOND / 60;
 
 const VBE_INDEX_ID: usize = 0;
 const VBE_INDEX_XRES: usize = 1;
@@ -57,57 +56,11 @@ pub struct VgaModeInfo {
     pub stride: u32,
 }
 
-/// Pixel coordinates in a scanout or display canvas.
-#[repr(C)]
+/// Layout of a viewer's retained RGBA image. Register and VRAM writes record damage in PcVga.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-impl Rect {
-    pub fn intersection(self, other: Self) -> Option<Self> {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let w = (self.x + self.w).min(other.x + other.w) - x;
-        let h = (self.y + self.h).min(other.y + other.h) - y;
-        (w > 0 && h > 0).then_some(Self { x, y, w, h })
-    }
-}
-
-impl VgaModeInfo {
-    pub fn bounds(self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            w: self.width.into(),
-            h: self.height.into(),
-        }
-    }
-}
-
-/// Device scanout geometry. The era changes when the 32-bit page stamps wrap.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ScanoutLayout {
-    pub(crate) info: VgaModeInfo,
-    pub(crate) start: usize,
-    era: u32,
-}
-
-impl ScanoutLayout {
-    pub(crate) fn stride(self) -> usize {
-        self.info.stride as usize * if self.info.bpp == 4 { 4 } else { 1 }
-    }
-
-    pub(crate) fn pixel_bytes(self, width: usize) -> usize {
-        if self.info.bpp == 4 {
-            width.div_ceil(8) * 4
-        } else {
-            width * bytes_per_pixel(self.info.bpp) as usize
-        }
-    }
+pub struct Scanout {
+    info: VgaModeInfo,
+    start: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,19 +82,28 @@ impl TextSnapshot {
     }
 }
 
+/// Independent consumers of the frame-change flag: a frame shown on the
+/// device and one sent to remote consoles must not clear each other's update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    /// The machine's own display: SDL window, LCD, terminal or browser canvas.
+    Local = 0,
+    /// The WebSocket console.
+    Remote = 1,
+}
+
 #[derive(Clone, Debug)]
 pub struct PcVga {
     vram: Vram,
-    page_epoch: Vec<u32>,
-    epoch: u32,
-    era: u32,
-    layout_epoch: u32,
-    epoch_pending: bool,
+    dirty_pages: Vec<u8>,
     mapping_generation: u64,
     lfb_base: u64,
     memory_enabled: bool,
     legacy_enabled: bool,
     direct_write_granted: bool,
+    /// One bit per viewer (see `Viewer`); any frame change sets all of them.
+    frame_dirty: u8,
+    full_damage: u8,
     misc_output: u8,
     feature_control: u8,
     seq_index: u8,
@@ -177,31 +139,25 @@ impl PcVga {
     /// The caller must discard this emptied old device after taking the result.
     pub(crate) fn take_for_reset(&mut self) -> Self {
         let mut vram = core::mem::take(&mut self.vram);
-        let mut page_epoch = core::mem::take(&mut self.page_epoch);
+        let mut dirty_pages = core::mem::take(&mut self.dirty_pages);
         vram.fill(0);
-        page_epoch.fill(0);
-        let mut fresh = Self::with_backing(vram, page_epoch);
-        fresh.epoch = self.epoch;
-        fresh.era = self.era;
-        fresh.layout_epoch = self.epoch;
-        fresh.epoch_pending = true;
+        dirty_pages.fill(0);
+        let mut fresh = Self::with_backing(vram, dirty_pages);
         fresh.mapping_generation = self.mapping_generation.wrapping_add(1);
         fresh
     }
 
-    fn with_backing(vram: Vram, page_epoch: Vec<u32>) -> Self {
+    fn with_backing(vram: Vram, dirty_pages: Vec<u8>) -> Self {
         let mut dev = Self {
             vram,
-            page_epoch,
-            epoch: 1,
-            era: 0,
-            layout_epoch: 0,
-            epoch_pending: false,
+            dirty_pages,
             mapping_generation: 1,
             lfb_base: DEFAULT_LFB_BASE,
             memory_enabled: true,
             legacy_enabled: true,
             direct_write_granted: false,
+            frame_dirty: u8::MAX,
+            full_damage: u8::MAX,
             misc_output: 0x01,
             feature_control: 0,
             seq_index: 0,
@@ -295,36 +251,34 @@ impl PcVga {
         )
     }
 
-    pub(crate) fn epoch(&self) -> u32 {
-        self.epoch
+    pub fn dirty_page(&self, page: usize) -> bool {
+        self.dirty_pages
+            .get(page)
+            .is_some_and(|bits| bits & (1 << Viewer::Local as u8) != 0)
     }
 
-    pub(crate) fn layout_epoch(&self) -> u32 {
-        self.layout_epoch
+    /// Clears only the local viewer's page and register damage.
+    pub fn clear_dirty(&mut self) {
+        self.clear_frame_dirty_for(Viewer::Local);
     }
 
-    pub fn epoch_pending(&self) -> bool {
-        self.epoch_pending
+    /// The frame changed since the local display last cleared it.
+    pub fn whole_frame_dirty(&self) -> bool {
+        self.frame_dirty_for(Viewer::Local)
     }
 
-    pub(crate) fn page_epochs(&self) -> &[u32] {
-        &self.page_epoch
+    pub fn frame_dirty_for(&self, viewer: Viewer) -> bool {
+        self.frame_dirty & (1 << viewer as u8) != 0
     }
 
-    /// Close the set of pages that could have changed through live CPU grants.
-    pub(crate) fn advance_epoch(&mut self) {
-        if !self.epoch_pending {
-            return;
-        }
-        self.epoch_pending = false;
+    pub fn clear_frame_dirty_for(&mut self, viewer: Viewer) {
+        // Cached writes must set this viewer's flag again on their next grant.
         self.retire_write_grants();
-        if self.epoch == u32::MAX {
-            self.era = self.era.wrapping_add(1);
-            self.page_epoch.fill(0);
-            self.layout_epoch = 0;
-            self.epoch = 1;
-        } else {
-            self.epoch += 1;
+        let mask = !(1 << viewer as u8);
+        self.frame_dirty &= mask;
+        self.full_damage &= mask;
+        for bits in &mut self.dirty_pages {
+            *bits &= mask;
         }
     }
 
@@ -410,7 +364,8 @@ impl PcVga {
 
     /// A grant covers one whole CPU page in the fixed allocation. The owner
     /// revokes grants on generation changes before guest execution resumes.
-    /// A write grant stamps its page for every store until the guest clock retires it.
+    /// A write grant accounts for all later stores until presentation clears
+    /// the dirty state and changes that generation again.
     pub(crate) fn direct_page(&mut self, page: u64, write: bool) -> Option<*mut u8> {
         let offset = self.direct_offset(page)?;
         if write {
@@ -1102,7 +1057,7 @@ impl PcVga {
             0x3c0 => {
                 if self.attr_address_phase {
                     if (self.attr_index ^ value) & 0x20 != 0 {
-                        self.epoch_pending = true;
+                        self.frame_dirty = u8::MAX;
                     }
                     self.attr_index = value & 0x3f;
                 } else if let Some(register) = self.attr.get_mut((self.attr_index & 0x1f) as usize)
@@ -1119,15 +1074,15 @@ impl PcVga {
                         _ => 0xff,
                     };
                     *register = value & mask;
-                    self.layout_epoch = self.epoch;
-                    self.epoch_pending = true;
+                    self.full_damage = u8::MAX;
+                    self.frame_dirty = u8::MAX;
                 }
                 self.attr_address_phase = !self.attr_address_phase;
                 true
             }
             0x3c2 => {
                 self.misc_output = value;
-                self.epoch_pending = true;
+                self.frame_dirty = u8::MAX;
                 true
             }
             0x3ba | 0x3da => {
@@ -1150,7 +1105,7 @@ impl PcVga {
                         _ => 0x0e,
                     };
                     *register = value & mask;
-                    self.epoch_pending = true;
+                    self.frame_dirty = u8::MAX;
                 }
                 if before != self.direct_mapping_key() {
                     self.advance_mapping_generation();
@@ -1158,9 +1113,9 @@ impl PcVga {
                 true
             }
             0x3c6 => {
-                self.layout_epoch = self.epoch;
+                self.full_damage = u8::MAX;
                 self.pel_mask = value;
-                self.epoch_pending = true;
+                self.frame_dirty = u8::MAX;
                 true
             }
             0x3c7 => {
@@ -1185,8 +1140,8 @@ impl PcVga {
                 };
                 // The renderer reads these components directly, including a
                 // partially written palette entry.
-                self.layout_epoch = self.epoch;
-                self.epoch_pending = true;
+                self.full_damage = u8::MAX;
+                self.frame_dirty = u8::MAX;
                 self.dac_sub_index = self.dac_sub_index.wrapping_add(1);
                 if self.dac_sub_index == 3 {
                     self.dac_sub_index = 0;
@@ -1209,7 +1164,7 @@ impl PcVga {
                         _ => 0xff,
                     };
                     *register = value & mask;
-                    self.epoch_pending = true;
+                    self.frame_dirty = u8::MAX;
                 }
                 if before != self.direct_mapping_key() {
                     self.advance_mapping_generation();
@@ -1228,7 +1183,7 @@ impl PcVga {
                     } else if self.crtc_index == 7 {
                         *register = (*register & !0x10) | (value & 0x10);
                     }
-                    self.epoch_pending = true;
+                    self.frame_dirty = u8::MAX;
                 }
                 true
             }
@@ -1260,67 +1215,92 @@ impl PcVga {
     }
 
     pub fn render_rgba(&self, out: &mut [u8]) -> Option<VgaModeInfo> {
-        let frame = self.scanout();
-        let info = frame.info;
+        let info = self.mode_info();
         let needed = info.width as usize * info.height as usize * 4;
         if out.len() < needed {
             return None;
         }
-        self.render_rect(out, frame, info.bounds());
+        self.render_band(out, &info, 0);
         Some(info)
     }
 
-    pub(crate) fn scanout(&self) -> ScanoutLayout {
+    fn render_band(&self, out: &mut [u8], info: &VgaModeInfo, first: usize) {
+        let offset = first * info.stride as usize;
+        match info.mode {
+            RenderMode::Blank => out[..info.width as usize * info.height as usize * 4].fill(0),
+            RenderMode::Text => self.render_text(out, info.width as usize, info.height as usize),
+            RenderMode::Chain4 => self.render_256(out, info, offset),
+            RenderMode::Planar if info.bpp == 8 => self.render_256(out, info, offset),
+            RenderMode::Planar => {
+                self.render_planar(out, info, self.crtc_start_addr() as usize + offset)
+            }
+            RenderMode::Vbe => self.render_vbe(out, info, offset),
+        }
+    }
+
+    /// At a presentation tick, update the retained image inside the bounding
+    /// band of visible dirty VRAM pages. The rectangle is full width. Text
+    /// writes can change a shared font glyph, so text damage covers the frame.
+    pub fn render_changed_rows(
+        &self,
+        out: &mut [u8],
+        previous: &mut Option<Scanout>,
+        viewer: Viewer,
+    ) -> Option<core::ops::Range<usize>> {
         let info = self.mode_info();
+        let (w, h) = (usize::from(info.width), usize::from(info.height));
+        if out.len() < w.checked_mul(h)?.checked_mul(4)? {
+            *previous = None;
+            return None;
+        }
+        let planar = info.bpp == 4 && matches!(info.mode, RenderMode::Planar | RenderMode::Vbe);
+        let stride = info.stride as usize * if planar { 4 } else { 1 };
         let start = if info.mode == RenderMode::Vbe {
-            self.vbe_start_addr as usize * if info.bpp == 4 { 4 } else { 1 }
+            self.vbe_start_addr as usize * if planar { 4 } else { 1 }
         } else {
             self.crtc_start_addr() as usize * 4
         };
-        ScanoutLayout {
-            info,
-            start,
-            era: self.era,
-        }
-    }
-
-    pub(crate) fn visible_bytes(&self, frame: ScanoutLayout) -> &[u8] {
-        let end = (frame.start
-            + usize::from(frame.info.height.saturating_sub(1)) * frame.stride()
-            + frame.pixel_bytes(usize::from(frame.info.width)))
-        .min(self.vram.len());
-        &self.vram[frame.start.min(end)..end]
-    }
-
-    pub(crate) fn render_rect(&self, out: &mut [u8], frame: ScanoutLayout, rect: Rect) {
-        let info = frame.info;
-        let pitch = usize::from(info.width);
-        let (x, y) = (rect.x as usize, rect.y as usize);
-        let (width, height) = (rect.w as usize, rect.h as usize);
-        if width == 0 || height == 0 {
-            return;
-        }
-        let out = &mut out[(y * pitch + x) * 4..];
-        let region = VgaModeInfo {
-            width: rect.w as u16,
-            height: rect.h as u16,
-            ..info
+        let frame = Scanout { info, start };
+        let bit = 1 << viewer as u8;
+        let same = previous.replace(frame) == Some(frame);
+        let rows = if !same || self.full_damage & bit != 0 {
+            0..h
+        } else if !self.frame_dirty_for(viewer) || info.mode == RenderMode::Blank {
+            0..0
+        } else if info.mode == RenderMode::Text {
+            0..h
+        } else {
+            let bytes = if planar {
+                w.div_ceil(8) * 4
+            } else {
+                w * bytes_per_pixel(info.bpp) as usize
+            };
+            let dirty = |y: &usize| {
+                let begin = start + y * stride;
+                let end = begin.saturating_add(bytes).min(self.vram.len());
+                begin < end
+                    && self.dirty_pages[begin / 4096..end.div_ceil(4096)]
+                        .iter()
+                        .any(|flags| flags & bit != 0)
+            };
+            let mut lines = 0..h;
+            let Some(first) = lines.find(dirty) else {
+                return Some(0..0);
+            };
+            first..lines.rfind(dirty).unwrap_or(first) + 1
         };
-        let start = frame.start + y * frame.stride() + frame.pixel_bytes(x);
-        match (info.mode, info.bpp) {
-            (RenderMode::Blank, _) => out[..width * height * 4].fill(0),
-            (RenderMode::Text, _) => self.render_text(out, width, height),
-            (_, 4) => {
-                debug_assert_eq!(x % 8, 0);
-                self.render_planar(out, &region, pitch, start / 4);
-            }
-            (_, 8) => self.render_vbe_pixels::<8>(out, &region, pitch, start),
-            (_, 15) => self.render_vbe_pixels::<15>(out, &region, pitch, start),
-            (_, 16) => self.render_vbe_pixels::<16>(out, &region, pitch, start),
-            (_, 24) => self.render_vbe_pixels::<24>(out, &region, pitch, start),
-            (_, 32) => self.render_vbe_pixels::<32>(out, &region, pitch, start),
-            _ => unreachable!("validated VGA pixel format"),
+        if !rows.is_empty() && w != 0 {
+            let band = VgaModeInfo {
+                height: rows.len() as u16,
+                ..info
+            };
+            self.render_band(
+                &mut out[rows.start * w * 4..rows.end * w * 4],
+                &band,
+                rows.start,
+            );
         }
+        Some(rows)
     }
 
     fn attr_pas_clear(&self) -> bool {
@@ -1393,9 +1373,9 @@ impl PcVga {
     fn mark_dirty(&mut self, index: usize) {
         let page = index / 4096;
         if page < VRAM_PAGES {
-            self.page_epoch[page] = self.epoch;
+            self.dirty_pages[page] = u8::MAX;
         }
-        self.epoch_pending = true;
+        self.frame_dirty = u8::MAX;
     }
 
     fn mark_dirty_range(&mut self, start: usize, len: usize) {
@@ -1404,9 +1384,9 @@ impl PcVga {
         }
         let end = start.saturating_add(len).min(self.vram.len());
         if start < end {
-            self.page_epoch[start / 4096..end.div_ceil(4096)].fill(self.epoch);
+            self.dirty_pages[start / 4096..end.div_ceil(4096)].fill(u8::MAX);
         }
-        self.epoch_pending = true;
+        self.frame_dirty = u8::MAX;
     }
 
     fn vbe_read_selected(&self) -> u16 {
@@ -1451,7 +1431,7 @@ impl PcVga {
                 self.vbe_regs[index] = value;
                 if self.vbe_enabled() {
                     self.vbe_fixup();
-                    self.epoch_pending = true;
+                    self.frame_dirty = u8::MAX;
                 }
             }
             _ => self.vbe_regs[index] = value,
@@ -1464,13 +1444,13 @@ impl PcVga {
     fn vbe_write_enable(&mut self, value: u16) {
         let old = self.vbe_regs[VBE_INDEX_ENABLE];
         if (old ^ value) & VBE_8BIT_DAC != 0 {
-            self.layout_epoch = self.epoch;
+            self.full_damage = u8::MAX;
         }
         let rising = (value & VBE_ENABLED) != 0 && (old & VBE_ENABLED) == 0;
         if (value & VBE_ENABLED) != 0 && !valid_vbe_bpp(self.vbe_regs[VBE_INDEX_BPP]) {
             self.vbe_regs[VBE_INDEX_ENABLE] = value & !VBE_ENABLED;
             self.invalid_vbe_bpp = self.invalid_vbe_bpp.wrapping_add(1);
-            self.epoch_pending = true;
+            self.frame_dirty = u8::MAX;
             return;
         }
         self.vbe_regs[VBE_INDEX_ENABLE] = value & !VBE_NOCLEARMEM;
@@ -1495,7 +1475,7 @@ impl PcVga {
             self.vram[..len].fill(0);
             self.mark_dirty_range(0, len);
         }
-        self.epoch_pending = true;
+        self.frame_dirty = u8::MAX;
     }
 
     fn vbe_fixup(&mut self) {
@@ -1539,9 +1519,10 @@ impl PcVga {
         // ties retrace to rendering/polling; our browsers poll independently,
         // so use the common device clock instead. This intentionally does not
         // simulate the programmable pixel clock or every CRTC timing detail.
-        const LINE: u64 = FRAME_TICKS / 525;
-        let frame_pos = now_step % FRAME_TICKS;
-        let retrace = frame_pos >= FRAME_TICKS - super::TICKS_PER_SECOND / 1000;
+        const FRAME: u64 = super::TICKS_PER_SECOND / 60;
+        const LINE: u64 = FRAME / 525;
+        let frame_pos = now_step % FRAME;
+        let retrace = frame_pos >= FRAME - super::TICKS_PER_SECOND / 1000;
         let display_disabled = retrace || frame_pos % LINE >= LINE * 4 / 5;
         (if retrace { 0x08 } else { 0 }) | (if display_disabled { 0x01 } else { 0 })
     }
@@ -1671,12 +1652,34 @@ impl PcVga {
         }
     }
 
+    fn render_256(&self, out: &mut [u8], info: &VgaModeInfo, offset: usize) {
+        let width = info.width as usize;
+        let start = self.crtc_start_addr() as usize * 4 + offset;
+        for y in 0..info.height as usize {
+            for x in 0..width {
+                let index = start + y * info.stride as usize + x;
+                let color =
+                    self.palette_rgba(self.vram.get(index).copied().unwrap_or(0) & self.pel_mask);
+                put_rgba(out, width, x, y, color);
+            }
+        }
+    }
+
     fn planar_palette(&self) -> [[u8; 4]; 16] {
         core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]))
     }
 
-    fn render_planar(&self, out: &mut [u8], info: &VgaModeInfo, pitch: usize, start: usize) {
-        let palette = self.planar_palette();
+    fn render_planar(&self, out: &mut [u8], info: &VgaModeInfo, start: usize) {
+        self.render_planar_colors(out, info, start, &self.planar_palette());
+    }
+
+    fn render_planar_colors(
+        &self,
+        out: &mut [u8],
+        info: &VgaModeInfo,
+        start: usize,
+        palette: &[[u8; 4]; 16],
+    ) {
         // One plane byte contributes one bit to each of eight palette indices.
         const PLANE_BITS: [u32; 256] = {
             let mut table = [0; 256];
@@ -1692,14 +1695,10 @@ impl PcVga {
             return;
         }
         let (vram, _) = self.vram.as_chunks::<4>();
-        let (pixels, _) = out.as_chunks_mut::<4>();
-        for (y, row) in pixels
-            .chunks_mut(pitch)
-            .take(info.height as usize)
-            .enumerate()
-        {
+        let (pixels, _) = out[..width * info.height as usize * 4].as_chunks_mut::<4>();
+        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
             let row_start = start + y * info.stride as usize;
-            for (x, group) in row[..width].chunks_mut(8).enumerate() {
+            for (x, group) in row.chunks_mut(8).enumerate() {
                 let [p0, p1, p2, p3] = vram.get(row_start + x).copied().unwrap_or([0; 4]);
                 let mut indices = PLANE_BITS[p0 as usize]
                     | (PLANE_BITS[p1 as usize] << 1)
@@ -1713,6 +1712,24 @@ impl PcVga {
         }
     }
 
+    fn render_vbe(&self, out: &mut [u8], info: &VgaModeInfo, offset: usize) {
+        match info.bpp {
+            4 => self.render_planar(out, info, self.vbe_start_addr as usize + offset),
+            8 => self.render_vbe_pixels::<8>(out, info, offset),
+            15 => self.render_vbe_pixels::<15>(out, info, offset),
+            16 => self.render_vbe_pixels::<16>(out, info, offset),
+            24 => self.render_vbe_pixels::<24>(out, info, offset),
+            32 => self.render_vbe_pixels::<32>(out, info, offset),
+            _ => {
+                for pixel in
+                    out[..info.width as usize * info.height as usize * 4].chunks_exact_mut(4)
+                {
+                    pixel.copy_from_slice(&[0, 0, 0, 0xff]);
+                }
+            }
+        }
+    }
+
     // Select the format once and bound each row before its pixel loop. Guest
     // offsets may put part or all of a row beyond VRAM; absent components still
     // read as zero, including a partial final pixel. Output length was checked
@@ -1720,13 +1737,7 @@ impl PcVga {
     // Consulted tiny386 vga.c for packed BGR formats and pitch; retain our
     // existing 5/6-bit color expansion. v86 vga.rs agrees on the formats but
     // expands with *255/31 and *255/63, and ignores virtual-width writes.
-    fn render_vbe_pixels<const BPP: u16>(
-        &self,
-        out: &mut [u8],
-        info: &VgaModeInfo,
-        pitch: usize,
-        base: usize,
-    ) {
+    fn render_vbe_pixels<const BPP: u16>(&self, out: &mut [u8], info: &VgaModeInfo, offset: usize) {
         let width = info.width as usize;
         let height = info.height as usize;
         if width == 0 {
@@ -1740,9 +1751,11 @@ impl PcVga {
             24 | 32 => [src[2], src[1], src[0], 0xff],
             _ => unreachable!(),
         };
-        for (y, row) in out.chunks_mut(pitch * 4).take(height).enumerate() {
-            let row = &mut row[..width * 4];
-            let start = base + y * info.stride as usize;
+        for (y, row) in out[..width * height * 4]
+            .chunks_exact_mut(width * 4)
+            .enumerate()
+        {
+            let start = self.vbe_start_addr as usize + offset + y * info.stride as usize;
             let end = (start + width * bytes).min(self.vram.len());
             let source = &self.vram[start.min(self.vram.len())..end];
             let complete = source.len() / bytes;
@@ -1923,19 +1936,11 @@ fn rgb565_to_rgba(value: u16) -> [u8; 4] {
 }
 
 #[cfg(test)]
-impl PcVga {
-    pub(crate) fn page_written_this_epoch(&self, page: usize) -> bool {
-        self.page_epoch.get(page) == Some(&self.epoch)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanout::Scanout;
 
     #[test]
-    fn ioram_grants_require_plain_pages_and_expire_on_mapping_changes_or_epoch_end() {
+    fn ioram_reporter_requires_plain_pages_and_expires_on_mapping_and_presentation() {
         let mut vga = PcVga::new();
         assert!(vga.direct_page(DEFAULT_LFB_BASE, false).is_none());
         assert!(vga.direct_page(0xa0000, false).is_none());
@@ -1947,22 +1952,32 @@ mod tests {
             assert_eq!(vga.direct_page(0xa0000, true).is_some(), mask == 15);
         }
         let generation = vga.mapping_generation();
-        vga.advance_epoch();
+        vga.clear_frame_dirty_for(Viewer::Remote);
         assert_ne!(generation, vga.mapping_generation());
-        assert!(!vga.epoch_pending());
+        assert!(!vga.frame_dirty_for(Viewer::Remote));
+        assert!(vga.direct_page(0xa0000, true).is_some());
+        assert!(vga.frame_dirty_for(Viewer::Remote));
+        vga.clear_dirty();
+        assert!(!vga.dirty_page(0));
         let generation = vga.mapping_generation();
         vga.direct_page(0xa0000, false).unwrap();
-        vga.advance_epoch();
+        vga.clear_dirty();
+        vga.clear_frame_dirty_for(Viewer::Remote);
         assert_eq!(generation, vga.mapping_generation());
         for (port, value) in [(0x3c4, 0x0101), (0x3ce, 0x5a08), (0x1ce, 5)] {
             vga.io_write_u16(port, value, 0);
             assert_eq!(generation, vga.mapping_generation());
         }
         vga.direct_page(0xa0000, true).unwrap();
-        assert!(vga.page_written_this_epoch(0));
-        vga.advance_epoch();
+        assert!(vga.frame_dirty_for(Viewer::Local));
+        assert!(vga.frame_dirty_for(Viewer::Remote));
+        vga.clear_frame_dirty_for(Viewer::Remote);
         assert_ne!(generation, vga.mapping_generation());
-        assert!(!vga.page_written_this_epoch(0));
+        let generation = vga.mapping_generation();
+        vga.clear_dirty();
+        assert_eq!(generation, vga.mapping_generation());
+        vga.direct_page(0xa0000, true).unwrap();
+        assert!(vga.dirty_page(0));
         for (index, value) in [(1, 640), (2, 480), (3, 8), (4, 0x81), (5, 2)] {
             vga.io_write_u16(0x1ce, index, 0);
             vga.io_write_u16(0x1cf, value, 0);
@@ -2047,7 +2062,7 @@ mod tests {
                     program(vga, 0x1ce, reg);
                     program(vga, 0x1cf, value);
                 }
-                vga.advance_epoch();
+                vga.clear_dirty();
             }
             let width = [1u8, 2, 4][(case / 6) as usize % 3];
             let base = if region == 5 {
@@ -2122,7 +2137,7 @@ mod tests {
             }
             assert_eq!(fast.vram, reference.vram, "bytes case {case}");
             assert_eq!(fast.latch, reference.latch, "latches case {case}");
-            assert_eq!(fast.page_epoch, reference.page_epoch, "dirty case {case}");
+            assert_eq!(fast.dirty_pages, reference.dirty_pages, "dirty case {case}");
         }
     }
 
@@ -2140,8 +2155,8 @@ mod tests {
                     *byte = (n ^ (n >> 4)) as u8;
                 }
                 let mut reference = fast.clone();
-                fast.advance_epoch();
-                reference.advance_epoch();
+                fast.clear_dirty();
+                reference.clear_dirty();
                 assert!(fast.memory_copy(0xa03f8, 0xa05fd, width, 7));
                 for unit in 0..7 {
                     let offset = unit * u64::from(width);
@@ -2162,9 +2177,9 @@ mod tests {
                 }
                 assert_eq!(fast.vram, reference.vram);
                 assert_eq!(fast.latch, reference.latch);
-                assert_eq!(fast.page_epoch, reference.page_epoch);
-                fast.advance_epoch();
-                reference.advance_epoch();
+                assert_eq!(fast.dirty_pages, reference.dirty_pages);
+                fast.clear_dirty();
+                reference.clear_dirty();
                 assert!(fast.memory_fill(0xa0fff, width, 0xf12c875a, 9));
                 for n in 0..9 * u32::from(width) {
                     reference.reference_write_u8(
@@ -2174,7 +2189,7 @@ mod tests {
                 }
                 assert_eq!(fast.vram, reference.vram);
                 assert_eq!(fast.latch, reference.latch);
-                assert_eq!(fast.page_epoch, reference.page_epoch);
+                assert_eq!(fast.dirty_pages, reference.dirty_pages);
             }
         }
     }
@@ -2185,28 +2200,28 @@ mod tests {
         let mut vga = PcVga::new();
         let bytes = [0x5a; 16];
         assert!(vga.lfb_write_bytes(BASE + 0xff8, BASE, &bytes));
-        assert!(vga.page_written_this_epoch(0) && vga.page_written_this_epoch(1));
-        vga.advance_epoch();
+        assert!(vga.dirty_page(0) && vga.dirty_page(1));
+        vga.clear_dirty();
         let mut out = [0; 16];
         assert!(vga.lfb_read_bytes(BASE + 0xff8, BASE, &mut out));
         assert_eq!(out, bytes);
-        assert!(!vga.epoch_pending());
+        assert!(!vga.whole_frame_dirty());
         assert!(vga.lfb_copy_within(BASE + 0xff8, BASE + 0x2ff8, BASE, 16));
         assert!(vga.lfb_read_bytes(BASE + 0x2ff8, BASE, &mut out));
         assert_eq!(out, bytes);
         for page in 0..5 {
-            assert_eq!(vga.page_written_this_epoch(page), page == 2 || page == 3);
+            assert_eq!(vga.dirty_page(page), page == 2 || page == 3);
         }
-        vga.advance_epoch();
+        vga.clear_dirty();
         for invalid in [BASE - 1, BASE + VRAM_SIZE as u64 - 7, u64::MAX] {
             assert!(!vga.lfb_write_bytes(invalid, BASE, &[0; 8]));
             assert!(!vga.lfb_read_bytes(invalid, BASE, &mut out[..8]));
             assert!(!vga.lfb_copy_within(invalid, BASE + 0xff8, BASE, 8));
             assert!(!vga.lfb_copy_within(BASE + 0xff8, invalid, BASE, 8));
-            assert!(!vga.epoch_pending());
+            assert!(!vga.whole_frame_dirty());
         }
         assert!(vga.lfb_write_bytes(BASE + VRAM_SIZE as u64, BASE, &[]));
-        assert!(!vga.epoch_pending());
+        assert!(!vga.whole_frame_dirty());
         assert!(vga.lfb_read_bytes(BASE + 0xff8, BASE, &mut out));
         assert_eq!(out, bytes);
     }
@@ -2215,25 +2230,24 @@ mod tests {
     fn reset_reuses_vram_and_restores_registers_fonts_and_dirty_state() {
         let mut vga = PcVga::new();
         let vram = vga.vram.as_ptr();
-        let dirty = vga.page_epoch.as_ptr();
+        let dirty = vga.dirty_pages.as_ptr();
         vga.vram.fill(0xa5);
-        vga.page_epoch.fill(0xff);
+        vga.dirty_pages.fill(0xff);
         vga.vbe_regs.fill(0xffff);
         vga.seq.fill(0xff);
         vga.dac.fill(0xff);
-        vga.epoch_pending = false;
+        vga.frame_dirty = 0;
         let mut reset = vga.take_for_reset();
         let expected = PcVga::new();
         for _ in 0..3 {
             assert_eq!(reset.vram.as_ptr(), vram);
-            assert_eq!(reset.page_epoch.as_ptr(), dirty);
+            assert_eq!(reset.dirty_pages.as_ptr(), dirty);
             assert_eq!(reset.vram, expected.vram);
-            assert_eq!(reset.page_epoch, expected.page_epoch);
+            assert_eq!(reset.dirty_pages, expected.dirty_pages);
             assert_eq!(reset.vbe_regs, expected.vbe_regs);
             assert_eq!(reset.seq, expected.seq);
             assert_eq!(reset.dac, expected.dac);
-            assert!(reset.epoch_pending());
-            assert_eq!(reset.layout_epoch(), reset.epoch());
+            assert_eq!(reset.frame_dirty, u8::MAX);
             reset = reset.take_for_reset();
         }
     }
@@ -2247,7 +2261,7 @@ mod tests {
         vga.io_write_u8(0x3cf, 0x00, 0);
         assert!(vga.legacy_write_u8(0xa1234, 0x5a));
         assert_eq!(vga.legacy_read_u8(0xa1234), Some(0x5a));
-        assert!(vga.page_written_this_epoch(0x1234 / 4096));
+        assert!(vga.dirty_page(0x1234 / 4096));
     }
 
     #[test]
@@ -2462,20 +2476,20 @@ mod tests {
         let mut vga = PcVga::new();
         vga.io_write_u8(0x3c0, 0x12, 0);
         assert_eq!(vga.mode_info().mode, RenderMode::Blank);
-        vga.advance_epoch();
+        vga.clear_dirty();
         vga.io_read_u8(0x3da, 0);
         assert_eq!(vga.mode_info().mode, RenderMode::Blank);
-        assert!(!vga.epoch_pending());
+        assert!(!vga.whole_frame_dirty());
         vga.io_write_u8(0x3c0, 0x12, 0);
         vga.io_write_u8(0x3c0, 0x0f, 0);
         assert_eq!(vga.mode_info().mode, RenderMode::Blank);
         let mut pixels = alloc::vec![0xa5; 720 * 400 * 4];
         vga.render_rgba(&mut pixels).unwrap();
         assert!(pixels.iter().all(|&byte| byte == 0));
-        vga.advance_epoch();
+        vga.clear_dirty();
         vga.io_write_u8(0x3c0, 0x32, 0);
         assert_eq!(vga.mode_info().mode, RenderMode::Text);
-        assert!(vga.epoch_pending());
+        assert!(vga.whole_frame_dirty());
     }
 
     #[test]
@@ -2492,9 +2506,9 @@ mod tests {
         vga.render_rgba(&mut pixels).unwrap();
         for component in [1, 2, 3] {
             let previous = pixels[..4].to_vec();
-            vga.advance_epoch();
+            vga.clear_dirty();
             vga.io_write_u8(0x3c9, component, 0);
-            assert!(vga.epoch_pending());
+            assert!(vga.whole_frame_dirty());
             vga.render_rgba(&mut pixels).unwrap();
             assert_ne!(&pixels[..4], previous);
         }
@@ -2531,9 +2545,9 @@ mod tests {
             ),
             (VBE_INDEX_XRES, 24, 24, 48, [0, 255, 0, 255], [255; 4]),
         ] {
-            vga.advance_epoch();
+            vga.clear_dirty();
             write_vbe(&mut vga, index, value);
-            assert!(vga.epoch_pending());
+            assert!(vga.whole_frame_dirty());
             let info = vga.mode_info();
             assert_eq!(
                 (info.width, info.height, info.bpp, info.stride),
@@ -2551,10 +2565,10 @@ mod tests {
             let info = vga.mode_info();
             assert_eq!((info.width, info.height), (width, height));
         }
-        vga.advance_epoch();
+        vga.clear_dirty();
         write_vbe(&mut vga, VBE_INDEX_BPP, 7);
         assert_eq!(vga.mode_info().mode, RenderMode::Text);
-        assert!(vga.epoch_pending());
+        assert!(vga.whole_frame_dirty());
     }
 
     #[test]
@@ -2574,9 +2588,9 @@ mod tests {
             ),
             (VBE_ENABLED, [0x20, 0x2a, 0x3f], [130, 170, 255, 255]),
         ] {
-            vga.advance_epoch();
+            vga.clear_dirty();
             write_vbe(&mut vga, VBE_INDEX_ENABLE, enable);
-            assert!(vga.epoch_pending());
+            assert!(vga.whole_frame_dirty());
             vga.io_write_u8(0x3c8, 0x20, 0);
             for value in values {
                 vga.io_write_u8(0x3c9, value, 0);
@@ -2626,142 +2640,59 @@ mod tests {
     }
 
     #[test]
-    fn display_epoch_sparse_rects_match_every_vbe_format() {
-        for depth in [4, 8, 15, 16, 24, 32] {
+    fn retained_vbe_damage_survives_another_viewer_and_matches_full_scanout() {
+        for depth in [8, 15, 16, 24, 32] {
             let mut vga = PcVga::new();
-            write_vbe(&mut vga, VBE_INDEX_XRES, 104);
-            write_vbe(&mut vga, VBE_INDEX_YRES, 37);
+            write_vbe(&mut vga, VBE_INDEX_XRES, 320);
+            write_vbe(&mut vga, VBE_INDEX_YRES, 200);
             write_vbe(&mut vga, VBE_INDEX_BPP, depth);
-            write_vbe(&mut vga, VBE_INDEX_ENABLE, VBE_ENABLED);
-            write_vbe(&mut vga, VBE_INDEX_VIRT_WIDTH, 128);
-            write_vbe(&mut vga, VBE_INDEX_X_OFFSET, 8);
-            let mut cache = Scanout::new(true);
-            let mut pixels = vec![0; 104 * 37 * 4];
-            let mut reference = pixels.clone();
-            let mut update = |v: &PcVga| {
-                cache.render(v, &mut pixels).unwrap();
-                v.render_rgba(&mut reference).unwrap();
-                assert!(pixels == reference, "depth {depth}");
-                cache.regions.clone()
-            };
-            let bounds = vga.mode_info().bounds();
-            vga.advance_epoch();
-            assert_eq!(update(&vga), [bounds]);
-            assert!(update(&vga).is_empty());
-            for (x, y) in [(0, 0), (65, 0), (103, 36)] {
-                let pos = y * 128 + x + 8;
-                let byte = if depth == 4 {
-                    pos / 8 * 4
-                } else {
-                    pos * bytes_per_pixel(depth) as usize
-                };
-                assert!(vga.lfb_write_u8(DEFAULT_LFB_BASE + byte as u64, DEFAULT_LFB_BASE, 0xff));
-            }
+            write_vbe(&mut vga, VBE_INDEX_ENABLE, VBE_ENABLED | 0x40);
+            let mut local = vec![0; 320 * 200 * 4];
+            let mut remote = local.clone();
+            let (mut l, mut r) = (None, None);
             assert_eq!(
-                update(&vga),
-                [
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        w: 32,
-                        h: 8
-                    },
-                    Rect {
-                        x: 64,
-                        y: 0,
-                        w: 32,
-                        h: 8
-                    },
-                    Rect {
-                        x: 96,
-                        y: 32,
-                        w: 8,
-                        h: 5
-                    },
-                ]
+                vga.render_changed_rows(&mut local, &mut l, Viewer::Local),
+                Some(0..200)
             );
-            // A writable CPU grant accounts for the entire page, even when its contents stay the same.
-            if depth != 4 {
-                assert!(vga.direct_page(DEFAULT_LFB_BASE, true).is_some());
-                assert!(update(&vga).is_empty());
-            }
-            vga.io_write_u8(0x3c8, 0, 0);
-            vga.io_write_u8(0x3c9, 0x33, 0);
-            assert_eq!(update(&vga), [bounds]);
-            write_vbe(&mut vga, VBE_INDEX_Y_OFFSET, 1);
-            assert_eq!(update(&vga), [bounds]);
-        }
-    }
-
-    #[test]
-    fn display_epoch_planar_aliasing_covers_every_visible_row() {
-        let mut vga = planar_probe();
-        vga.crtc[1] = 255;
-        vga.crtc[0x12] = 18;
-        vga.crtc[0x13] = 0;
-        let info = vga.mode_info();
-        assert_eq!(
-            (info.mode, info.width, info.height, info.stride),
-            (RenderMode::Planar, 2048, 19, 0)
-        );
-        let mut raw = Scanout::new(true);
-        let mut pixels = vec![0; 2048 * 19 * 4];
-        let mut reference = pixels.clone();
-        raw.render(&vga, &mut pixels).unwrap();
-        vga.advance_epoch();
-        write_planes(&mut vga, 0xa0000 + 255, [255, 0, 0, 0]);
-        raw.render(&vga, &mut pixels).unwrap();
-        assert_eq!(
-            raw.regions,
-            [Rect {
-                x: 2016,
-                y: 0,
-                w: 32,
-                h: 19
-            }]
-        );
-        vga.render_rgba(&mut reference).unwrap();
-        assert!(pixels == reference);
-        vga.advance_epoch();
-        for i in 0..256 {
-            write_planes(&mut vga, 0xa0000 + i, [0xff, 0xff, 0xff, 0xff]);
-        }
-        raw.render(&vga, &mut pixels).unwrap();
-        assert_eq!(raw.regions, [info.bounds()]);
-        vga.render_rgba(&mut reference).unwrap();
-        assert!(pixels == reference);
-    }
-
-    #[test]
-    fn display_epoch_two_viewers_at_different_rates_match_full_scanout() {
-        let mut vga = PcVga::new();
-        for (index, value) in [(1, 320), (2, 200), (3, 32), (4, VBE_ENABLED)] {
-            write_vbe(&mut vga, index, value);
-        }
-        vga.advance_epoch();
-        let mut local = Scanout::new(true);
-        let mut remote = Scanout::default();
-        let mut panel = vec![0; 320 * 200 * 4];
-        let mut browser = panel.clone();
-        let mut full = panel.clone();
-        local.render(&vga, &mut panel).unwrap();
-        remote.render_rows(&vga, &mut browser).unwrap();
-        for row in [9, 99, 175] {
-            let address = DEFAULT_LFB_BASE + row * 320 * 4;
-            assert!(vga.lfb_write_bytes(address, DEFAULT_LFB_BASE, &[0x16, 0x52, 0xfe, 0]));
-            vga.advance_epoch();
-            local.render(&vga, &mut panel).unwrap();
+            assert_eq!(
+                vga.render_changed_rows(&mut remote, &mut r, Viewer::Remote),
+                Some(0..200)
+            );
+            vga.clear_dirty();
+            vga.clear_frame_dirty_for(Viewer::Remote);
+            let address = DEFAULT_LFB_BASE + 99 * u64::from(vga.mode_info().stride);
+            assert!(vga.lfb_write_bytes(address, DEFAULT_LFB_BASE, &[0x05, 0x61, 0xfa, 0xb3]));
+            let rows = vga
+                .render_changed_rows(&mut local, &mut l, Viewer::Local)
+                .unwrap();
+            assert!(rows.contains(&99) && rows.len() < 32);
+            vga.clear_dirty();
+            assert_eq!(
+                vga.render_changed_rows(&mut remote, &mut r, Viewer::Remote),
+                Some(rows)
+            );
+            let mut full = vec![0; local.len()];
             vga.render_rgba(&mut full).unwrap();
-            assert!(panel == full);
+            assert!(local == full && remote == full);
+            assert_eq!(
+                vga.render_changed_rows(&mut local, &mut l, Viewer::Local),
+                Some(0..0)
+            );
+            if depth == 8 {
+                vga.io_write_u8(0x3c8, 5, 0);
+                vga.io_write_u8(0x3c9, 0x35, 0);
+                assert_eq!(
+                    vga.render_changed_rows(&mut local, &mut l, Viewer::Local),
+                    Some(0..200)
+                );
+                vga.render_rgba(&mut full).unwrap();
+                assert!(local == full);
+            }
         }
-        let rows = remote.render_rows(&vga, &mut browser).unwrap();
-        assert!(rows.contains(&9) && rows.contains(&175));
-        assert!(browser == full);
-        assert!(remote.render_rows(&vga, &mut browser).unwrap().is_empty());
     }
 
     #[test]
-    fn display_epoch_register_palette_and_pitch_changes_match_full_frame() {
+    fn retained_planar_rows_match_a_full_frame_after_data_palette_and_pitch_changes() {
         let mut vga = planar_probe();
         write_vbe(&mut vga, VBE_INDEX_XRES, 640);
         write_vbe(&mut vga, VBE_INDEX_YRES, 480);
@@ -2769,17 +2700,20 @@ mod tests {
         write_vbe(&mut vga, VBE_INDEX_ENABLE, VBE_ENABLED);
         let mut retained = vec![0x5a; 640 * 480 * 4];
         let mut full = vec![0; retained.len()];
-        let mut state = Scanout::default();
+        let mut state = None;
         let mut check = |vga: &mut PcVga| {
-            vga.advance_epoch();
-            let rows = state.render_rows(vga, &mut retained).unwrap();
+            let rows = vga
+                .render_changed_rows(&mut retained, &mut state, Viewer::Local)
+                .unwrap();
             vga.render_rgba(&mut full).unwrap();
             assert!(retained == full);
+            vga.clear_dirty();
             rows
         };
         assert_eq!(check(&mut vga), 0..480);
         assert!(check(&mut vga).is_empty());
         write_planes(&mut vga, 0xa0000 + 417 * 80 + 7, [0x51, 0xc3, 0x8c, 0xaa]);
+        vga.clear_frame_dirty_for(Viewer::Remote);
         let changed = check(&mut vga);
         assert!(changed.contains(&417) && changed.len() < 32);
         vga.io_write_u8(0x3c8, 0, 0);
@@ -3008,14 +2942,6 @@ mod tests {
         for pixel in pixels[8..].chunks_exact(4) {
             assert_eq!(pixel, &[0, 0, 0, 0xff]);
         }
-        let mut cache = Scanout::new(true);
-        cache.render(&vga, &mut pixels).unwrap();
-        vga.advance_epoch();
-        let last = DEFAULT_LFB_BASE + VRAM_SIZE as u64 - 1;
-        assert!(vga.lfb_write_u8(last, DEFAULT_LFB_BASE, 0x67));
-        cache.render(&vga, &mut pixels).unwrap();
-        assert_eq!(cache.regions, [vga.mode_info().bounds()]);
-        assert_eq!(&pixels[4..8], &[0, 0, 0x67, 0xff]);
     }
 
     #[test]
@@ -3028,10 +2954,10 @@ mod tests {
         assert!(original.iter().any(|byte| *byte != 0));
 
         for enabled in [false, true] {
-            vga.advance_epoch();
+            vga.clear_dirty();
             vga.io_read_u8(0x3da, 0);
             vga.io_write_u8(0x3c0, if enabled { 0x20 } else { 0 }, 0);
-            assert!(vga.epoch_pending());
+            assert!(vga.whole_frame_dirty());
             vga.render_rgba(&mut pixels).unwrap();
             if enabled {
                 assert_eq!(pixels, original);
@@ -3067,9 +2993,9 @@ mod tests {
             (VBE_INDEX_X_OFFSET, 1, [0, 0, 0, 0xff]),
             (VBE_INDEX_Y_OFFSET, 1, [9, 8, 7, 0xff]),
         ] {
-            vga.advance_epoch();
+            vga.clear_dirty();
             write_vbe(&mut vga, index, value);
-            assert!(vga.epoch_pending());
+            assert!(vga.whole_frame_dirty());
             assert_eq!(vga.render_rgba(&mut pixels).unwrap().stride, 64);
             assert_eq!(&pixels[..4], &expected);
             assert_eq!(vga.lfb_read_u8(DEFAULT_LFB_BASE, DEFAULT_LFB_BASE), Some(1));

@@ -71,26 +71,15 @@ the console's DSP firmware is available.
 
 ## Display refresh
 
-VGA stamps each written VRAM page, including pages granted directly to the
-CPU, with the current guest epoch. Palette changes invalidate the scanout.
-After activity, the machine closes the epoch at the next 60 Hz VGA clock
-boundary and retires writable mappings. An idle VGA schedules no frame event.
-
-Each frontend owns its display clock, last layout and last-seen epoch. On a
-refresh it reads pages stamped in or after that epoch. The last-seen epoch is
-inclusive because the CPU can still write through a grant after a viewer has
-sampled it. A layout change refreshes the full view. Text refreshes fully on
-any change. Reading the display leaves the guest and its mappings untouched.
-Missed presentation slots coalesce.
+The emulator schedules presentation independently of guest VGA writes. VRAM
+writes mark dirty pages. At the next display tick the VGA device maps them to
+visible rows. Palette, scroll and mode changes can invalidate the whole image.
+Each viewer consumes its own damage. Missed refresh slots coalesce and input,
+audio and guest timers continue between frames.
 
 The 3DS uses every third top-screen vblank and the CardputerZero uses a 20 Hz
-timer. Both compare the visible bytes of candidate pages with the previous frame
-in 32×8-pixel blocks. The Zero decodes and scales changed rectangles for its
-LCD. The 3DS decodes and uploads those rectangles, then the GPU scales the
-whole view with nearest-neighbor sampling. The comparison buffer uses up to
-1 MiB of the 3DS application heap. Apple apps target 60 Hz. Browser displays
-target 20 Hz, including the remote console. An explicit debugger screenshot
-captures the current guest image.
+timer. Apple apps target 60 Hz. Browser displays target 20 Hz, including the
+remote console. An explicit debugger screenshot captures the current guest image.
 
 ## Why it's fast
 
