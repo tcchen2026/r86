@@ -49,14 +49,7 @@ pub enum UiKey {
     Char(char),
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
+pub use r86::devices::vga::Rect;
 
 pub struct Canvas {
     /// Geometry in square layout pixels. Wide 3DS samples are half as wide.
@@ -83,6 +76,15 @@ impl Canvas {
 
     pub(super) fn columns(&self) -> i32 {
         self.width * self.horizontal_samples
+    }
+
+    pub(super) fn bounds(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.columns(),
+            h: self.height,
+        }
     }
 
     pub fn fill(&mut self, color: u16) {
@@ -190,46 +192,40 @@ impl Canvas {
 
     #[cfg(test)]
     pub(super) fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
-        self.blit_rows(
-            to,
-            rgba,
-            stride,
-            from,
-            from.y as usize..(from.y + from.h) as usize,
-        );
+        self.blit_region(to, rgba, stride, from, from);
     }
 
-    pub(super) fn blit_rows(
+    /// Keep the sampling phase of the whole image when clipping a sparse update.
+    pub(super) fn blit_region(
         &mut self,
         to: Rect,
         rgba: &[u8],
         stride: usize,
         from: Rect,
-        rows: std::ops::Range<usize>,
-    ) -> std::ops::Range<usize> {
-        if to.w <= 0 || to.h <= 0 || from.w <= 0 || from.h <= 0 {
-            return 0..0;
+        changed: Rect,
+    ) -> Option<Rect> {
+        let changed = from.intersection(changed)?;
+        if to.w <= 0 || to.h <= 0 {
+            return None;
         }
-        let first = (rows.start as i32).max(from.y);
-        let end = (rows.end as i32).min(from.y + from.h);
-        if first >= end {
-            return 0..0;
+        let left = to.x + (changed.x - from.x) * to.w / from.w;
+        let top = to.y + (changed.y - from.y) * to.h / from.h;
+        let right = to.x + ((changed.x + changed.w - from.x) * to.w + from.w - 1) / from.w;
+        let bottom = to.y + ((changed.y + changed.h - from.y) * to.h + from.h - 1) / from.h;
+        let clip = Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
         }
-        // Keep the full source-to-destination mapping even for fractional scales.
-        let y0 = (to.y + (first - from.y) * to.h / from.h).max(0);
-        let y1 = (to.y + ((end - from.y) * to.h + from.h - 1) / from.h).min(self.height);
-        if y0 >= y1 {
-            return 0..0;
-        }
-        let band = y0 as usize..y1 as usize;
-        let clip = y0..y1;
+        .intersection(self.bounds())?;
         if self.horizontal_samples == 2 || cfg!(target_os = "horizon") {
             self.blit_nearest(to, rgba, stride, from, clip);
-            return band;
+            return Some(clip);
         }
         if from.w == 2 * to.w && from.h == 2 * to.h {
             self.blit_half_rgba(to, rgba, stride, from, clip);
-            return band;
+            return Some(clip);
         }
         // Below a 2:1 reduction, averaging only blurs (320x200 games on the
         // 170-line panel); sample one pixel per span instead. Larger
@@ -246,16 +242,13 @@ impl Canvas {
                 (a, b)
             }
         };
-        let columns: Vec<(usize, usize)> =
-            (0..to.w).map(|x| span(x, to.w, from.x, from.w)).collect();
-        for dy in clip {
-            let y = dy - to.y;
-            let (y0, y1) = span(y, to.h, from.y, from.h);
+        let columns: Vec<_> = (clip.x..clip.x + clip.w)
+            .map(|x| span(x - to.x, to.w, from.x, from.w))
+            .collect();
+        for dy in clip.y..clip.y + clip.h {
+            let (y0, y1) = span(dy - to.y, to.h, from.y, from.h);
             for (x, &(x0, x1)) in columns.iter().enumerate() {
-                let dx = to.x + x as i32;
-                if dx < 0 || dx >= self.width {
-                    continue;
-                }
+                let dx = clip.x + x as i32;
                 let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
                 for sy in y0..y1 {
                     let row = &rgba[(sy * stride + x0) * 4..(sy * stride + x1) * 4];
@@ -270,7 +263,7 @@ impl Canvas {
                     rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
             }
         }
-        band
+        Some(clip)
     }
 
     // CPU previews beneath the handheld menus use the GPU's nearest texel convention.
@@ -280,12 +273,12 @@ impl Canvas {
         rgba: &[u8],
         stride: usize,
         from: Rect,
-        clip: std::ops::Range<i32>,
+        clip: Rect,
     ) {
         let columns = self.columns();
-        for y in clip {
+        for y in clip.y..clip.y + clip.h {
             let sy = from.y + ((2 * (y - to.y) + 1) * from.h) / (2 * to.h);
-            for x in to.x.max(0)..(to.x + to.w).min(columns) {
+            for x in clip.x..clip.x + clip.w {
                 let sx = from.x + ((2 * (x - to.x) + 1) * from.w) / (2 * to.w);
                 let at = 4 * (sy as usize * stride + sx as usize);
                 self.pixels[(y * columns + x) as usize] = rgb(rgba[at], rgba[at + 1], rgba[at + 2]);
@@ -293,23 +286,12 @@ impl Canvas {
         }
     }
 
-    fn blit_half_rgba(
-        &mut self,
-        to: Rect,
-        rgba: &[u8],
-        stride: usize,
-        from: Rect,
-        clip: std::ops::Range<i32>,
-    ) {
+    fn blit_half_rgba(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect, clip: Rect) {
         let columns = self.columns();
-        let left = to.x.max(0);
-        let right = (to.x + to.w).min(columns);
-        if left >= right {
-            return;
-        }
-        let width = (right - left) as usize;
+        let left = clip.x;
+        let width = clip.w as usize;
         let sx = (from.x + 2 * (left - to.x)) as usize;
-        for dy in clip {
+        for dy in clip.y..clip.y + clip.h {
             let sy = (from.y + 2 * (dy - to.y)) as usize;
             let top = (sy * stride + sx) * 4;
             let bottom = top + stride * 4;
@@ -610,6 +592,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_scaling_preserves_sampling_phase_in_both_axes() {
+        let mut rgba = vec![0; 71 * 43 * 4];
+        let from = Rect {
+            x: 3,
+            y: 2,
+            w: 64,
+            h: 38,
+        };
+        for (dw, dh, samples) in [(32, 19, 1), (23, 17, 1), (75, 45, 1), (61, 37, 2)] {
+            rgba.fill(0);
+            let to = Rect {
+                x: -2,
+                y: 3,
+                w: dw,
+                h: dh,
+            };
+            let mut partial = Canvas::with_horizontal_samples(48, 47, samples);
+            partial.blit_samples(to, &rgba, 71, from);
+            for (x, y) in [(0, 0), (3, 2), (34, 16), (64, 39), (15, 27)] {
+                let at = 4 * (y * 71 + x) as usize;
+                rgba[at..at + 4].copy_from_slice(&[255, 200, 211, 255]);
+                partial.blit_region(to, &rgba, 71, from, Rect { x, y, w: 1, h: 1 });
+            }
+            let mut full = Canvas::with_horizontal_samples(48, 47, samples);
+            full.blit_samples(to, &rgba, 71, from);
+            assert_eq!(partial.pixels, full.pixels, "{dw}×{dh}, {samples} samples");
+        }
+    }
+
+    #[test]
     fn retained_scaling_matches_full_for_fractional_and_half_size_windows() {
         for (w, h, dw, dh) in [(25, 13, 16, 7), (32, 16, 16, 8), (8, 5, 12, 9)] {
             let mut c = Canvas::new(20, 12);
@@ -624,7 +636,18 @@ mod tests {
             c.blit_samples(to, &rgba, w as usize, from);
             for y in 0..h as usize {
                 rgba[y * w as usize * 4..(y + 1) * w as usize * 4].fill((17 * y + 9) as u8);
-                c.blit_rows(to, &rgba, w as usize, from, y..y + 1);
+                c.blit_region(
+                    to,
+                    &rgba,
+                    w as usize,
+                    from,
+                    Rect {
+                        x: 0,
+                        y: y as i32,
+                        w,
+                        h: 1,
+                    },
+                );
                 let mut full = Canvas::new(20, 12);
                 full.blit_samples(to, &rgba, w as usize, from);
                 assert_eq!(c.pixels, full.pixels);

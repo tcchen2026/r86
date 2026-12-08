@@ -129,7 +129,7 @@ fn pending_external_irq(cpu: &Cpu, bus: &HostBus) -> Option<u8> {
 
 fn poll_pending_external_irq<P: PerfSink>(
     step: u64,
-    cpu: &Cpu,
+    cpu: &mut Cpu,
     bus: &mut HostBus,
     perf: &mut P,
 ) -> Option<u8> {
@@ -139,6 +139,7 @@ fn poll_pending_external_irq<P: PerfSink>(
         bus.sample_device_clock(step);
     }
     if bus.refresh_interrupt_attention(step) {
+        bus.sync_ioram(cpu);
         perf.full_device_scan();
     }
     pending_external_irq(cpu, bus)
@@ -937,14 +938,6 @@ impl Machine {
         self.bus.drain_ps2_effects();
     }
 
-    pub fn clear_frame_dirty(&mut self) {
-        self.bus.vga.clear_dirty();
-        self.bus.sync_ioram(&mut self.cpu);
-    }
-    pub fn clear_frame_dirty_for(&mut self, viewer: crate::devices::Viewer) {
-        self.bus.vga.clear_frame_dirty_for(viewer);
-        self.bus.sync_ioram(&mut self.cpu);
-    }
     pub fn text_snapshot(&self) -> String {
         vga_text_snapshot_string(&self.bus)
     }
@@ -2339,6 +2332,7 @@ pub(crate) struct HostBus {
     attention: bool,
     next_attention_step: u64,
     next_device_tick: u64,
+    vga_frame_tick: u64,
 }
 
 impl HostBus {
@@ -2574,6 +2568,7 @@ impl HostBus {
             attention: true,
             next_attention_step: 0,
             next_device_tick: 0,
+            vga_frame_tick: u64::MAX,
         }
     }
 
@@ -2744,6 +2739,7 @@ impl HostBus {
         let old = self.vga.memory_read(addr, 1)?;
         let handled = self.vga.memory_write(addr, 1, u64::from(value));
         debug_assert!(handled);
+        self.schedule_vga_damage();
         Some(old as u8)
     }
 
@@ -2765,10 +2761,19 @@ impl HostBus {
         }
     }
 
+    // Memory accesses can start a VGA epoch between device scans. End the
+    // current batch once so the scheduler arms the next guest frame boundary.
+    fn schedule_vga_damage(&mut self) {
+        if self.vga_frame_tick == u64::MAX && self.vga.epoch_pending() {
+            self.set_attention();
+        }
+    }
+
     fn next_device_event(&self) -> u64 {
         self.pit
             .next_irq_tick()
             .min(self.rtc_next_tick)
+            .min(self.vga_frame_tick)
             .min(self.acpi.next_event_step())
             .min(self.ide.next_event_step())
             .min(self.sound.next_event())
@@ -2835,6 +2840,15 @@ impl HostBus {
         let ticks = self.clock.ticks(step);
         let scan = self.attention || ticks >= self.next_device_tick;
         if scan {
+            if self.vga.epoch_pending() {
+                if self.vga_frame_tick == u64::MAX {
+                    let frame = crate::devices::vga::FRAME_TICKS;
+                    self.vga_frame_tick = ticks.saturating_add(frame - ticks % frame);
+                } else if ticks >= self.vga_frame_tick {
+                    self.vga.advance_epoch();
+                    self.vga_frame_tick = u64::MAX;
+                }
+            }
             self.update_pit0_irq(ticks);
             self.update_rtc(ticks);
             self.acpi.update(ticks);
@@ -4137,6 +4151,7 @@ impl Bus for HostBus {
     fn write_phys_u8(&mut self, addr: PhysAddr, value: u8) -> Result<(), MemError> {
         let addr = self.cpu_phys_addr(addr);
         if self.vga.memory_write(addr.0, 1, value as u64) {
+            self.schedule_vga_damage();
             return Ok(());
         }
         if self.write_firmware(addr, 1, value as u64) {
@@ -4194,6 +4209,7 @@ impl Bus for HostBus {
             return self.write_phys_u8(PhysAddr(addr.0.wrapping_add(1)), (value >> 8) as u8);
         };
         if self.vga.memory_write(addr.0, 2, value as u64) {
+            self.schedule_vga_damage();
             return Ok(());
         }
         if self.write_firmware(addr, 2, value as u64) {
@@ -4239,6 +4255,7 @@ impl Bus for HostBus {
             return self.write_phys_u16(PhysAddr(addr.0.wrapping_add(2)), (value >> 16) as u16);
         };
         if self.vga.memory_write(addr.0, 4, value as u64) {
+            self.schedule_vga_damage();
             return Ok(());
         }
         if self.write_firmware(addr, 4, value as u64) {
@@ -4284,6 +4301,7 @@ impl Bus for HostBus {
             return self.write_phys_u32(PhysAddr(addr.0.wrapping_add(4)), (value >> 32) as u32);
         };
         if self.vga.memory_write(addr.0, 8, value as u64) {
+            self.schedule_vga_damage();
             return Ok(());
         }
         if self.write_firmware(addr, 8, value as u64) {
@@ -4345,6 +4363,7 @@ impl Bus for HostBus {
             return Ok(());
         }
         if self.vga.memory_fill(addr.0, width, value, units) {
+            self.schedule_vga_damage();
             return Ok(());
         }
         Err(MemError::OutOfRange { addr })
@@ -4393,6 +4412,7 @@ impl Bus for HostBus {
                 self.vga
                     .memory_copy(src.0, dst.0, width, len / u32::from(width))
             );
+            self.schedule_vga_damage();
             return Ok(());
         }
         if let Some(to) = to {
@@ -4409,11 +4429,13 @@ impl Bus for HostBus {
         } else if let Some(from) = from {
             let bytes = unsafe { core::slice::from_raw_parts(from, len as usize) };
             assert!(self.vga.memory_write_bytes(dst.0, bytes));
+            self.schedule_vga_damage();
         } else {
             assert!(
                 self.vga
                     .memory_copy(src.0, dst.0, width, len / u32::from(width))
             );
+            self.schedule_vga_damage();
         }
         Ok(())
     }
@@ -4512,7 +4534,11 @@ impl Bus for HostBus {
     fn ioram_page(&mut self, page: PhysAddr, write: bool) -> Option<BackingToken> {
         let page = self.cpu_phys_range(page, 4096)?;
         let ptr = if self.vga.contains_memory(page.0, 4096) {
-            self.vga.direct_page(page.0, write)
+            let grant = self.vga.direct_page(page.0, write);
+            if write && grant.is_some() {
+                self.schedule_vga_damage();
+            }
+            grant
         } else if !write || self.cached_write_translation_allowed(page) {
             self.pci.firmware.direct_page(&mut self.ram, page.0, write)
         } else {
@@ -11195,7 +11221,7 @@ mod host_bus_tests {
         let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
         for phase in 0..5u64 {
             for b in [&mut reference, &mut bus] {
-                b.vga.clear_dirty();
+                b.vga.advance_epoch();
                 if phase == 1 {
                     b.io_write_u16(0x1ce, 5).unwrap();
                     b.io_write_u16(0x1cf, 1).unwrap();
@@ -11226,7 +11252,10 @@ mod host_bus_tests {
                 );
             }
             for page in 0..32 {
-                assert_eq!(bus.vga.dirty_page(page), reference.vga.dirty_page(page));
+                assert_eq!(
+                    bus.vga.page_written_this_epoch(page),
+                    reference.vga.page_written_this_epoch(page)
+                );
             }
         }
         assert!(engine.stats.native_steps > 1000);
@@ -11326,7 +11355,7 @@ mod host_bus_tests {
                             .unwrap();
                     }
                     bus.attention = false;
-                    bus.vga.clear_dirty();
+                    bus.vga.advance_epoch();
                 }
                 let reference =
                     Interpreter::run_batch(&mut expected, &mut expected_bus, steps, budget);
@@ -11352,13 +11381,13 @@ mod host_bus_tests {
                     );
                 }
                 assert_eq!(
-                    actual_bus.vga.whole_frame_dirty(),
-                    expected_bus.vga.whole_frame_dirty()
+                    actual_bus.vga.epoch_pending(),
+                    expected_bus.vga.epoch_pending()
                 );
                 for page in 0..actual_bus.vga.vram_len() / 4096 {
                     assert_eq!(
-                        actual_bus.vga.dirty_page(page),
-                        expected_bus.vga.dirty_page(page)
+                        actual_bus.vga.page_written_this_epoch(page),
+                        expected_bus.vga.page_written_this_epoch(page)
                     );
                 }
             }
@@ -13253,7 +13282,7 @@ mod host_bus_tests {
     }
 
     #[test]
-    fn ioram_cache_revocation_preserves_ram_and_remarks_presented_pages() {
+    fn display_epoch_live_cpu_grant_survives_a_scan_and_expires_at_guest_vblank() {
         let mut bus = HostBus::new_firmware(2 << 20).unwrap();
         enable_test_vbe(&mut bus);
         let mut cpu = Cpu::new();
@@ -13264,13 +13293,36 @@ mod host_bus_tests {
         mmu::write_linear_u32(&mut cpu, &mut bus, bank, 0xaabbccdd).unwrap();
         assert!(cpu.cached_write_translation(bank, false).is_some());
         assert!(cpu.cached_write_translation(ram, false).is_some());
-        bus.vga.clear_dirty();
-        bus.sync_ioram(&mut cpu);
+        let mut local = crate::scanout::Scanout::new(true);
+        let mut remote = crate::scanout::Scanout::default();
+        let mut panel = vec![0; 640 * 480 * 4];
+        let mut browser = panel.clone();
+        let mut full = panel.clone();
+        local.render(&bus.vga, &mut panel).unwrap();
+        remote.render_rows(&bus.vga, &mut browser).unwrap();
+        let at = 0x2001 * 4;
+        let original = <[u8; 4]>::try_from(&panel[at..at + 4]).unwrap();
+        let generation = bus.vga.mapping_generation();
+        let epoch = bus.vga.epoch();
+        // An MMU cache hit can write VRAM without asking VGA for another grant.
+        assert!(cpu.cached_write_translation(bank, false).is_some());
+        mmu::write_linear_u8(&mut cpu, &mut bus, bank, 4).unwrap();
+        local.render(&bus.vga, &mut panel).unwrap();
+        remote.render_rows(&bus.vga, &mut browser).unwrap();
+        bus.vga.render_rgba(&mut full).unwrap();
+        assert_ne!(&panel[at..at + 4], &original);
+        assert!(panel == full && browser == full);
+        assert_eq!(bus.vga.epoch(), epoch);
+        assert_eq!(bus.vga.mapping_generation(), generation);
+        bus.refresh_interrupt_attention(0);
+        let due = bus.vga_frame_tick;
+        assert_eq!(due, crate::devices::vga::FRAME_TICKS);
+        poll_pending_external_irq(due, &mut cpu, &mut bus, &mut NoPerfCounters);
         assert!(cpu.cached_write_translation(bank, false).is_none());
         assert!(cpu.cached_write_translation(ram, false).is_some());
-        assert!(!bus.vga.dirty_page(2));
+        assert!(!bus.vga.page_written_this_epoch(2));
         mmu::write_linear_u16(&mut cpu, &mut bus, bank, 0x1122).unwrap();
-        assert!(bus.vga.dirty_page(2));
+        assert!(bus.vga.page_written_this_epoch(2));
         bus.io_write_u16(0x1ce, 5).unwrap();
         bus.io_write_u16(0x1cf, 1).unwrap();
         bus.sync_ioram(&mut cpu);
@@ -13404,7 +13456,7 @@ mod host_bus_tests {
                 write_ram_u32(&mut bus, 0x5018, 0xe0002007);
                 write_ram_u32(&mut bus, 0x501c, if present { 0xe0003005 } else { 0 });
                 bus.sync_ioram(&mut cpu);
-                bus.vga.clear_dirty();
+                bus.vga.advance_epoch();
                 bus.sync_ioram(&mut cpu);
                 let result = if width == 2 {
                     mmu::write_linear_u16(&mut cpu, &mut bus, LinearAddr(0x6fff), 0x1234)
@@ -13414,8 +13466,8 @@ mod host_bus_tests {
                 assert!(matches!(result, Err(mmu::Fault::Page(_))));
                 assert_eq!(cpu.cr2, 0x7000);
                 assert_eq!(bus.read_phys_u32(PhysAddr(0xe0002ffc)).unwrap(), 0);
-                assert!(!bus.vga.dirty_page(2));
-                assert!(!bus.vga.dirty_page(3));
+                assert!(!bus.vga.page_written_this_epoch(2));
+                assert!(!bus.vga.page_written_this_epoch(3));
             }
         }
     }
@@ -13437,7 +13489,7 @@ mod host_bus_tests {
                     bus.write_phys_u8(PhysAddr(u64::from(src) + i as u64), byte)
                         .unwrap();
                 }
-                bus.vga.clear_dirty();
+                bus.vga.advance_epoch();
                 let mut cpu = Cpu::new();
                 cpu.enter_protected_flat(0x1000, 0);
                 cpu.set_reg(Reg32::Esi, src);
@@ -13460,7 +13512,7 @@ mod host_bus_tests {
                 assert_eq!(cpu.eip, 0x1002);
                 for page in 0..6 {
                     assert_eq!(
-                        bus.vga.dirty_page(page),
+                        bus.vga.page_written_this_epoch(page),
                         dst_lfb && (page == 4 || page == 5)
                     );
                 }
@@ -13482,7 +13534,7 @@ mod host_bus_tests {
                 bus.write_phys_u32(PhysAddr(u64::from(base + 0x400 + i * 4)), i + 1)
                     .unwrap();
             }
-            bus.vga.clear_dirty();
+            bus.vga.advance_epoch();
             let src = base + 0x400 + if a20 { 0 } else { 0x100000 };
             let dst = base + 0x404;
             let mut cpu = Cpu::new();
@@ -13504,7 +13556,7 @@ mod host_bus_tests {
             assert_eq!(cpu.reg(Reg32::Esi), src + 16);
             assert_eq!(cpu.reg(Reg32::Edi), dst + 16);
             assert_eq!(cpu.reg(Reg32::Ecx), 0);
-            assert!(bus.vga.dirty_page(0));
+            assert!(bus.vga.page_written_this_epoch(0));
         }
     }
 
@@ -13530,7 +13582,7 @@ mod host_bus_tests {
             bus.io_write_u32(0xcfc, bar).unwrap();
             bus.io_write_u32(0xcf8, 0x8000_1004).unwrap();
             bus.io_write_u32(0xcfc, enabled).unwrap();
-            bus.vga.clear_dirty();
+            bus.vga.advance_epoch();
             let mut cpu = Cpu::new();
             cpu.enter_protected_flat(0x1000, 0);
             cpu.set_reg(Reg32::Esi, source + 0x2000);
@@ -13541,7 +13593,7 @@ mod host_bus_tests {
                 Ok(StepOutcome::Running)
             );
             assert_eq!(&bus.ram[0x8000..0x8010], &[expected; 16]);
-            assert!(!bus.vga.whole_frame_dirty());
+            assert!(!bus.vga.epoch_pending());
         }
     }
 
@@ -13610,8 +13662,8 @@ mod host_bus_tests {
         // SAFETY: the grant covers the last complete backing page.
         unsafe { (token.0 as *mut u8).add(4095).write(0xa5) };
         assert_eq!(bus.read_phys_u8(PhysAddr(end - 1)).unwrap(), 0xa5);
-        assert!(bus.vga.dirty_page(255));
-        assert!(!bus.vga.dirty_page(256));
+        assert!(bus.vga.page_written_this_epoch(255));
+        assert!(!bus.vga.page_written_this_epoch(256));
         assert!(bus.ioram_page(PhysAddr(end), false).is_none());
         assert!(bus.ioram_page(PhysAddr(end), true).is_none());
         assert!(!PcVga::contains_lfb(end - 1, 2, u64::from(base)));
@@ -14655,6 +14707,28 @@ mod host_bus_tests {
     }
 
     #[test]
+    fn display_epoch_idle_machine_has_no_vga_frame_deadline() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        bus.refresh_interrupt_attention(0);
+        assert_eq!(bus.vga_frame_tick, u64::MAX);
+        let other_devices = bus.next_device_event();
+        let frame = crate::devices::vga::FRAME_TICKS;
+        // A plain VGA memory store must arm a deadline even without a port write.
+        bus.write_phys_u8(PhysAddr(0xb8000), b'A').unwrap();
+        assert!(bus.attention);
+        bus.refresh_interrupt_attention(frame + 7);
+        assert_eq!(bus.vga_frame_tick, 2 * frame);
+        assert_eq!(bus.next_device_event(), other_devices.min(2 * frame));
+        let epoch = bus.vga.epoch();
+        bus.refresh_interrupt_attention(2 * frame);
+        assert_eq!(bus.vga.epoch(), epoch + 1);
+        assert_eq!(bus.vga_frame_tick, u64::MAX);
+        assert_eq!(bus.next_device_event(), other_devices);
+        bus.refresh_interrupt_attention(3 * frame);
+        assert_eq!(bus.vga.epoch(), epoch + 1);
+    }
+
+    #[test]
     fn interrupt_device_deadline_tracks_io_waits_and_timer_reprogramming() {
         let mut bus = HostBus::new(0x4000);
         let mut cpu = Cpu::new();
@@ -14664,19 +14738,19 @@ mod host_bus_tests {
         bus.io_write_u8(0x43, 0x10).unwrap(); // one-shot, LSB-only
         bus.io_write_u8(0x40, 20).unwrap();
         assert_eq!(
-            poll_pending_external_irq(0, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(0, &mut cpu, &mut bus, &mut perf),
             None
         );
 
         // An early IF transition neither raises an IRQ nor advances devices.
         assert_eq!(
-            poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(1, &mut cpu, &mut bus, &mut perf),
             None
         );
         assert_eq!(perf.full_device_scans, 1);
         bus.clock.io_wait(2 * PIT_OSCILLATOR_DIVISOR);
         assert_eq!(
-            poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(1, &mut cpu, &mut bus, &mut perf),
             None
         );
         let original_due = 19 * PIT_OSCILLATOR_DIVISOR;
@@ -14685,17 +14759,17 @@ mod host_bus_tests {
         // Reprogramming must replace the cached deadline even before it is due.
         bus.io_write_u8(0x40, 3).unwrap();
         assert_eq!(
-            poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(1, &mut cpu, &mut bus, &mut perf),
             None
         );
         let due = 4 * PIT_OSCILLATOR_DIVISOR; // PIT load is on the next clock
         assert!(due < original_due);
         assert_eq!(
-            poll_pending_external_irq(due - 1, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(due - 1, &mut cpu, &mut bus, &mut perf),
             None
         );
         assert_eq!(
-            poll_pending_external_irq(due, &cpu, &mut bus, &mut perf),
+            poll_pending_external_irq(due, &mut cpu, &mut bus, &mut perf),
             Some(0)
         );
         assert_eq!(perf.full_device_scans, 3);
@@ -14706,16 +14780,16 @@ mod host_bus_tests {
     fn realtime_early_irq_polls_do_not_postpone_clock_sampling() {
         let mut bus = HostBus::new(0x4000);
         bus.clock = Clock::realtime();
-        let cpu = Cpu::new();
+        let mut cpu = Cpu::new();
         let mut perf = PerfCounters::default();
-        poll_pending_external_irq(0, &cpu, &mut bus, &mut perf);
+        poll_pending_external_irq(0, &mut cpu, &mut bus, &mut perf);
         let deadline = bus.next_attention_step;
         for step in [1, deadline / 2, deadline - 1] {
             bus.set_attention(); // e.g. an EOI, even while IF is clear
-            poll_pending_external_irq(step, &cpu, &mut bus, &mut perf);
+            poll_pending_external_irq(step, &mut cpu, &mut bus, &mut perf);
             assert_eq!(bus.next_attention_step, deadline);
         }
-        poll_pending_external_irq(deadline, &cpu, &mut bus, &mut perf);
+        poll_pending_external_irq(deadline, &mut cpu, &mut bus, &mut perf);
         assert_eq!(bus.next_attention_step, 2 * deadline);
     }
 

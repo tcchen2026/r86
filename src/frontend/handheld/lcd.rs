@@ -115,14 +115,13 @@ impl Device for Lcd {
             self.fb.present(canvas).map_err(|err| err.to_string())
         }
     }
-    fn present_guest_rows(
-        &mut self,
-        guest: &Canvas,
-        rows: std::ops::Range<usize>,
-    ) -> Result<(), String> {
+    fn sparse_guest_updates(&self) -> bool {
+        true
+    }
+    fn present_guest_regions(&mut self, guest: &Canvas, regions: &[Rect]) -> Result<(), String> {
         if matches!(self.output, Output::Lcd) {
             self.fb
-                .present_rows(guest, rows)
+                .present_regions(guest, regions)
                 .map_err(|err| err.to_string())
         } else {
             self.present_vm(guest, Some(guest))
@@ -283,6 +282,8 @@ pub struct Framebuffer {
     bytes_per_pixel: usize,
     shadow: Vec<u8>,
     staged: Vec<u8>,
+    pending: Vec<std::ops::Range<usize>>,
+    initialized: bool,
 }
 
 impl Framebuffer {
@@ -318,54 +319,85 @@ impl Framebuffer {
             height,
             stride,
             bytes_per_pixel: bits / 8,
-            // Unknown panel contents: force the first present to write all rows.
-            shadow: vec![0xa5; len],
+            shadow: vec![0; len],
             staged: vec![0; len],
+            pending: vec![0..0; height as usize],
+            initialized: false,
         })
     }
 
     pub fn present(&mut self, canvas: &Canvas) -> io::Result<()> {
-        self.present_rows(canvas, 0..self.height as usize)
+        self.present_regions(canvas, &[canvas.bounds()])
     }
 
-    fn present_rows(&mut self, canvas: &Canvas, rows: std::ops::Range<usize>) -> io::Result<()> {
-        let end = rows.end.min(canvas.height.min(self.height) as usize);
-        let width = canvas.width.min(self.width) as usize;
-        let row_bytes = width * self.bytes_per_pixel;
-        for y in rows.start..end {
-            let src = &canvas.pixels[y * canvas.width as usize..][..width];
-            let dst = &mut self.staged[y * self.stride..][..row_bytes];
-            if self.bytes_per_pixel == 2 {
-                for (out, &p) in dst.chunks_exact_mut(2).zip(src) {
-                    out.copy_from_slice(&p.to_le_bytes());
+    fn present_regions(&mut self, canvas: &Canvas, regions: &[Rect]) -> io::Result<()> {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: canvas.width.min(self.width),
+            h: canvas.height.min(self.height),
+        };
+        // The first write establishes the contents of the framebuffer shadow.
+        let regions = if self.initialized {
+            regions
+        } else {
+            std::slice::from_ref(&bounds)
+        };
+        let bpp = self.bytes_per_pixel;
+        for &region in regions {
+            let Some(r) = region.intersection(bounds) else {
+                continue;
+            };
+            let left = r.x as usize * bpp;
+            let right = left + r.w as usize * bpp;
+            for y in r.y as usize..(r.y + r.h) as usize {
+                let offset = y * canvas.columns() as usize + r.x as usize;
+                let src = &canvas.pixels[offset..offset + r.w as usize];
+                let bytes = y * self.stride + left..y * self.stride + right;
+                let dst = &mut self.staged[bytes.clone()];
+                if bpp == 2 {
+                    for (out, &p) in dst.chunks_exact_mut(2).zip(src) {
+                        out.copy_from_slice(&p.to_le_bytes());
+                    }
+                } else {
+                    for (out, &p) in dst.chunks_exact_mut(4).zip(src) {
+                        let r = u32::from(p >> 11) * 255 / 31;
+                        let g = u32::from((p >> 5) & 63) * 255 / 63;
+                        let b = u32::from(p & 31) * 255 / 31;
+                        out.copy_from_slice(&(r << 16 | g << 8 | b).to_le_bytes());
+                    }
                 }
-            } else {
-                for (out, &p) in dst.chunks_exact_mut(4).zip(src) {
-                    let r = u32::from(p >> 11) * 255 / 31;
-                    let g = u32::from((p >> 5) & 63) * 255 / 63;
-                    let b = u32::from(p & 31) * 255 / 31;
-                    out.copy_from_slice(&(r << 16 | g << 8 | b).to_le_bytes());
+                if !self.initialized || dst != &self.shadow[bytes] {
+                    let pending = &mut self.pending[y];
+                    if pending.start == pending.end {
+                        *pending = left..right;
+                    } else {
+                        pending.start = pending.start.min(left);
+                        pending.end = pending.end.max(right);
+                    }
                 }
             }
         }
-        let changed = |y: usize, a: &[u8], b: &[u8]| {
-            a[y * self.stride..][..row_bytes] != b[y * self.stride..][..row_bytes]
-        };
-        let mut y = rows.start;
-        while y < end {
-            if !changed(y, &self.staged, &self.shadow) {
+        // fbdev accepts a contiguous byte range. Batch adjacent changed rows
+        // in one pwrite and trim the first and last row to the changed columns.
+        let mut y = 0;
+        while y < self.pending.len() {
+            if self.pending[y].is_empty() {
                 y += 1;
                 continue;
             }
-            let start = y;
-            while y < end && changed(y, &self.staged, &self.shadow) {
+            let first = y;
+            while y < self.pending.len() && !self.pending[y].is_empty() {
                 y += 1;
             }
-            let range = start * self.stride..y * self.stride;
+            let start = first * self.stride + self.pending[first].start;
+            let end = (y - 1) * self.stride + self.pending[y - 1].end;
             self.file
-                .write_all_at(&self.staged[range.clone()], range.start as u64)?;
-            self.shadow[range.clone()].copy_from_slice(&self.staged[range]);
+                .write_all_at(&self.staged[start..end], start as u64)?;
+            self.shadow[start..end].copy_from_slice(&self.staged[start..end]);
+            self.pending[first..y].fill(0..0);
         }
+        self.initialized = true;
         Ok(())
     }
 }
@@ -623,6 +655,49 @@ fn keyboard_devices() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_panel_updates_preserve_the_gap_in_the_framebuffer_file() {
+        let dir = std::env::temp_dir().join(format!("r86-sparse-panel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fb");
+        File::create(&path).unwrap();
+        let mut fb = Framebuffer::open(Some(&path)).unwrap();
+        let mut canvas = Canvas::new(320, 170);
+        canvas.fill(0xa5a5);
+        fb.present(&canvas).unwrap();
+        let middle = ((85 * 320 + 160) * 2) as u64;
+        fb.file.write_all_at(&[0x12, 0x34], middle).unwrap();
+        canvas.pixels[1] = 0xbeef;
+        canvas.pixels[169 * 320 + 318] = 0x1234;
+        fb.present_regions(
+            &canvas,
+            &[
+                Rect {
+                    x: 1,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                },
+                Rect {
+                    x: 318,
+                    y: 169,
+                    w: 1,
+                    h: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let actual = fs::read(&path).unwrap();
+        assert_eq!(&actual[2..4], &0xbeefu16.to_le_bytes());
+        assert_eq!(
+            &actual[actual.len() - 4..actual.len() - 2],
+            &0x1234u16.to_le_bytes()
+        );
+        assert_eq!(&actual[middle as usize..middle as usize + 2], &[0x12, 0x34]);
+        assert_eq!(&actual[..2], &0xa5a5u16.to_le_bytes());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Run alone on a disposable desktop (e.g. Xvfb). Uses a file framebuffer
     /// and connector status; the window, renderer and event queue are SDL's.

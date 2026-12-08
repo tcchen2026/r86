@@ -68,5 +68,11 @@ pub mod remote_cd;
 #[cfg(feature = "machine")]
 #[path = "pc_devices.rs"]
 mod run_devices;
+#[cfg(all(
+    feature = "machine",
+    any(feature = "host", feature = "web-frontend", test)
+))]
+#[path = "frontend/scanout.rs"]
+pub mod scanout;
 #[cfg(feature = "machine")]
 pub use run_devices::FirmwareDisplay;

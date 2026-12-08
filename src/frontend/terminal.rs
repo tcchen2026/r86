@@ -226,11 +226,11 @@ pub fn run(
                 screen = Screen::default();
                 size = new_size;
             }
-            if machine.vga().whole_frame_dirty() || screen.mode.is_none() {
+            if screen.scanout.pending(machine.vga()) {
                 let mode = machine.vga().mode_info().mode;
                 let text = machine.vga().text_snapshot();
                 write_output(&screen.render(mode, &text, size))?;
-                machine.clear_frame_dirty();
+                screen.scanout.observe(machine.vga());
             }
             display_clock.tick(Instant::now());
         }
@@ -243,6 +243,7 @@ pub fn run(
 
 #[derive(Default)]
 struct Screen {
+    scanout: r86::scanout::Scanout,
     mode: Option<RenderMode>,
     previous: Option<TextSnapshot>,
 }

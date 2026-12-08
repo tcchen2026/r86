@@ -116,7 +116,7 @@ struct Session<'a> {
     pointer: (i32, i32),
     modifiers: Modifiers,
     rgba: Vec<u8>,
-    scanout: Option<r86::devices::vga::Scanout>,
+    scanout: r86::scanout::Scanout,
     guest_layout: Option<(Rect, Rect)>,
     frame: (i32, i32),
     guest: Canvas,
@@ -224,7 +224,7 @@ fn run_locked(
         pointer: (0, 0),
         modifiers: Modifiers::default(),
         rgba: Vec::new(),
-        scanout: None,
+        scanout: r86::scanout::Scanout::new(device.sparse_guest_updates()),
         guest_layout: None,
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
@@ -335,7 +335,7 @@ impl Session<'_> {
                 self.reset_count = self.machine.reset_count();
                 #[cfg(target_os = "horizon")]
                 {
-                    self.scanout = None;
+                    self.scanout.invalidate();
                 }
                 self.event("reset by the guest or the web console");
                 self.forget_input();
@@ -405,7 +405,7 @@ impl Session<'_> {
             let slot = device.guest_frame_slot(now.duration_since(started));
             if slot != last_frame {
                 last_frame = slot;
-                if self.redraw || self.machine.vga().whole_frame_dirty() {
+                if self.redraw || self.scanout.pending(self.machine.vga()) {
                     let note = self.toast.as_ref().map(|(text, _)| text.clone());
                     self.show_frame(device, canvas, note.as_deref())?;
                     self.redraw = false;
@@ -503,19 +503,19 @@ impl Session<'_> {
             {
                 return self.present_gpu_guest(canvas, info, note);
             }
-            self.scanout = None;
+            self.scanout.invalidate();
         }
-        let layer = device.guest_layer() && self.render_rgba(info).is_some();
+        let layer = device.guest_layer() && self.render_rgba(info);
         if layer {
             self.guest_layout = None;
             self.native_text = false;
         } else {
-            let rows = self.render_guest();
+            self.render_guest();
             if note.is_none() && !self.osk_shown && device.guest_notice().is_none() {
-                return if rows.is_empty() {
+                return if self.scanout.regions.is_empty() {
                     Ok(())
                 } else {
-                    device.present_guest_rows(&self.guest, rows)
+                    device.present_guest_regions(&self.guest, &self.scanout.regions)
                 };
             }
             let background = device.guest_notice().unwrap_or(&self.guest);
@@ -556,17 +556,26 @@ impl Session<'_> {
     ) -> Result<(), String> {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
         self.guest_layout = None;
-        self.native_text = false;
-        let rows = self.render_rgba(info).ok_or("Invalid 3DS guest scanout")?;
-        if rows.is_empty() && !self.redraw {
+        if !self.render_rgba(info) {
+            return Err("Invalid 3DS guest scanout".into());
+        }
+        if self.scanout.regions.is_empty() && !self.redraw {
             return Ok(());
         }
         let (src, dst) = self.guest_rects(w, h, info.mode == RenderMode::Text);
         let backdrop = |c: &mut Canvas, area: Rect| {
             c.rect(area, BLACK);
-            let first = area.y.max(dst.y).max(0);
-            let end = (area.y + area.h).min(dst.y + dst.h).min(c.height);
-            c.blit_nearest(dst, &self.rgba, w as usize, src, first..end);
+            if let Some(clip) = dst
+                .intersection(Rect {
+                    x: 0,
+                    y: area.y,
+                    w: c.columns(),
+                    h: area.h,
+                })
+                .and_then(|r| r.intersection(c.bounds()))
+            {
+                c.blit_nearest(dst, &self.rgba, w as usize, src, clip);
+            }
         };
         let keyboard = self.osk_shown.then(|| self.osk.draw(canvas, backdrop));
         let bottom = keyboard.map_or(canvas.height, |r| r.y);
@@ -595,7 +604,7 @@ impl Session<'_> {
         super::ctr::present_guest(
             &self.rgba,
             (w, h),
-            rows,
+            &self.scanout.regions,
             src,
             dst,
             canvas,
@@ -604,27 +613,25 @@ impl Session<'_> {
     }
 
     /// Decode VGA damage into the retained native-resolution image.
-    fn render_rgba(&mut self, info: VgaModeInfo) -> Option<std::ops::Range<usize>> {
+    fn render_rgba(&mut self, info: VgaModeInfo) -> bool {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
         self.rgba.resize(w as usize * h as usize * 4, 0);
-        let rows = self.machine.vga().render_changed_rows(
-            &mut self.rgba,
-            &mut self.scanout,
-            r86::devices::Viewer::Local,
-        );
-        self.machine.clear_frame_dirty();
+        if self.native_text {
+            self.scanout.invalidate();
+            self.native_text = false;
+        }
+        let rendered = self
+            .scanout
+            .render(self.machine.vga(), &mut self.rgba)
+            .is_some();
         if self.frame != (w, h) {
             self.frame = (w, h);
             self.pointer = (w / 2, h / 2);
         }
-        if w == 0 || h == 0 || info.mode == RenderMode::Blank {
-            None
-        } else {
-            rows
-        }
+        rendered && w != 0 && h != 0 && info.mode != RenderMode::Blank
     }
 
-    fn render_guest(&mut self) -> std::ops::Range<usize> {
+    fn render_guest(&mut self) {
         let info = self.machine.vga().mode_info();
         // Native 80-column text fills the panel; integer scale shows the
         // 720x400 text 1:1 around the cursor instead.
@@ -643,36 +650,44 @@ impl Session<'_> {
                     &colors,
                     self.blink_phase.is_multiple_of(2),
                 );
-                self.machine.clear_frame_dirty();
+                self.scanout.observe(vga);
                 self.native_text = true;
                 self.guest_layout = None;
-                self.scanout = None;
-                return 0..self.guest.height as usize;
+                self.scanout.regions.clear();
+                self.scanout.regions.push(self.guest.bounds());
+                return;
             }
         }
-        self.native_text = false;
-        let Some(mut rows) = self.render_rgba(info) else {
+        if !self.render_rgba(info) {
             self.guest.fill(BLACK);
             self.guest_layout = None;
-            return 0..self.guest.height as usize;
-        };
+            self.scanout.regions.clear();
+            self.scanout.regions.push(self.guest.bounds());
+            return;
+        }
         // On Horizon a CPU menu preview consumed the VGA damage without uploading it.
         #[cfg(target_os = "horizon")]
         {
-            self.scanout = None;
+            self.scanout.invalidate();
         }
         let (w, h) = self.frame;
         let (from, to) = self.guest_rects(w, h, info.mode == RenderMode::Text);
         let full = self.guest_layout.replace((from, to)) != Some((from, to)) || self.redraw;
         if full {
             self.guest.fill(BLACK);
-            rows = 0..h as usize;
-        }
-        let band = self.guest.blit_rows(to, &self.rgba, w as usize, from, rows);
-        if full {
-            0..self.guest.height as usize
+            self.guest
+                .blit_region(to, &self.rgba, w as usize, from, from);
+            self.scanout.regions.clear();
+            self.scanout.regions.push(self.guest.bounds());
         } else {
-            band
+            self.scanout.regions.retain_mut(|r| {
+                if let Some(clip) = self.guest.blit_region(to, &self.rgba, w as usize, from, *r) {
+                    *r = clip;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
@@ -752,7 +767,7 @@ impl Session<'_> {
         if device.display() != VmDisplay::Hdmi {
             #[cfg(target_os = "horizon")]
             {
-                self.scanout = None;
+                self.scanout.invalidate();
             }
             self.render_guest();
         }

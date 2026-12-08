@@ -269,7 +269,7 @@ pub fn status_json(machine: &Machine, ok: bool) -> String {
         mode.height,
         mode.bpp,
         mode.stride,
-        machine.vga().whole_frame_dirty(),
+        machine.vga().epoch_pending(),
         devices.pic1_mask,
         devices.pic2_mask,
         devices.pic1_in_service,

@@ -183,7 +183,7 @@ impl Running {
                         boots: 0,
                         display: None,
                         samples: Vec::new(),
-                        scanout: None,
+                        scanout: r86::scanout::Scanout::default(),
                     })
                 })();
                 match core {
@@ -372,7 +372,7 @@ struct Core {
     /// The last display mode shown, for the run's events.
     display: Option<VgaModeInfo>,
     samples: Vec<i16>,
-    scanout: Option<r86::devices::vga::Scanout>,
+    scanout: r86::scanout::Scanout,
 }
 
 impl Core {
@@ -481,7 +481,7 @@ impl Core {
             }
             (self.shared.pointer).store(self.machine.guest_pointer_active(), Ordering::Relaxed);
             let now = Instant::now();
-            if display_clock.tick(now) && self.machine.vga().whole_frame_dirty() {
+            if display_clock.tick(now) && self.scanout.pending(self.machine.vga()) {
                 self.publish_frame();
                 display_clock.tick(Instant::now());
             }
@@ -715,15 +715,9 @@ impl Core {
         let mut frame = lock(&self.shared.frame);
         frame.rgba.resize(width as usize * height as usize * 4, 0);
         let rows = self
-            .machine
-            .vga()
-            .render_changed_rows(
-                &mut frame.rgba,
-                &mut self.scanout,
-                r86::devices::Viewer::Local,
-            )
+            .scanout
+            .render_rows(self.machine.vga(), &mut frame.rgba)
             .expect("sized RGBA buffer");
-        self.machine.clear_frame_dirty();
         if rows.is_empty() && frame.width == width && frame.height == height {
             return;
         }

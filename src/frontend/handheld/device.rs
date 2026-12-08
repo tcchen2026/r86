@@ -37,11 +37,11 @@ pub trait Device {
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)
     }
-    fn present_guest_rows(
-        &mut self,
-        guest: &Canvas,
-        _rows: std::ops::Range<usize>,
-    ) -> Result<(), String> {
+    /// Retain raw scanout bytes on displays that consume sparse rectangles.
+    fn sparse_guest_updates(&self) -> bool {
+        false
+    }
+    fn present_guest_regions(&mut self, guest: &Canvas, _regions: &[Rect]) -> Result<(), String> {
         self.present_vm(guest, Some(guest))
     }
     fn display_choices(&self) -> Vec<VmDisplay> {

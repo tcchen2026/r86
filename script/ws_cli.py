@@ -124,6 +124,7 @@ cancel the job. Only one execution job is active at a time. Wall time schedules
 host work; the selected machine clock determines device timing. Concurrent commands
 are serialized; --ws-record records the resulting guest input order for replay.
 ``reset`` reboots and leaves the VM paused; prior crash evidence is retained.
+``status.vga.dirty`` reports pending damage in the current guest VGA epoch.
 ``status.rtc.next_tick`` is a deadline in 19,090,912 Hz device-clock ticks, not
 an instruction index. Realtime RTC continues across debugger pauses; missed
 periodic interrupts coalesce, rather than replaying a storm of old interrupts.

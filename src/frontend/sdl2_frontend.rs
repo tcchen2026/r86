@@ -43,7 +43,7 @@ pub fn run(
         tex_width: 0,
         tex_height: 0,
         pixels: Vec::new(),
-        scanout: None,
+        scanout: r86::scanout::Scanout::default(),
         exposed: true,
     };
     set_mouse_grab(
@@ -185,13 +185,13 @@ fn create_canvas_with_mode(
 }
 
 fn render<'a>(
-    machine: &mut Machine,
+    machine: &Machine,
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     texture: &mut Option<sdl2::render::Texture<'a>>,
     frontend: &mut FrontendState,
 ) -> Result<(), String> {
-    let changed = if texture.is_none() || machine.vga().whole_frame_dirty() {
+    let changed = if texture.is_none() || frontend.scanout.pending(machine.vga()) {
         update_texture(machine, canvas, texture_creator, texture, frontend)?
     } else {
         false
@@ -209,7 +209,7 @@ fn render<'a>(
 }
 
 fn update_texture<'a>(
-    machine: &mut Machine,
+    machine: &Machine,
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     texture: &mut Option<sdl2::render::Texture<'a>>,
@@ -228,17 +228,12 @@ fn update_texture<'a>(
     }
     let dimensions_changed = frontend.tex_width != width || frontend.tex_height != height;
     if texture.is_none() || dimensions_changed {
-        frontend.scanout = None;
+        frontend.scanout.invalidate();
     }
-    let rows = machine
-        .vga()
-        .render_changed_rows(
-            &mut frontend.pixels,
-            &mut frontend.scanout,
-            r86::devices::Viewer::Local,
-        )
+    let rows = frontend
+        .scanout
+        .render_rows(machine.vga(), &mut frontend.pixels)
         .ok_or("Invalid SDL2 scanout")?;
-    machine.clear_frame_dirty();
     if texture.is_none() || dimensions_changed {
         *texture = Some(
             texture_creator
@@ -569,7 +564,7 @@ struct FrontendState {
     tex_width: u32,
     tex_height: u32,
     pixels: Vec<u8>,
-    scanout: Option<r86::devices::vga::Scanout>,
+    scanout: r86::scanout::Scanout,
     exposed: bool,
 }
 
@@ -630,7 +625,7 @@ mod tests {
                     tex_width: 0,
                     tex_height: 0,
                     pixels: Vec::new(),
-                    scanout: None,
+                    scanout: r86::scanout::Scanout::default(),
                     exposed: true,
                 },
                 events,
