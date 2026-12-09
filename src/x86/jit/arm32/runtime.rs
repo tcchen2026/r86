@@ -442,8 +442,9 @@ impl Engine {
                 Lookup::Native(block)
             });
         }
-        let heat = &mut self.heat
-            [(cpu.eip ^ (cpu.eip >> 12) ^ (hit.backing.0 as u32 >> 7)) as usize & (HEAT - 1)];
+        let heat_slot =
+            (cpu.eip ^ (cpu.eip >> 12) ^ (hit.backing.0 as u32 >> 7)) as usize & (HEAT - 1);
+        let heat = &mut self.heat[heat_slot];
         if heat.0 != cpu.eip {
             *heat = (cpu.eip, 1);
             return Ok(Lookup::Cold);
@@ -504,6 +505,11 @@ impl Engine {
                     .ok_or("JIT block larger than the arena")?
             }
         };
+        // A PM32 block already earned admission. If this counter survives
+        // until the arena resets, its next visit can compile it again.
+        if facts & CODE16 == 0 {
+            self.heat[heat_slot] = (cpu.eip, HOT - 1);
+        }
         self.stats.compiled_blocks += 1;
         #[cfg(all(feature = "jit-profile", target_os = "linux"))]
         {
