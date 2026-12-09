@@ -1,5 +1,5 @@
 //! Executable memory for ARMv6K blocks: one RWX region with bump allocation.
-//! Reclamation between invocations retires every block in the reused address range.
+//! The owner resets it only between invocations, after discarding every block.
 //!
 //! Linux maps anonymous RWX memory and publishes with the ARM cacheflush
 //! syscall. Horizon (3DS) changes a page-aligned heap allocation to RWX with
@@ -10,9 +10,7 @@
 pub struct Arena {
     base: *mut u32,
     words: usize,
-    first: usize,
-    bank: usize,
-    used: [usize; 2],
+    used: usize,
     #[cfg(target_os = "horizon")]
     process: u32,
 }
@@ -25,9 +23,7 @@ impl Arena {
         Ok(Self {
             base,
             words: bytes / 4,
-            first: bytes / 4,
-            bank: 0,
-            used: [0; 2],
+            used: 0,
             #[cfg(target_os = "horizon")]
             process,
         })
@@ -35,59 +31,27 @@ impl Arena {
 
     /// Discard everything after the first `keep` words.
     pub fn reset(&mut self, keep: usize) {
-        self.bank = 0;
-        self.used = [keep, 0];
-        self.first = if self.words >= 2048 && keep < self.words / 2 {
-            self.words / 2
-        } else {
-            self.words
-        };
-    }
-
-    /// Return the previously occupied range before publishing into the other bank.
-    pub fn next_bank(&mut self, keep: usize, needed: usize) -> Option<core::ops::Range<usize>> {
-        if self.first == self.words || needed > self.first - keep {
-            return None;
-        }
-        self.bank ^= 1;
-        let base = self.base as usize + if self.bank == 0 { 0 } else { self.first * 4 };
-        let end = base + self.used[self.bank] * 4;
-        self.used[self.bank] = if self.bank == 0 { keep } else { 0 };
-        let start = base + self.used[self.bank] * 4;
-        Some(start..end)
-    }
-
-    /// An exceptionally large block can use a freshly cleared whole arena.
-    pub fn fit_after_clear(&mut self, needed: usize) {
-        if needed > self.first - self.used[0] {
-            self.first = self.words;
-        }
+        self.used = keep;
     }
 
     pub fn used_bytes(&self) -> usize {
-        (self.used[0] + self.used[1]) * 4
+        self.used * 4
     }
 
     /// Copy and publish code; returns its address or None when full.
     pub fn publish(&mut self, words: &[u32]) -> Result<Option<usize>, alloc::string::String> {
-        let offset = if self.bank == 0 { 0 } else { self.first };
-        let capacity = if self.bank == 0 {
-            self.first
-        } else {
-            self.words - self.first
-        };
-        if words.len() > capacity - self.used[self.bank] {
+        if words.len() > self.words - self.used {
             return Ok(None);
         }
         // SAFETY: the range is inside this exclusively owned mapping, and no
         // generated code runs while the owner publishes.
-        let start = unsafe { self.base.add(offset + self.used[self.bank]) };
+        let start = unsafe { self.base.add(self.used) };
         unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), start, words.len()) };
         #[cfg(target_os = "horizon")]
         platform::publish(self.process, start as usize, words.len() * 4)?;
         #[cfg(not(target_os = "horizon"))]
         platform::publish(start as usize, words.len() * 4)?;
-        self.used[self.bank] += words.len();
+        self.used += words.len();
         Ok(Some(start as usize))
     }
 }
@@ -133,10 +97,7 @@ mod platform {
         // SAFETY: the range lies inside our own mapping.
         let result = unsafe { libc::syscall(CACHEFLUSH, start, start + bytes, 0) };
         if result != 0 {
-            return Err(alloc::format!(
-                "ARM cacheflush: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(alloc::format!("ARM cacheflush: {}", std::io::Error::last_os_error()));
         }
         Ok(())
     }

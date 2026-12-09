@@ -6306,64 +6306,6 @@ mod host_bus_tests {
         assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1023));
     }
 
-    #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
-    #[test]
-    fn arm_partial_arena_reclaim_unlinks_old_code_and_watches_survivors() {
-        let mut cpu = Cpu::new();
-        cpu.enter_protected_flat(0x1000, 0);
-        let mut bus = HostBus::new(0x10000);
-        bus.attention = false;
-        bus.next_attention_step = u64::MAX;
-        let mut engine = crate::x86::jit::runtime::Engine::with_capacity(8192).unwrap();
-        let mut step = 0;
-        let mut survivor = None;
-        for i in 0..512 {
-            let addr = 0x1000 + i * 16;
-            // MOV EAX,imm32; JMP EDI. Each entry can loop or chain to any other.
-            bus.ram[addr] = 0xb8;
-            bus.ram[addr + 1..addr + 5].copy_from_slice(&(addr as u32).to_le_bytes());
-            bus.ram[addr + 5..addr + 7].copy_from_slice(&[0xff, 0xe7]);
-        }
-        for i in 0..512 {
-            let addr = 0x1000 + i * 16;
-            cpu.eip = addr as u32;
-            cpu.regs[7] = cpu.eip;
-            step += engine.run_batch(&mut cpu, &mut bus, step, 128).unwrap().ran;
-            if engine.stats.arena_reclaims != 0 {
-                survivor = Some(addr as u32 - 16);
-                break;
-            }
-        }
-        let survivor = survivor.expect("lower bank must be reclaimed");
-        assert!(
-            bus.jit_code_pages
-                .as_ref()
-                .unwrap()
-                .watched(survivor as usize >> 12)
-        );
-        let native = engine.stats.native_steps;
-        cpu.eip = survivor;
-        cpu.regs[7] = 0x1000;
-        step += engine.run_batch(&mut cpu, &mut bus, step, 4).unwrap().ran;
-        assert_eq!((cpu.regs[0], cpu.eip), (0x1000, 0x1000));
-        assert_eq!(engine.stats.native_steps - native, 2);
-
-        // An interpreted store changes the immediate in the surviving upper bank.
-        bus.ram[0x500..0x502].copy_from_slice(&[0xc7, 0x05]);
-        bus.ram[0x502..0x506].copy_from_slice(&(survivor + 1).to_le_bytes());
-        bus.ram[0x506..0x50a].copy_from_slice(&0x12345678u32.to_le_bytes());
-        cpu.eip = 0x500;
-        step += Interpreter::run_one(&mut cpu, &mut bus, step).ran;
-        assert_eq!(cpu.eip, 0x50a);
-        cpu.eip = survivor;
-        cpu.regs[7] = survivor;
-        assert_eq!(
-            engine.run_batch(&mut cpu, &mut bus, step, 2).unwrap().ran,
-            2
-        );
-        assert_eq!((cpu.regs[0], cpu.eip), (0x12345678, survivor));
-    }
-
     /// A call target is remapped to other code. INVLPG and a non-global CR3
     /// reload must retire the chained entry; a global one survives the reload.
     #[cfg(all(feature = "jit", target_arch = "arm"))]
