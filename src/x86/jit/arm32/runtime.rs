@@ -6,8 +6,8 @@
 //! interpreter's fetch path owns every page walk and fetch fault. After a
 //! version change the page is watched again, which revokes writable aliases,
 //! and the block is kept if its own source bytes are unchanged: code and data
-//! often share pages in firmware and drivers. Blocks live until the arena or
-//! the bounded block map is reset.
+//! often share pages in firmware and drivers. A bank is reclaimed between invocations. Its links and blocks retire together,
+//! while a complete reset also releases the page watches.
 //!
 //! PM32 cold code runs in the interpreter up to a control or page boundary,
 //! machine event, or the native block length limit. The next entry is considered
@@ -140,6 +140,7 @@ pub struct Stats {
     pub table_clears: u64,
     pub table_retirements: u64,
     pub arena_clears: u64,
+    pub arena_reclaims: u64,
     #[cfg(all(feature = "jit-profile", target_os = "linux"))]
     pub compile_nanoseconds: u128,
 }
@@ -212,6 +213,7 @@ impl Engine {
         let mut arena = Arena::new(bytes)?;
         let shared = compile::shared();
         let entry = arena.publish(&shared.words)?.ok_or("JIT arena too small")?;
+        arena.reset(shared.words.len());
         let miss = (entry + shared.miss * 4) as u32;
         Ok(Self {
             #[cfg(feature = "jit-arm32-pm16")]
@@ -496,9 +498,23 @@ impl Engine {
         let address = match self.arena.publish(&compiled.words)? {
             Some(address) => address,
             None => {
-                // No native code is active; every entry and watch is retired.
-                self.clear(bus)?;
-                (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
+                if let Some(range) = self
+                    .arena
+                    .next_bank(self.shared_words, compiled.words.len())
+                {
+                    if !range.is_empty() {
+                        // No native invocation is live. Clear links before reusing
+                        // addresses; surviving native blocks retain their code watches.
+                        self.clear_table();
+                        self.blocks
+                            .retain(|_, entry| !range.contains(&entry.address));
+                        self.stats.arena_reclaims += 1;
+                    }
+                } else {
+                    self.clear(bus)?;
+                    self.arena.fit_after_clear(compiled.words.len());
+                    (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
+                }
                 self.arena
                     .publish(&compiled.words)?
                     .ok_or("JIT block larger than the arena")?
