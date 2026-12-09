@@ -111,6 +111,8 @@ struct Fixture {
     _arena: Arena,
     entry: usize,
     dispatch: usize,
+    guard_exit: u32,
+    miss: u32,
     block: usize,
     count: u32,
     /// Empty dispatch plane: every chained exit returns to the test.
@@ -141,6 +143,8 @@ impl Fixture {
             _arena: arena,
             entry,
             dispatch: entry + shared.dispatch * 4,
+            guard_exit: (entry + shared.guard_exit * 4) as u32,
+            miss,
             block,
             count: compiled.instructions,
             table: alloc::vec![[0, miss]; 1 << compile::TABLE_BITS],
@@ -156,6 +160,8 @@ impl Fixture {
             remaining: budget,
             table: self.table.as_ptr() as usize as u32,
             dispatch: self.dispatch as u32,
+            boundary: self.miss,
+            guard_exit: self.guard_exit,
             popf_mask: crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0),
             ..Frame::default()
         };
@@ -609,6 +615,30 @@ fn memory_operands_exit_before_the_access_without_a_translation() {
         (actual.exit, executed, actual.regs, actual.eip),
         (compile::EXIT_INTERPRET, 0, before.regs, 0x100)
     );
+}
+
+#[test]
+fn arm_jit_chained_budget_returns_the_destination_before_its_first_instruction() {
+    // Both the inline static edge and the computed edge reach the same target.
+    for source in [&[0xeb, 0x1e][..], &[0xff, 0xe2]] {
+        let mut fixture = Fixture::new(source);
+        let target = 0x120;
+        let decoded = decode::block_arm(&[0x40, 0x41, 0x42], target, 3);
+        let next = compile::block(&decoded, ALL_FACTS).unwrap();
+        let code = fixture._arena.publish(&next.words).unwrap().unwrap();
+        fixture.table[compile::table_slot(target)] = [target, code as u32];
+        for budget in [1, 2, 3] {
+            let mut cpu = initial(5);
+            cpu.regs[2] = target;
+            let (frame, executed) = fixture.run_with(&mut cpu, budget);
+            assert_eq!(
+                (frame.exit, frame.eip, executed),
+                (compile::EXIT_BOUNDARY, target, 1)
+            );
+            assert_eq!(frame.regs, cpu.regs);
+            assert_eq!(frame.eflags() | 2, cpu.effective_eflags());
+        }
+    }
 }
 
 #[test]

@@ -156,6 +156,7 @@ pub struct Engine {
     arena: Arena,
     entry: usize,
     dispatch: usize,
+    guard_exit: u32,
     miss: u32,
     #[cfg(feature = "jit-arm32-pm16")]
     interpret: u32,
@@ -224,6 +225,7 @@ impl Engine {
             arena,
             entry,
             dispatch: entry + shared.dispatch * 4,
+            guard_exit: (entry + shared.guard_exit * 4) as u32,
             miss,
             #[cfg(feature = "jit-arm32-pm16")]
             interpret: (entry + shared.interpret * 4) as u32,
@@ -588,6 +590,8 @@ impl Engine {
             remaining: budget,
             table: self.table[plane..].as_ptr() as usize as u32,
             dispatch: self.dispatch as u32,
+            boundary: self.miss,
+            guard_exit: self.guard_exit,
             popf_mask: crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0),
             interrupts_quiet: u32::from(bus.batch_interrupts_quiet()),
             ..Frame::default()

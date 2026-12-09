@@ -70,6 +70,9 @@ pub struct Frame {
     pub tlb_state: u32,
     pub tlb: u32,
     pub dispatch: u32,
+    /// Shared returns from a failed dispatch/budget or an unexecuted memory access.
+    pub boundary: u32,
+    pub guard_exit: u32,
     /// Bits 0/1: FS/GS readable; bits 2/3: FS/GS writable.
     pub based: u32,
     pub bases: [u32; 2],
@@ -181,6 +184,7 @@ pub struct Shared {
     pub words: Vec<u32>,
     pub dispatch: usize,
     pub miss: usize,
+    pub guard_exit: usize,
     #[cfg(feature = "jit-arm32-pm16")]
     pub interpret: usize,
 }
@@ -190,6 +194,8 @@ pub fn shared() -> Shared {
     a.push(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 14]));
     a.mov(FRAME, R0);
     a.ldm(FRAME, GUESTS);
+    // Direct and table entries both carry the destination EIP in R0.
+    a.ldr(R0, FRAME, EIP);
     a.bx(R1);
     // R0 = next EIP; flags are already in the frame.
     let dispatch = a.offset();
@@ -206,12 +212,22 @@ pub fn shared() -> Shared {
     a.ldr(R2, R1, 0);
     a.cmp(R2, R0);
     a.with_cond(Cond::Eq, |a| a.ldr(PC, R1, 4));
+    let leave = a.label();
     let miss = a.offset();
     a.str(R0, FRAME, EIP);
     a.mov(R0, Operand::Imm(EXIT_BOUNDARY));
+    a.bind(leave);
     a.str(R0, FRAME, EXIT);
     a.stm(FRAME, GUESTS);
     a.pop(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 15]));
+    // R0 is the faulting EIP, R1 the unexecuted part of the reservation.
+    let guard_exit = a.offset();
+    a.ldr(R2, FRAME, REMAINING);
+    a.dp(Dp::Add, false, R2, R2, R1);
+    a.str(R2, FRAME, REMAINING);
+    a.str(R0, FRAME, EIP);
+    a.mov(R0, Operand::Imm(EXIT_INTERPRET));
+    a.b(leave);
     #[cfg(feature = "jit-arm32-pm16")]
     let interpret = {
         let at = a.offset();
@@ -226,6 +242,7 @@ pub fn shared() -> Shared {
         words: a.finish().unwrap(),
         dispatch,
         miss,
+        guard_exit,
         #[cfg(feature = "jit-arm32-pm16")]
         interpret,
     }
@@ -330,19 +347,17 @@ struct Lower {
     flags: Flags,
     facts: u32,
     misses: Vec<(Label, u32)>,
-    tail: Label,
+    tail: Option<Label>,
 }
 
 impl Lower {
     fn new(facts: u32) -> Self {
-        let mut a = Assembler::new();
-        let tail = a.label();
         Self {
-            a,
+            a: Assembler::new(),
             flags: Flags::Frame,
             facts,
             misses: Vec::new(),
-            tail,
+            tail: None,
         }
     }
 
@@ -486,11 +501,12 @@ impl Lower {
         let needed = flag_requirements(block);
         let count = block.instructions.len() as u32;
         // Reserve the whole block, or return before its first instruction.
-        let budget = self.a.label();
-        self.a.ldr(R0, FRAME, REMAINING);
-        self.a.dp(Dp::Sub, true, R0, R0, Operand::Imm(count));
-        self.a.b_cond(Cond::Cc, budget);
-        self.a.str(R0, FRAME, REMAINING);
+        self.a.ldr(R1, FRAME, REMAINING);
+        self.a.dp(Dp::Sub, true, R1, R1, Operand::Imm(count));
+        self.a.with_cond(Cond::Cc, |a| {
+            a.ldr(PC, FRAME, field(offset_of!(Frame, boundary)))
+        });
+        self.a.str(R1, FRAME, REMAINING);
         let mut terminated = false;
         #[cfg(feature = "jit-arm32-pm16")]
         let mut continuations = Vec::new();
@@ -561,6 +577,12 @@ impl Lower {
                 self.a.b_cond(Cond::Cc, next);
                 self.a.bind(interpret);
             }
+            if !self.code16() {
+                self.a.mov_imm(R0, block.instructions[index].eip);
+                self.a.mov(R1, Operand::Imm(count - index as u32));
+                self.a.ldr(PC, FRAME, field(offset_of!(Frame, guard_exit)));
+                continue;
+            }
             self.a.ldr(R1, FRAME, REMAINING);
             self.a
                 .dp(Dp::Add, false, R1, R1, Operand::Imm(count - index as u32));
@@ -600,17 +622,20 @@ impl Lower {
                 }
             }
             self.a.mov(R0, Operand::Imm(exit));
-            self.a.b(self.tail);
+            self.return_with_reason();
         }
-        self.a.bind(budget);
-        self.a.mov_imm(R0, block.instructions[0].eip);
-        self.a.str(R0, FRAME, EIP);
-        self.a.mov(R0, Operand::Imm(EXIT_BOUNDARY));
-        self.a.bind(self.tail);
-        self.a.str(R0, FRAME, EXIT);
-        self.a.stm(FRAME, GUESTS);
-        self.a.pop(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 15]));
+        if let Some(tail) = self.tail {
+            self.a.bind(tail);
+            self.a.str(R0, FRAME, EXIT);
+            self.a.stm(FRAME, GUESTS);
+            self.a.pop(regs(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 15]));
+        }
         self.a.finish()
+    }
+
+    fn return_with_reason(&mut self) {
+        let tail = *self.tail.get_or_insert_with(|| self.a.label());
+        self.a.b(tail);
     }
 
     // ----- Flag state -----
@@ -1535,7 +1560,7 @@ impl Lower {
                     self.a.str(R1, FRAME, EIP);
                     self.a.mov(R0, Operand::Imm(EXIT_STI));
                     self.a.mov_cond(Cond::Eq, R0, Operand::Imm(EXIT_STI_SHADOW));
-                    self.a.b(self.tail);
+                    self.return_with_reason();
                     return true;
                 }
             }
@@ -2349,7 +2374,8 @@ impl Lower {
         a.ldr(R2, R1, offset);
         a.cmp(R2, R0);
         a.with_cond(Cond::Eq, |a| a.ldr(PC, R1, offset + 4));
-        a.ldr(PC, FRAME, DISPATCH);
+        // The shared dispatcher would test this same row again.
+        a.ldr(PC, FRAME, field(offset_of!(Frame, boundary)));
     }
 
     fn exit_with(&mut self, eip: Reg) {
