@@ -42,7 +42,7 @@ fn fixture() -> (Uhci, Vec<u8>) {
     (h, ram)
 }
 fn frame(h: &mut Uhci, ram: &mut [u8]) {
-    let now = h.next_event();
+    let now = h.frame_tick(0);
     assert_ne!(now, u64::MAX);
     h.advance(now, ram, true, |_, _| {});
 }
@@ -110,7 +110,7 @@ fn usb_registers_reset_ports_and_guest_frame_clock() {
     assert_eq!(h.walks, 1); // empty QH witnessed once; no 1000 descriptor walks
     h.write(0, 2, 0, TICKS_PER_SECOND);
     assert_eq!(h.read(2, 2), 32);
-    assert_eq!(h.next_event(), u64::MAX);
+    assert_eq!(h.next_event(&ram), u64::MAX);
     h.write(6, 1, 0xff, 0);
     assert_eq!(h.read(6, 2), 1000);
     h.write(6, 2, 0xffff, 0);
@@ -138,6 +138,29 @@ fn usb_registers_reset_ports_and_guest_frame_clock() {
     assert_eq!(h.read(0, 2), 0);
 }
 #[test]
+fn usb_idle_skip_wraps_and_stops_at_a_changed_frame_list_entry() {
+    let (mut h, mut ram) = fixture();
+    let now = 86_400 * TICKS_PER_SECOND;
+    h.advance(now, &mut ram, true, |_, _| panic!("idle USB DMA write"));
+    assert_eq!(h.read(6, 2), (86_400_000 & 2047) as u32);
+    assert_eq!(h.walks, 1);
+    let frame = h.read(6, 2) as usize;
+    put(&mut ram, 0x1000 + ((frame + 3) & 1023) * 4, 0x3000);
+    td(&mut ram, 0x3000, 1, 1 << 24, IN, 0, 0, 0);
+    h.write(4, 2, 4, now);
+    assert_eq!(h.next_event(&ram), h.frame_tick(3));
+    h.advance(now + TICKS_PER_SECOND * 3 / 1000, &mut ram, true, |_, _| {});
+    assert!(!h.irq());
+    h.advance(
+        now + TICKS_PER_SECOND.div_ceil(100),
+        &mut ram,
+        true,
+        |_, _| {},
+    );
+    assert!(h.irq());
+}
+
+#[test]
 fn usb_sof_modify_and_bus_master_clock() {
     let (mut h, mut ram) = fixture();
     h.write(12, 1, 0, 0); // first frame already scheduled using default 64
@@ -145,13 +168,14 @@ fn usb_sof_modify_and_bus_master_clock() {
     let first = TICKS_PER_SECOND.div_ceil(1000);
     assert_eq!(h.read(6, 2), 1);
     let second = ((12000 + 11936) * TICKS_PER_SECOND).div_ceil(12_000_000);
-    assert_eq!(h.next_event(), second);
+    assert_eq!(h.frame_tick(0), second);
+    assert_eq!(h.next_event(&ram), u64::MAX);
     assert!(second > first);
     h.advance(TICKS_PER_SECOND, &mut ram, false, |_, _| {
         panic!("bus mastering disabled")
     });
     assert_eq!(h.read(6, 2), 1005);
-    assert_eq!(h.next_event(), u64::MAX);
+    assert_eq!(h.next_event(&ram), u64::MAX);
 }
 #[test]
 fn usb_control_descriptors_address_configuration_and_hid() {
@@ -217,6 +241,7 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
         frame(&mut h, &mut ram);
     }
     assert_eq!(h.walks, before + 1);
+    assert_eq!(h.next_event(&ram), u64::MAX);
     assert_eq!(
         get(&ram, 0x3104) & (ACTIVE | (3 << 27) | (1 << 19)),
         ACTIVE | (3 << 27) | (1 << 19)
@@ -224,6 +249,7 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
     assert!(!h.irq());
     let oldframe = h.read(6, 2);
     h.input(32767, 100, 1, 2);
+    assert_eq!(h.next_event(&ram), h.frame_tick(0));
     frame(&mut h, &mut ram);
     assert_eq!(h.read(6, 2), (oldframe + 1) & 2047);
     assert_eq!(&ram[0x4200..0x4206], &[1, 255, 127, 100, 0, 2]);
@@ -239,6 +265,7 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
     frame(&mut h, &mut ram); // NAK cache rebuilt
     // Guest modifies a previously cached TD without a special RAM write hook.
     put(&mut ram, 0x3104, IOC);
+    assert_eq!(h.next_event(&ram), h.frame_tick(0));
     frame(&mut h, &mut ram);
     assert!(h.irq());
 }

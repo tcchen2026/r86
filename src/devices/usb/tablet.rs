@@ -171,12 +171,21 @@ impl Tablet {
         self.queue.push_back(report);
         true
     }
+    pub fn next_report_tick(&self) -> Option<u64> {
+        if self.config == 0 {
+            None
+        } else if !self.queue.is_empty() {
+            Some(0)
+        } else {
+            (self.idle != 0).then(|| {
+                self.last_report
+                    .saturating_add((u64::from(self.idle) * 4 * TICKS_PER_SECOND).div_ceil(1000))
+            })
+        }
+    }
+
     pub fn ready(&self, now: u64) -> bool {
-        self.config != 0
-            && (!self.queue.is_empty()
-                || (self.idle != 0
-                    && now.saturating_sub(self.last_report)
-                        >= (u64::from(self.idle) * 4 * TICKS_PER_SECOND).div_ceil(1000)))
+        self.next_report_tick().is_some_and(|t| now >= t)
     }
     fn report(&mut self, now: u64) -> [u8; 6] {
         if let Some(next) = self.queue.pop_front() {

@@ -186,12 +186,14 @@ impl Controller {
 #[derive(Clone, Debug)]
 pub(crate) struct Pic {
     chips: [Controller; 2],
+    intr: Option<u8>,
 }
 
 impl Pic {
     pub fn new() -> Self {
         Self {
             chips: [Controller::new(0x20, 4), Controller::new(0x28, 2)],
+            intr: None,
         }
     }
 
@@ -216,8 +218,11 @@ impl Pic {
     pub fn set_irq(&mut self, irq: u8, high: bool) -> bool {
         debug_assert!(irq < 16 && irq != 2, "IR2 is wired to the slave PIC");
         let changed = self.chips[usize::from(irq >> 3)].set_pin(irq & 7, high);
-        if changed && irq >= 8 {
-            self.sync_cascade();
+        if changed {
+            if irq >= 8 {
+                self.sync_cascade();
+            }
+            self.update_irqs();
         }
         changed
     }
@@ -229,13 +234,18 @@ impl Pic {
     }
 
     pub fn pending_irq(&self) -> Option<u8> {
-        self.master_pending().map(|irq| {
+        self.intr
+    }
+
+    /// Drive the CPU interrupt input from the latched pins, masks and priority.
+    pub fn update_irqs(&mut self) {
+        self.intr = self.master_pending().map(|irq| {
             if irq == 2 && self.cascade() {
                 8 + self.chips[1].pending(0).unwrap_or(7)
             } else {
                 irq
             }
-        })
+        });
     }
 
     /// One x86 INTA transaction. A vanished slave request produces IRQ15
@@ -261,6 +271,7 @@ impl Pic {
             self.chips[0].base + irq
         };
         self.sync_cascade();
+        self.update_irqs();
         vector
     }
 
@@ -269,15 +280,14 @@ impl Pic {
         if port == 0x4d0 || port == 0x4d1 {
             return self.chips[(port & 1) as usize].elcr;
         }
-        let pending = if index == 0 {
-            self.master_pending()
-        } else {
-            self.chips[1].pending(0)
-        };
-        let chip = &mut self.chips[index];
-        if core::mem::take(&mut chip.poll) {
+        if core::mem::take(&mut self.chips[index].poll) {
+            let pending = if index == 0 {
+                self.master_pending()
+            } else {
+                self.chips[1].pending(0)
+            };
             let value = if let Some(irq) = pending {
-                chip.acknowledge(irq);
+                self.chips[index].acknowledge(irq);
                 0x80 | irq
             } else {
                 0
@@ -286,13 +296,14 @@ impl Pic {
                 self.chips[0].set_pin(2, false);
             }
             self.sync_cascade();
+            self.update_irqs();
             value
         } else if port & 1 != 0 {
-            chip.imr
-        } else if chip.read_isr {
-            chip.isr
+            self.chips[index].imr
+        } else if self.chips[index].read_isr {
+            self.chips[index].isr
         } else {
-            chip.irr
+            self.chips[index].irr
         }
     }
 
@@ -308,6 +319,7 @@ impl Pic {
             self.chips[index].write(port & 1 != 0, value);
         }
         self.sync_cascade();
+        self.update_irqs();
     }
 
     pub fn mask(&self, slave: bool) -> u8 {

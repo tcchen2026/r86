@@ -151,6 +151,17 @@ Read r86chip/README.md if you are working on it.
   clearly; do not hide them with catch-all recovery, retries, or silent fallback.
 - Frontends refresh the guest display at a fixed period with full frames.
   VGA keeps no display damage state.
+- Time-driven devices advance only in one hardware poll. Each advances to
+  the current time in O(1) and reports its next deadline; the next poll is
+  at the earliest deadline, at most ~1/120 s later, and on `HLT` wakeup.
+  Ordinary port I/O never polls: a time-observing read computes only its
+  own device at the current time in O(1), and a write that reprograms a
+  device only moves the next poll earlier. Interrupts are evaluated in one
+  function: after a poll, after a PIC or IRQ-line change, and when the CPU
+  becomes interruptible.
+- Devices must advance by deadline or O(1) arithmetic, never by per-tick or
+  per-sample loops while idle, silent, or disabled. A silent or unused device
+  must cost ~0 work.
 - Keep guest time deterministic. Retain no_std compatibility for code that runs
   bare-metal; select platform facilities at build time.
 - Keep unsafe and assembly boundaries small and explicit. Any recoverable native

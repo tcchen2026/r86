@@ -9,7 +9,6 @@ mod tests;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 const QUEUE_FRAMES: usize = 16_384;
-const CHUNK_TICKS: u64 = TICKS_PER_SECOND / 200;
 
 #[derive(Debug, Default)]
 struct Mixer {
@@ -22,9 +21,45 @@ struct Mixer {
     opl: Opl2,
     queue: VecDeque<[i16; 2]>,
     dropped: u64,
+    tail_sample: [i16; 2],
+    tail_frames: usize,
 }
 
 impl Mixer {
+    fn flush_tail(&mut self) {
+        self.queue
+            .resize(self.queue.len() + self.tail_frames, self.tail_sample);
+        self.tail_frames = 0;
+    }
+
+    fn append_constant(&mut self, sample: [i16; 2], frames: u64) {
+        let queued = self.queue.len() + self.tail_frames;
+        let dropped = (queued as u64 + frames).saturating_sub(QUEUE_FRAMES as u64);
+        self.dropped += dropped;
+        if frames >= QUEUE_FRAMES as u64 {
+            self.queue.clear();
+            self.tail_frames = QUEUE_FRAMES;
+        } else {
+            let front = (dropped as usize).min(self.queue.len());
+            self.queue.drain(..front);
+            self.tail_frames -= dropped as usize - front;
+            if self.tail_frames != 0 && self.tail_sample != sample {
+                self.flush_tail();
+            }
+            self.tail_frames += frames as usize;
+        }
+        self.tail_sample = sample;
+    }
+
+    fn mix(&self, fm: i16) -> [i16; 2] {
+        core::array::from_fn(|i| {
+            ((i64::from(self.pcm[i]) * i64::from(self.gain[i])
+                + i64::from(fm) * i64::from(self.fm_gain[i]))
+                >> 15)
+                .clamp(-32768, 32767) as i16
+        })
+    }
+
     fn render(&mut self, now: u64) {
         if !self.enabled {
             self.opl.advance(now);
@@ -32,16 +67,28 @@ impl Mixer {
         }
         let due = now.saturating_sub(self.epoch) * u64::from(SAMPLE_RATE) / TICKS_PER_SECOND;
         while self.frames < due {
+            if let Some(end) = self.opl.silent_until_tick(now) {
+                let through = if end == now {
+                    due
+                } else {
+                    end.saturating_sub(self.epoch) * u64::from(SAMPLE_RATE) / TICKS_PER_SECOND
+                };
+                if self.frames < through {
+                    self.append_constant(self.mix(0), through - self.frames);
+                    self.frames = through;
+                    if through == due {
+                        break;
+                    }
+                }
+            }
+            if self.tail_frames != 0 {
+                self.flush_tail();
+            }
             self.frames += 1;
             let tick =
                 self.epoch + (self.frames * TICKS_PER_SECOND).div_ceil(u64::from(SAMPLE_RATE));
             let fm = self.opl.advance(tick);
-            let output = core::array::from_fn(|i| {
-                ((i64::from(self.pcm[i]) * i64::from(self.gain[i])
-                    + i64::from(fm) * i64::from(self.fm_gain[i]))
-                    >> 15)
-                    .clamp(-32768, 32767) as i16
-            });
+            let output = self.mix(fm);
             if self.queue.len() == QUEUE_FRAMES {
                 self.queue.pop_front();
                 self.dropped += 1;
@@ -78,6 +125,7 @@ impl Sound {
         self.mixer.epoch = now;
         self.mixer.frames = 0;
         self.mixer.queue.clear();
+        self.mixer.tail_frames = 0;
         self.mixer.gain = self.sb.gains(0x32);
         self.mixer.fm_gain = self.sb.gains(0x34);
     }
@@ -86,6 +134,7 @@ impl Sound {
     pub fn disable(&mut self) {
         self.mixer.enabled = false;
         self.mixer.queue.clear();
+        self.mixer.tail_frames = 0;
     }
 
     pub fn reset(&mut self, now: u64) {
@@ -110,6 +159,16 @@ impl Sound {
         matches!(port, 0x220 | 0x221 | 0x228 | 0x229 | 0x388 | 0x389)
     }
 
+    pub fn fm_read_at(&self, port: u16, now: u64) -> Option<u8> {
+        Self::fm_port(port).then(|| {
+            if port & 1 == 0 {
+                self.mixer.opl.status_at(now)
+            } else {
+                0xff
+            }
+        })
+    }
+
     pub fn io_wait_ticks(port: u16) -> u64 {
         // One PIT tick (~838 ns) models a slow ISA FM transaction. AdLib
         // drivers use repeated status reads for write delays and detection.
@@ -125,12 +184,7 @@ impl Sound {
     }
 
     pub fn next_event(&self) -> u64 {
-        let dma = self.sb.next_event(&self.dma);
-        dma.min(if self.mixer.enabled || dma != u64::MAX {
-            self.now.saturating_add(CHUNK_TICKS)
-        } else {
-            u64::MAX
-        })
+        self.sb.next_event(&self.dma)
     }
 
     pub fn advance(&mut self, now: u64, ram: &[u8]) {
@@ -179,6 +233,12 @@ impl Sound {
     pub fn drain(&mut self, out: &mut alloc::vec::Vec<i16>) {
         out.clear();
         out.extend(self.mixer.queue.drain(..).flatten());
+        let count = core::mem::take(&mut self.mixer.tail_frames);
+        if self.mixer.tail_sample == [0; 2] {
+            out.resize(out.len() + count * 2, 0);
+        } else {
+            out.extend(core::iter::repeat_n(self.mixer.tail_sample, count).flatten());
+        }
     }
 
     pub fn dropped_frames(&self) -> u64 {

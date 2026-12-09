@@ -43,8 +43,7 @@ fn usb_pci_decode_irq_route_reset_and_dma_notification() {
     m.bus.io_write_u32(0xd008, 0x1000).unwrap();
     m.bus.io_write_u16(0xd004, 4).unwrap();
     m.bus.io_write_u16(0xd000, 1).unwrap();
-    m.bus
-        .refresh_interrupt_attention(TICKS_PER_SECOND.div_ceil(1000));
+    m.bus.poll_if_due(TICKS_PER_SECOND.div_ceil(1000), true);
     assert!(m.bus.pic.line(11));
     m.bus.sync_pci_irq();
     assert!(m.bus.pic.line(11)); // inactive NIC cannot lower USB
@@ -67,7 +66,7 @@ fn usb_pci_decode_irq_route_reset_and_dma_notification() {
     m.bus.ram[0x200c..0x2010].copy_from_slice(&0x3000u32.to_le_bytes());
     let writes = m.bus.tracked_writes.device;
     m.bus
-        .refresh_interrupt_attention((TICKS_PER_SECOND * 2).div_ceil(1000));
+        .poll_if_due((TICKS_PER_SECOND * 2).div_ceil(1000), true);
     assert!(m.bus.tracked_writes.device > writes);
     m.bus.reset(0);
     assert_eq!(read(&mut m, 0), 0x7020_8086);

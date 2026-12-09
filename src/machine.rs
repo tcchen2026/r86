@@ -48,7 +48,7 @@ use bus_diagnostics::BusDiagnostics;
 pub use bus_diagnostics::{
     BUS_PAGE_LOG_LIMIT, BusCounter, BusSpace, BusWarning, UNDEFINED_OPCODE_LIMIT, UndefinedOpcode,
 };
-use clock::{Clock, TICKS_PER_SECOND};
+use clock::{Clock, HARDWARE_POLL_TICKS, TICKS_PER_SECOND};
 
 use crate::acpi::Acpi;
 use crate::devices::audio::Sound;
@@ -135,12 +135,10 @@ fn poll_pending_external_irq<P: PerfSink>(
 ) -> Option<u8> {
     perf.external_irq_check();
     bus.current_step = step;
-    if cpu.halted || step >= bus.next_attention_step {
-        bus.sample_device_clock(step);
-    }
-    if bus.refresh_interrupt_attention(step) {
+    if bus.poll_if_due(step, cpu.halted) {
         perf.full_device_scan();
     }
+    bus.pic.update_irqs();
     pending_external_irq(cpu, bus)
 }
 
@@ -611,7 +609,7 @@ impl Machine {
     /// down; this does not cut power or bypass filesystem shutdown.
     pub fn press_power_button(&mut self) {
         self.bus.acpi.power_button();
-        self.bus.set_attention();
+        self.bus.drive_irq(9, self.bus.acpi.irq());
     }
     /// The retained tail of the guest's COM1 and debug-port output: at least
     /// the last 64 KiB, ending at absolute position `serial_end`.
@@ -863,9 +861,13 @@ impl Machine {
         if x > TABLET_MAX || y > TABLET_MAX || buttons & !7 != 0 || wheel == i8::MIN {
             return Err("USB tablet input outside logical range".into());
         }
-        self.bus.advance_usb(self.bus.clock.ticks(self.step));
+        self.bus.current_step = self.step;
+        self.bus.sample_device_clock(self.step);
+        self.bus.advance_usb(self.bus.device_ticks());
         let usb = self.bus.usb.as_mut().ok_or("USB tablet is disabled")?;
         usb.input(x, y, buttons, wheel);
+        let deadline = usb.next_event(&self.bus.ram);
+        self.bus.lower_poll(deadline);
         self.bus.sync_pci_irq();
         self.bus.set_attention();
         Ok(())
@@ -1089,11 +1091,7 @@ impl Machine {
         all(feature = "web-frontend", target_arch = "wasm32")
     ))]
     pub fn halted_wait_duration(&self) -> core::time::Duration {
-        let wait = self.bus.clock.wait_duration(self.bus.next_device_event());
-        // Preserve the native 1 ms cap. A Worker receives commands during
-        // its timer wait, so it can sleep to the device event.
-        let cap_ms = if cfg!(feature = "host") { 1 } else { 1000 };
-        wait.min(core::time::Duration::from_millis(cap_ms))
+        self.bus.clock.wait_duration(self.bus.next_poll_tick)
     }
 
     /// Advance a deterministic HLT wait to the next device event or the caller's
@@ -1104,7 +1102,7 @@ impl Machine {
         }
         let wake = self
             .bus
-            .next_attention_step
+            .next_poll_step(self.step)
             .min(self.step.saturating_add(budget));
         let elapsed = wake.saturating_sub(self.step);
         self.step += elapsed;
@@ -1863,7 +1861,7 @@ fn fast_forward_halted(
     if *ran >= budget || bus.clock.is_realtime() {
         return false;
     }
-    let wake_step = bus.next_attention_step;
+    let wake_step = bus.next_poll_step(*step);
     if wake_step == u64::MAX {
         return false;
     }
@@ -1907,7 +1905,6 @@ fn handle_running_attention<P: PerfSink>(
                 perf.reset_exit();
                 return Ok(GuestStepStatus::Reset);
             }
-            bus.refresh_interrupt_attention(step);
         }
     }
     Ok(GuestStepStatus::Continue)
@@ -1932,9 +1929,7 @@ fn handle_non_running_step<P: PerfSink>(
                 let return_eip = cpu.eip;
                 perf.actual_irq_delivery();
                 deliver_irq(cpu, bus, return_eip)?;
-                bus.refresh_interrupt_attention(step);
             } else {
-                bus.refresh_interrupt_attention(step);
                 perf.halted_exit();
                 return Ok(GuestStepStatus::Halted);
             }
@@ -2354,7 +2349,7 @@ pub(crate) struct HostBus {
     rtc_frozen: Option<RtcCalendar>,
     attention: bool,
     next_attention_step: u64,
-    next_device_tick: u64,
+    next_poll_tick: u64,
 }
 
 impl HostBus {
@@ -2589,7 +2584,7 @@ impl HostBus {
             rtc_frozen: None,
             attention: true,
             next_attention_step: 0,
-            next_device_tick: 0,
+            next_poll_tick: 0,
         }
     }
 
@@ -2699,15 +2694,6 @@ impl HostBus {
         }
     }
 
-    fn sync_device_irqs(&mut self) {
-        self.sync_sound_irq();
-        self.sync_pci_irq();
-        self.sync_ide_irqs();
-        self.drive_irq(4, self.serial_irq_asserted());
-        self.drive_irq(8, self.rtc_irq8);
-        self.drive_irq(9, self.acpi.irq());
-    }
-
     fn set_attention(&mut self) {
         self.attention = true;
     }
@@ -2776,19 +2762,10 @@ impl HostBus {
 
     fn sample_device_clock(&mut self, step: u64) {
         self.clock.sample();
-        if self.clock.ticks(step) >= self.next_device_tick {
+        if self.clock.is_realtime() && self.clock.ticks(step) >= self.next_poll_tick {
+            self.next_attention_step = step;
             self.set_attention();
         }
-    }
-
-    fn next_device_event(&self) -> u64 {
-        self.pit
-            .next_irq_tick()
-            .min(self.rtc_next_tick)
-            .min(self.acpi.next_event_step())
-            .min(self.ide.next_event_step())
-            .min(self.sound.next_event())
-            .min(self.usb.as_ref().map_or(u64::MAX, Uhci::next_event))
     }
 
     fn advance_usb(&mut self, ticks: u64) {
@@ -2822,11 +2799,40 @@ impl HostBus {
         );
     }
 
+    fn write_pci_config(&mut self, write: impl FnOnce(&mut PciConfig) -> bool) {
+        let usb = self.pci.usb_clock_config_selected();
+        let now = self.device_ticks();
+        if usb {
+            self.advance_usb(now);
+        }
+        if write(&mut self.pci) {
+            self.physical_mapping_changed();
+        }
+        self.vga.set_memory_decode(
+            self.pci.vga_lfb_base(),
+            self.pci.vga_mem_enabled(),
+            self.firmware_mode,
+        );
+        if usb {
+            self.advance_usb(now);
+            self.lower_poll(
+                self.usb
+                    .as_ref()
+                    .map_or(u64::MAX, |usb| usb.next_event(&self.ram)),
+            );
+            self.sync_pci_irq();
+        }
+    }
+
     fn usb_read(&mut self, port: u16, width: u8) -> Option<u32> {
         let offset = self.pci.usb_port(port, width)?;
         self.advance_usb(self.device_ticks());
+        let usb = self.usb.as_ref()?;
+        let value = usb.read(offset, width);
+        let deadline = usb.next_event(&self.ram);
+        self.lower_poll(deadline);
         self.sync_pci_irq();
-        Some(self.usb.as_ref()?.read(offset, width))
+        Some(value)
     }
 
     fn usb_write(&mut self, port: u16, width: u8, value: u32) -> bool {
@@ -2837,38 +2843,76 @@ impl HostBus {
         self.advance_usb(now);
         if let Some(usb) = self.usb.as_mut() {
             usb.write(offset, width, value, now);
+            let deadline = usb.next_event(&self.ram);
+            self.lower_poll(deadline);
         }
         self.sync_pci_irq();
-        self.set_attention();
         true
     }
 
-    /// CPU IF/shadow transitions poll the latched PIC request. Devices need
-    /// service only after a source change or their next deadline.
-    /// Keep that deadline in oscillator ticks: realtime sampling and ISA waits
-    /// can reach it without reaching the instruction polling boundary.
-    fn refresh_interrupt_attention(&mut self, step: u64) -> bool {
-        let ticks = self.clock.ticks(step);
-        let scan = self.attention || ticks >= self.next_device_tick;
-        if scan {
-            self.update_pit0_irq(ticks);
-            self.update_rtc(ticks);
-            self.acpi.update(ticks);
-            self.ide.advance(ticks);
-            self.sound.advance(ticks, &self.ram);
-            self.advance_usb(ticks);
-            self.sync_device_irqs();
-            self.next_device_tick = self.next_device_event();
+    fn next_poll_step(&self, step: u64) -> u64 {
+        self.clock.poll_step(step, self.next_poll_tick)
+    }
+
+    /// A newly programmed event may shorten a CPU batch already in flight.
+    fn lower_poll(&mut self, tick: u64) {
+        if tick <= self.next_poll_tick {
+            self.next_poll_tick = tick;
+            let due = self.next_poll_step(self.current_step);
+            if due < self.next_attention_step {
+                self.next_attention_step = due;
+                self.set_attention();
+            }
         }
-        // Early IRQ polls must not postpone the next realtime sample: a guest
-        // can execute IRET/port instructions more often than that boundary.
-        if !self.clock.is_realtime() || step >= self.next_attention_step {
-            self.next_attention_step = self.clock.poll_step(step, self.next_device_tick);
+    }
+
+    fn io_tick(&mut self, wait: u64) -> u64 {
+        if wait != 0 {
+            self.clock.io_wait(wait);
+            self.lower_poll(self.next_poll_tick);
         }
-        // If IF or the interrupt shadow blocks delivery, the CPU transition
-        // check polls the latched PIC request when the CPU becomes interruptible.
+        self.device_ticks()
+    }
+
+    fn poll_devices(&mut self, now: u64) {
+        self.update_pit0_irq(now);
+        self.update_rtc(now);
+        self.acpi.update(now);
+        self.ide.advance(now);
+        self.sound.advance(now, &self.ram);
+        self.advance_usb(now);
+        self.sync_ide_irqs();
+        self.sync_sound_irq();
+        self.sync_pci_irq();
+        self.next_poll_tick = now
+            .saturating_add(HARDWARE_POLL_TICKS)
+            .min(self.pit.next_irq_tick())
+            .min(self.rtc_next_tick)
+            .min(self.acpi.next_event_step())
+            .min(self.ide.next_event_step())
+            .min(self.sound.next_event())
+            .min(
+                self.usb
+                    .as_ref()
+                    .map_or(u64::MAX, |usb| usb.next_event(&self.ram)),
+            );
+    }
+
+    fn poll_if_due(&mut self, step: u64, halted: bool) -> bool {
         self.attention = false;
-        scan
+        if step < self.next_attention_step {
+            return false;
+        }
+        self.clock.sample();
+        let now = self.clock.ticks(step);
+        let due = now >= self.next_poll_tick;
+        if due {
+            self.poll_devices(now);
+            self.clock.observe_poll(step, halted);
+        }
+        self.next_attention_step = self.next_poll_step(step);
+        self.attention = false;
+        due
     }
 
     fn drain_ps2_effects(&mut self) {
@@ -3408,9 +3452,6 @@ impl HostBus {
         }
         self.serial_rx.extend(bytes.iter().copied());
         self.drive_irq(4, self.serial_irq_asserted());
-        if !bytes.is_empty() {
-            self.set_attention();
-        }
     }
 
     fn serial_irq_asserted(&self) -> bool {
@@ -3461,6 +3502,7 @@ impl HostBus {
                 .rtc_next_tick
                 .min(next(self.rtc_epoch_tick, TICKS_PER_SECOND));
         }
+        self.lower_poll(self.rtc_next_tick);
     }
 
     fn update_rtc(&mut self, ticks: u64) {
@@ -3477,31 +3519,46 @@ impl HostBus {
         let after = ticks.saturating_sub(self.rtc_epoch_tick) / TICKS_PER_SECOND;
         if self.cmos_status_b & 0x80 == 0 && after > before {
             self.cmos_status_c |= 0x10;
-            if self.cmos_status_c & 0x20 == 0 {
-                // Alarm patterns repeat daily. A delayed poll must not lose an
-                // alarm crossed while paused; at most one day's seconds need
-                // checking. Normal service checks exactly one second.
-                for offset in 1..=(after - before).min(86_400) {
-                    let second = (self.rtc_epoch_seconds + before + offset) % 86_400;
-                    let time = [
-                        self.rtc_encode((second % 60) as u8),
-                        self.rtc_encode((second / 60 % 60) as u8),
-                        self.rtc_encode_hour((second / 3600) as u8),
-                    ];
-                    if self
-                        .cmos_alarm
-                        .iter()
-                        .zip(time)
-                        .all(|(&alarm, value)| alarm & 0xc0 == 0xc0 || alarm == value)
-                    {
-                        self.cmos_status_c |= 0x20;
-                        break;
-                    }
-                }
+            if self.cmos_status_c & 0x20 == 0 && self.rtc_alarm_between(before, after) {
+                self.cmos_status_c |= 0x20;
             }
         }
         self.rtc_last_tick = ticks;
         self.refresh_rtc_irq(ticks);
+    }
+
+    /// Find the first daily alarm match at or after the next second. Carry
+    /// from seconds to minutes to hours, including wildcard and midnight.
+    fn rtc_alarm_between(&self, before: u64, after: u64) -> bool {
+        let start = (self.rtc_epoch_seconds % 86_400 + before % 86_400 + 1) % 86_400;
+        let mut candidate = start;
+        let mut lower = 0;
+        for (i, (unit, radix)) in [(1, 60), (60, 60), (3600, 24)].into_iter().enumerate() {
+            let raw = self.cmos_alarm[i];
+            if raw & 0xc0 == 0xc0 {
+                continue;
+            }
+            let digit = if i == 2 && self.cmos_status_b & 2 == 0 {
+                self.rtc_decode(raw & 0x7f) % 12 + if raw & 0x80 != 0 { 12 } else { 0 }
+            } else {
+                self.rtc_decode(raw)
+            };
+            let encoded = if i == 2 {
+                self.rtc_encode_hour(digit)
+            } else {
+                self.rtc_encode(digit)
+            };
+            if u64::from(digit) >= radix || encoded != raw {
+                return false;
+            }
+            let digit = u64::from(digit);
+            let current = candidate / unit % radix;
+            if digit != current {
+                candidate = (candidate / unit + (digit + radix - current) % radix) * unit + lower;
+            }
+            lower += digit * unit;
+        }
+        candidate - start < after - before
     }
 
     fn rtc_status_a(&self) -> u8 {
@@ -3527,36 +3584,28 @@ impl HostBus {
         let minute = (elapsed_minutes % 60) as u8;
         let elapsed_hours = elapsed_minutes / 60;
         let hour = (elapsed_hours % 24) as u8;
-        let mut elapsed_days = elapsed_hours / 24;
-        let weekday = ((4 + elapsed_days) % 7 + 1) as u8;
-        let mut year = 1970;
-        loop {
-            let days = if Self::rtc_is_leap_year(year) {
-                366
-            } else {
-                365
-            };
-            if elapsed_days < days {
-                break;
-            }
-            elapsed_days -= days;
-            year += 1;
-        }
-        let mut month = 1u8;
-        loop {
-            let days = Self::rtc_days_in_month(year, month);
-            if elapsed_days < u64::from(days) {
-                break;
-            }
-            elapsed_days -= u64::from(days);
-            month += 1;
-        }
+        let days = elapsed_hours / 24;
+        let weekday = ((4 + days) % 7 + 1) as u8;
+        // March-based Gregorian eras split the leap day off the first 11 months.
+        let z = days + 719_468;
+        let day_of_era = z % 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let march_month = (5 * day_of_year + 2) / 153;
+        let day = (day_of_year - (153 * march_month + 2) / 5 + 1) as u8;
+        let month = if march_month < 10 {
+            march_month + 3
+        } else {
+            march_month - 9
+        } as u8;
+        let year = (z / 146_097 * 400 + year_of_era + u64::from(month <= 2)) as u32;
         RtcCalendar {
             second,
             minute,
             hour,
             weekday,
-            day: elapsed_days as u8 + 1,
+            day,
             month,
             year,
         }
@@ -3572,18 +3621,13 @@ impl HostBus {
             && time.minute < 60
             && time.second < 60
         {
-            let mut days = 0u64;
-            for year in 1970..time.year {
-                days += if Self::rtc_is_leap_year(year) {
-                    366
-                } else {
-                    365
-                };
-            }
-            for month in 1..time.month {
-                days += u64::from(Self::rtc_days_in_month(time.year, month));
-            }
-            days += u64::from(time.day - 1);
+            let y = u64::from(time.year) - u64::from(time.month <= 2);
+            let m = u64::from(time.month);
+            let m = if m > 2 { m - 3 } else { m + 9 };
+            let days =
+                y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + u64::from(time.day)
+                    - 1
+                    - 719_468;
             self.rtc_epoch_seconds =
                 ((days * 24 + u64::from(time.hour)) * 60 + u64::from(time.minute)) * 60
                     + u64::from(time.second);
@@ -3655,7 +3699,6 @@ impl HostBus {
                 let value = self.cmos_status_c;
                 self.cmos_status_c = 0;
                 self.refresh_rtc_irq(self.device_ticks());
-                self.set_attention();
                 value
             }
             CMOS_REG_D => 0x80,
@@ -3732,7 +3775,6 @@ impl HostBus {
             _ => {}
         }
         self.refresh_rtc_irq(ticks);
-        self.set_attention();
     }
 
     fn serial_read(&mut self, port: u16) -> u8 {
@@ -3765,9 +3807,6 @@ impl HostBus {
             _ => 0,
         };
         self.drive_irq(4, self.serial_irq_asserted());
-        if matches!(offset, 0 | 1 | 2 | 4 | 6) {
-            self.set_attention();
-        }
         value
     }
 
@@ -3825,7 +3864,6 @@ impl HostBus {
             _ => {}
         }
         self.drive_irq(4, self.serial_irq_asserted());
-        self.set_attention();
     }
 
     fn serial_iir(&mut self) -> u8 {
@@ -3882,7 +3920,8 @@ impl Bus for HostBus {
         // REP port transfers. Ordinary VGA, PCI address and debug ports do not
         // observe time. USB/sound advance themselves in their port handlers.
         if ide
-            || matches!(port, 0x40..=0x43 | 0x61 | 0x71 | 0x3ba | 0x3da | 0xcfc..=0xcff)
+            || matches!(port, 0x40..=0x43 | 0x61 | 0x71 | 0x3ba | 0x3da)
+            || ((0xcfc..=0xcff).contains(&port) && self.pci.usb_clock_config_selected())
             || Sound::contains(port)
             || self.acpi.contains_pm_ports(port, 1)
             || self.pci.usb_port(port, 1).is_some()
@@ -3890,8 +3929,12 @@ impl Bus for HostBus {
             self.sample_device_clock(instruction_count);
         }
         if ide {
-            self.ide.advance(self.device_ticks());
-            self.sync_ide_irqs();
+            let now = self.device_ticks();
+            let completing = now >= self.ide.next_event_step();
+            self.ide.advance(now);
+            if completing {
+                self.sync_ide_irqs();
+            }
         }
     }
 
@@ -4472,12 +4515,7 @@ impl Bus for HostBus {
         self.jit_backing_write(dst_index, len as usize);
         let handled = self.ide.read_to_slice(port, &mut self.ram[dst_index..end]);
         self.sync_ide_irqs();
-        if handled {
-            self.set_attention();
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(handled)
     }
 
     fn classify_phys(&self, addr: PhysAddr, len: u32) -> PhysRegionKind {
@@ -4645,11 +4683,13 @@ impl Bus for HostBus {
             return Ok(value as u8);
         }
         if Sound::contains(port) {
-            self.clock.io_wait(Sound::io_wait_ticks(port));
-            self.sound.advance(self.device_ticks(), &self.ram);
+            let now = self.io_tick(Sound::io_wait_ticks(port));
+            if let Some(value) = self.sound.fm_read_at(port, now) {
+                return Ok(value);
+            }
+            self.sound.advance(now, &self.ram);
             let value = self.sound.read(port);
             self.sync_sound_irq();
-            self.set_attention();
             return Ok(value);
         }
         if let Some(offset) = self.pci.net_port(port)
@@ -4666,7 +4706,6 @@ impl Bus for HostBus {
             && let Some(value) = self.ide.read_u8(port)
         {
             self.sync_ide_irqs();
-            self.set_attention();
             return Ok(value);
         }
         // No floppy controller, as in upstream tiny386. Windows 98 SE HSFLOP.PDR
@@ -4677,10 +4716,7 @@ impl Bus for HostBus {
         }
         match port {
             0xf0..=0xff | 0x480..=0x48f => Ok(0),
-            0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1 => {
-                self.set_attention();
-                Ok(self.pic.read(port))
-            }
+            0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1 => Ok(self.pic.read(port)),
             0x40..=0x43 => {
                 self.update_pit0_irq(self.device_ticks());
                 Ok(self.pit.read((port - 0x40) as u8))
@@ -4738,7 +4774,6 @@ impl Bus for HostBus {
             && let Some(value) = self.ide.read_u16(port)
         {
             self.sync_ide_irqs();
-            self.set_attention();
             return Ok(value);
         }
         match port {
@@ -4779,7 +4814,6 @@ impl Bus for HostBus {
             && let Some(value) = self.ide.read_u32(port)
         {
             self.sync_ide_irqs();
-            self.set_attention();
             return Ok(value);
         }
         match port {
@@ -4805,11 +4839,11 @@ impl Bus for HostBus {
             return Ok(());
         }
         if Sound::contains(port) {
-            self.clock.io_wait(Sound::io_wait_ticks(port));
-            self.sound.advance(self.device_ticks(), &self.ram);
+            let now = self.io_tick(Sound::io_wait_ticks(port));
+            self.sound.advance(now, &self.ram);
             self.sound.write(port, value);
+            self.lower_poll(self.sound.next_event());
             self.sync_sound_irq();
-            self.set_attention();
             return Ok(());
         }
         if let Some(offset) = self.pci.net_port(port)
@@ -4821,13 +4855,17 @@ impl Bus for HostBus {
             self.sync_pci_irq();
             return Ok(());
         }
-        self.set_attention();
         if self.acpi.write(port, value, self.device_ticks()) {
+            self.lower_poll(self.acpi.next_event_step());
             self.drive_irq(9, self.acpi.irq());
+            if self.acpi.powered_off {
+                self.set_attention();
+            }
             return Ok(());
         }
         if self.pci.ide_port_enabled(port) && self.ide.write_u8(port, value) {
             self.sync_ide_irqs();
+            self.lower_poll(self.ide.next_event_step());
             return Ok(());
         }
         if self.ide_bus_master_write_u8(port, value) {
@@ -4837,12 +4875,16 @@ impl Bus for HostBus {
             0xf0..=0xff | 0x480..=0x48f => Ok(()),
             0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1 => {
                 self.pic.write(port, value);
+                if self.pic.pending_irq().is_some() {
+                    self.set_attention();
+                }
                 Ok(())
             }
             0x40..=0x43 => {
                 self.update_pit0_irq(self.device_ticks());
                 self.pit.write((port - 0x40) as u8, value);
                 self.drive_irq(0, self.pit.irq_level());
+                self.lower_poll(self.pit.next_irq_tick());
                 Ok(())
             }
             0x3f8..=0x3ff => {
@@ -4886,17 +4928,7 @@ impl Bus for HostBus {
                 Ok(())
             }
             0xcfc..=0xcff => {
-                self.advance_usb(self.device_ticks());
-                if self.pci.write_data_u8((port - 0xcfc) as u8, value) {
-                    self.physical_mapping_changed();
-                }
-                self.vga.set_memory_decode(
-                    self.pci.vga_lfb_base(),
-                    self.pci.vga_mem_enabled(),
-                    self.firmware_mode,
-                );
-                self.advance_usb(self.device_ticks());
-                self.sync_pci_irq();
+                self.write_pci_config(|pci| pci.write_data_u8((port - 0xcfc) as u8, value));
                 Ok(())
             }
             0x511 => {
@@ -4910,6 +4942,7 @@ impl Bus for HostBus {
                 self.port92 = value & !0x01;
                 if (value & 0x01) != 0 {
                     self.reset_requested = true;
+                    self.set_attention();
                 }
                 Ok(())
             }
@@ -4938,9 +4971,9 @@ impl Bus for HostBus {
             self.sync_pci_irq();
             return Ok(());
         }
-        self.set_attention();
         if self.pci.ide_port_enabled(port) && self.ide.write_u16(port, value) {
             self.sync_ide_irqs();
+            self.lower_poll(self.ide.next_event_step());
             return Ok(());
         }
         match port {
@@ -4952,17 +4985,7 @@ impl Bus for HostBus {
                 Ok(())
             }
             0xcfc | 0xcfe => {
-                self.advance_usb(self.device_ticks());
-                if self.pci.write_data_u16((port - 0xcfc) as u8, value) {
-                    self.physical_mapping_changed();
-                }
-                self.vga.set_memory_decode(
-                    self.pci.vga_lfb_base(),
-                    self.pci.vga_mem_enabled(),
-                    self.firmware_mode,
-                );
-                self.advance_usb(self.device_ticks());
-                self.sync_pci_irq();
+                self.write_pci_config(|pci| pci.write_data_u16((port - 0xcfc) as u8, value));
                 Ok(())
             }
             0x510 => {
@@ -4997,9 +5020,9 @@ impl Bus for HostBus {
             self.sync_pci_irq();
             return Ok(());
         }
-        self.set_attention();
         if self.pci.ide_port_enabled(port) && self.ide.write_u32(port, value) {
             self.sync_ide_irqs();
+            self.lower_poll(self.ide.next_event_step());
             return Ok(());
         }
         match port {
@@ -5008,17 +5031,7 @@ impl Bus for HostBus {
                 Ok(())
             }
             0xcfc => {
-                self.advance_usb(self.device_ticks());
-                if self.pci.write_data_u32(value) {
-                    self.physical_mapping_changed();
-                }
-                self.vga.set_memory_decode(
-                    self.pci.vga_lfb_base(),
-                    self.pci.vga_mem_enabled(),
-                    self.firmware_mode,
-                );
-                self.advance_usb(self.device_ticks());
-                self.sync_pci_irq();
+                self.write_pci_config(|pci| pci.write_data_u32(value));
                 Ok(())
             }
             _ if self.acpi.contains_pm_ports(port, 4) || self.ide_bus_master_contains(port, 4) => {
@@ -14040,11 +14053,12 @@ mod host_bus_tests {
         bus.io_write_u8(0x40, 0).unwrap();
         bus.io_write_u8(0x40, 0).unwrap();
         let due = 65_537 * PIT_OSCILLATOR_DIVISOR; // includes the load clock
-        bus.refresh_interrupt_attention(0);
+        bus.poll_if_due(0, false);
 
         assert!(!bus.interrupt_attention_due(1));
-        assert!(!bus.interrupt_attention_due(due - 1));
-        assert!(bus.interrupt_attention_due(due));
+        assert_eq!(bus.next_poll_step(0), HARDWARE_POLL_TICKS.min(due));
+        assert!(!bus.interrupt_attention_due(HARDWARE_POLL_TICKS - 1));
+        assert!(bus.interrupt_attention_due(HARDWARE_POLL_TICKS));
     }
 
     #[test]
@@ -14052,7 +14066,9 @@ mod host_bus_tests {
         let mut bus = HostBus::new(0x4000);
         let mut cpu = Cpu::new();
         cpu.set_tsc(0x1234);
-        bus.next_attention_step = 100;
+        bus.io_write_u8(0x43, 0x10).unwrap();
+        bus.io_write_u8(0x40, 20).unwrap();
+        bus.poll_if_due(0, false);
         let mut step = 10;
         let mut ran = 10;
 
@@ -14134,13 +14150,37 @@ mod host_bus_tests {
     }
 
     #[test]
+    fn busy_guest_receives_one_thousand_pit_irqs_per_second() {
+        let mut m = Machine::new(0x10000);
+        m.cpu.eip = 0x1000;
+        m.cpu.regs[4] = 0x8000;
+        m.cpu.idtr.limit = 0x3ff;
+        m.cpu.eflags |= EFLAGS_IF;
+        m.bus.ram[0x1000..0x1002].copy_from_slice(&[0xeb, 0xfe]);
+        m.bus.ram[0x80..0x84].copy_from_slice(&[0, 0x30, 0, 0]);
+        // INC BX; MOV AL,20h; OUT 20h,AL; IRET.
+        m.bus.ram[0x3000..0x3006].copy_from_slice(&[0x43, 0xb0, 0x20, 0xe6, 0x20, 0xcf]);
+        m.bus.io_write_u8(0x21, 0xfe).unwrap();
+        m.bus.io_write_u8(0x43, 0x34).unwrap(); // channel 0, periodic, divisor 1193
+        for value in 1193_u16.to_le_bytes() {
+            m.bus.io_write_u8(0x40, value).unwrap();
+        }
+        if m.bus.pic.pending_irq() == Some(0) {
+            m.bus.pic.acknowledge(); // programming can raise OUT before the first clock
+            m.bus.io_write_u8(0x20, 0x20).unwrap();
+        }
+        m.run_steps(TICKS_PER_SECOND).unwrap();
+        assert_eq!(m.cpu.regs[3], 1000);
+    }
+
+    #[test]
     fn pit_irq_latches_until_interrupts_are_enabled() {
         let mut bus = HostBus::new_firmware(2 * 1024 * 1024).unwrap();
         let mut cpu = Cpu::new();
         bus.io_write_u8(0x21, 0xfe).unwrap();
         bus.io_write_u8(0x43, 0x10).unwrap(); // mode 0, LSB-only
         bus.io_write_u8(0x40, 3).unwrap();
-        bus.refresh_interrupt_attention(4 * PIT_OSCILLATOR_DIVISOR);
+        bus.poll_if_due(4 * PIT_OSCILLATOR_DIVISOR, false);
 
         assert_eq!(bus.pic.pending_irq(), Some(0));
         assert!(!bus.attention);
@@ -14267,7 +14307,7 @@ mod host_bus_tests {
                         bus.pic.pulse(0);
                         // The PIC is already latched; no bus attention is needed
                         // to find it when the shadow expires.
-                        bus.refresh_interrupt_attention(0);
+                        bus.poll_if_due(0, false);
                         let mut m = Machine::from_parts(cpu, bus, trace, perf);
                         assert_eq!(m.run_steps(1).unwrap().ran, 1);
                         assert!(m.cpu.interrupt_shadow());
@@ -14394,7 +14434,7 @@ mod host_bus_tests {
         bus.io_write_u8(0x21, 0xfe).unwrap();
         bus.io_write_u8(0x43, 0x10).unwrap();
         bus.io_write_u8(0x40, 3).unwrap();
-        bus.refresh_interrupt_attention(0);
+        bus.poll_if_due(0, false);
         let start = bus.next_attention_step - 1;
         assert!(bus.batch_interrupts_quiet());
         cpu.set_tsc(start);
@@ -14553,12 +14593,12 @@ mod host_bus_tests {
                         bus.io_write_u8(0x21, 0xfe).unwrap();
                         let start = if timing == 0 {
                             bus.pic.pulse(0);
-                            bus.refresh_interrupt_attention(0);
+                            bus.poll_if_due(0, false);
                             0
                         } else {
                             bus.io_write_u8(0x43, 0x10).unwrap();
                             bus.io_write_u8(0x40, 3).unwrap();
-                            bus.refresh_interrupt_attention(0);
+                            bus.poll_if_due(0, false);
                             assert!(bus.batch_interrupts_quiet());
                             bus.next_attention_step - u64::from(timing == 2)
                         };
@@ -14703,7 +14743,7 @@ mod host_bus_tests {
             poll_pending_external_irq(0, &m.cpu, &mut m.bus, &mut perf),
             None
         );
-        assert_eq!(m.bus.next_attention_step, 56);
+        assert_eq!(m.bus.next_poll_step(0), 56);
         m.cpu.halted = true;
         assert!(m.advance_halted(55));
         assert_eq!(m.bus.clock.ticks(m.step), 335);
@@ -14736,28 +14776,20 @@ mod host_bus_tests {
             None
         );
 
-        // An early IF transition neither raises an IRQ nor advances devices.
+        // HLT wakes on the reprogrammed PIT even inside a running poll interval.
+        cpu.halted = true;
         assert_eq!(
             poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
             None
         );
         assert_eq!(perf.full_device_scans, 1);
         bus.clock.io_wait(2 * PIT_OSCILLATOR_DIVISOR);
-        assert_eq!(
-            poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
-            None
-        );
         let original_due = 19 * PIT_OSCILLATOR_DIVISOR;
-        assert_eq!(bus.next_attention_step, original_due);
-
-        // Reprogramming must replace the cached deadline even before it is due.
+        assert_eq!(bus.next_poll_step(1), original_due);
+        bus.begin_io_instruction(1, 0x40);
         bus.io_write_u8(0x40, 3).unwrap();
-        assert_eq!(
-            poll_pending_external_irq(1, &cpu, &mut bus, &mut perf),
-            None
-        );
-        let due = 4 * PIT_OSCILLATOR_DIVISOR; // PIT load is on the next clock
-        assert!(due < original_due);
+        let due = 4 * PIT_OSCILLATOR_DIVISOR;
+        assert_eq!(bus.next_poll_step(1), due);
         assert_eq!(
             poll_pending_external_irq(due - 1, &cpu, &mut bus, &mut perf),
             None
@@ -14766,7 +14798,79 @@ mod host_bus_tests {
             poll_pending_external_irq(due, &cpu, &mut bus, &mut perf),
             Some(0)
         );
-        assert_eq!(perf.full_device_scans, 3);
+        assert_eq!(perf.full_device_scans, 2);
+    }
+
+    #[test]
+    fn running_io_does_not_poll_devices_and_unmask_delivers_latched_irq() {
+        let mut bus = HostBus::new_firmware(2 * 1024 * 1024).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.eflags |= EFLAGS_IF;
+        let mut perf = PerfCounters::default();
+        poll_pending_external_irq(0, &cpu, &mut bus, &mut perf);
+        for step in 1..500 {
+            for port in [0x21, 0xa1, 0x1f7, 0x3f6, 0x3da] {
+                bus.begin_io_instruction(step, port);
+                bus.io_read_u8(port).unwrap();
+            }
+            bus.io_write_u8(0x3c4, 2).unwrap();
+            assert!(!bus.interrupt_attention_due(step));
+        }
+        assert_eq!(perf.full_device_scans, 1);
+        bus.io_write_u8(0x21, 0xff).unwrap();
+        bus.drive_irq(4, true);
+        assert_eq!(
+            poll_pending_external_irq(500, &cpu, &mut bus, &mut perf),
+            None
+        );
+        bus.io_write_u8(0x21, 0xef).unwrap();
+        assert!(bus.interrupt_attention_due(501));
+        assert_eq!(
+            poll_pending_external_irq(501, &cpu, &mut bus, &mut perf),
+            Some(4)
+        );
+        assert_eq!(perf.full_device_scans, 1);
+        poll_pending_external_irq(HARDWARE_POLL_TICKS, &cpu, &mut bus, &mut perf);
+        assert_eq!(perf.full_device_scans, 2);
+    }
+
+    #[test]
+    fn pio_write_deadline_works_with_or_without_a_status_read() {
+        for read_status in [false, true] {
+            let mut bus = HostBus::new_firmware(2 * 1024 * 1024).unwrap();
+            bus.attach_hdd(vec![0; 1024], true);
+            bus.poll_if_due(0, false);
+            for (port, value) in [
+                (0x1f2, 1),
+                (0x1f3, 0),
+                (0x1f4, 0),
+                (0x1f5, 0),
+                (0x1f6, 0xe0),
+                (0x1f7, 0x30),
+            ] {
+                bus.begin_io_instruction(1, port);
+                bus.io_write_u8(port, value).unwrap();
+            }
+            bus.begin_io_instruction(2, 0x1f0);
+            for _ in 0..256 {
+                bus.io_write_u16(0x1f0, 0x1234).unwrap();
+            }
+            let due = bus.ide.next_event_step();
+            assert!(due > 2 && due < HARDWARE_POLL_TICKS);
+            assert_eq!(bus.next_attention_step, due);
+            bus.begin_io_instruction(due - 1, 0x3f6);
+            assert_ne!(bus.io_read_u8(0x3f6).unwrap() & 0x80, 0);
+            if read_status {
+                bus.begin_io_instruction(due, 0x3f6);
+                assert_eq!(bus.io_read_u8(0x3f6).unwrap() & 0x80, 0);
+            } else {
+                assert!(bus.poll_if_due(due, false));
+            }
+            assert!(bus.ide.irq_asserted(IdeIrq::Primary));
+            bus.begin_io_instruction(due, 0x1f7);
+            assert_eq!(bus.io_read_u8(0x1f7).unwrap() & 0x80, 0);
+            assert!(!bus.ide.irq_asserted(IdeIrq::Primary));
+        }
     }
 
     #[cfg(feature = "host")]
@@ -14784,7 +14888,7 @@ mod host_bus_tests {
             assert_eq!(bus.next_attention_step, deadline);
         }
         poll_pending_external_irq(deadline, &cpu, &mut bus, &mut perf);
-        assert_eq!(bus.next_attention_step, 2 * deadline);
+        assert!(bus.next_attention_step > deadline);
     }
 
     #[test]
@@ -14947,6 +15051,25 @@ mod host_bus_tests {
     }
 
     #[test]
+    fn rtc_alarm_carries_and_invalid_digits_across_midnight() {
+        let mut bus = HostBus::new(0x4000);
+        bus.rtc_epoch_seconds = 0;
+        // 12-hour BCD. Check midnight and noon, including a masked field.
+        for (alarm, before, after, matched) in [
+            ([0, 0, 0x12], 86_399, 86_400, true),
+            ([0, 0, 0x92], 43_199, 43_200, true),
+            ([0x15, 0xc0, 0x12], 86_396, 86_414, false),
+            ([0x15, 0xc0, 0x12], 86_396, 86_415, true),
+            ([0x15, 0x02, 0xc0], 3_719, 3_736, true),
+            ([0x6a, 0xc0, 0xc0], 0, 172_800, false),
+        ] {
+            bus.cmos_status_b = 0;
+            bus.cmos_alarm = alarm;
+            assert_eq!(bus.rtc_alarm_between(before, after), matched);
+        }
+    }
+
+    #[test]
     fn rtc_alarm_and_update_survive_delayed_service_and_rate_zero() {
         let mut bus = HostBus::new_firmware(2 << 20).unwrap();
         let write = |bus: &mut HostBus, index, value| {
@@ -14958,7 +15081,7 @@ mod host_bus_tests {
         write(&mut bus, 3, 0);
         write(&mut bus, 5, 0);
         write(&mut bus, CMOS_REG_B, 0x32); // AIE, UIE, BCD, 24h
-        assert_eq!(bus.next_device_event(), TICKS_PER_SECOND);
+        assert_eq!(bus.rtc_next_tick, TICKS_PER_SECOND);
         // A host pause crosses the alarm. It must still be latched on resume.
         bus.begin_io_instruction(3 * TICKS_PER_SECOND, 0x71);
         bus.cmos_index = CMOS_REG_C;
@@ -15022,17 +15145,16 @@ mod host_bus_tests {
     }
 
     #[test]
-    fn serial_input_and_io_writes_raise_attention() {
+    fn serial_input_requests_attention_when_the_pic_pin_changes() {
         let mut bus = HostBus::new_firmware(2 * 1024 * 1024).unwrap();
-        bus.refresh_interrupt_attention(0);
-        assert!(!bus.attention);
-
+        bus.poll_if_due(0, false);
+        bus.io_write_u8(0x3fc, 8).unwrap(); // OUT2 enables the IRQ pin
+        bus.io_write_u8(0x3f9, 1).unwrap(); // RX interrupt
         bus.queue_serial_input(b"x");
         assert!(bus.attention);
-
-        bus.refresh_interrupt_attention(0);
-        bus.attention = false;
-        bus.io_write_u8(0x21, 0xfe).unwrap();
+        bus.poll_if_due(0, false);
+        assert!(!bus.attention);
+        assert_eq!(bus.io_read_u8(0x3f8).unwrap(), b'x');
         assert!(bus.attention);
     }
 

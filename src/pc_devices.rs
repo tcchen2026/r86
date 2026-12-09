@@ -458,6 +458,11 @@ impl PciConfig {
         (base != 0 && offset + u32::from(width) <= 32).then_some(offset as u8)
     }
 
+    pub fn usb_clock_config_selected(&self) -> bool {
+        // PIIX3 function 2, PCI command or PIRQD gate.
+        self.usb_present && matches!(self.addr & 0x80ff_fffc, 0x8000_0a04 | 0x8000_0ac0)
+    }
+
     pub fn usb_bus_master(&self) -> bool {
         self.usb_command & 4 != 0
     }

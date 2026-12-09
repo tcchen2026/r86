@@ -71,11 +71,40 @@ fn sound_adlib_poll_delays_use_the_machine_clock() {
     // ISA waits also advance the PIT/DMA scheduler, without inventing retired
     // CPU instructions or pacing the guest with the host audio queue.
     assert_eq!(m.step_count(), 0);
-    m.bus.refresh_interrupt_attention(0);
-    assert_eq!(
-        m.bus.next_attention_step,
-        m.bus
-            .next_device_event()
-            .saturating_sub(m.bus.device_ticks())
-    );
+    m.bus.poll_if_due(0, false);
+    assert_eq!(m.bus.next_attention_step, HARDWARE_POLL_TICKS);
+}
+
+#[test]
+fn busy_guest_observes_each_short_auto_init_dma_interrupt() {
+    let mut m = Machine::new(0x10000);
+    m.cpu.eip = 0x1000;
+    m.bus.ram[0x1000..0x1002].copy_from_slice(&[0xeb, 0xfe]);
+    m.bus.poll_if_due(0, false);
+    // Channel 1, auto-init, four bytes in RAM. The SB block is two bytes.
+    for (port, value) in [
+        (0xd4, 0),
+        (0xa, 5),
+        (0xc, 0),
+        (0xb, 0x59),
+        (2, 0),
+        (2, 0),
+        (3, 3),
+        (3, 0),
+        (0x83, 0),
+        (0xa, 1),
+    ] {
+        m.bus.io_write_u8(port, value).unwrap();
+    }
+    for value in [0x40, 131, 0x48, 1, 0, 0x1c] {
+        m.bus.io_write_u8(0x22c, value).unwrap();
+    }
+    for block in 1..=4 {
+        let due = (block * 2 * TICKS_PER_SECOND).div_ceil(8000);
+        m.run_steps(due - m.step_count()).unwrap();
+        assert!(!m.bus.pic.line(5));
+        m.run_steps(1).unwrap();
+        assert!(m.bus.pic.line(5), "block {block} at {due}");
+        m.bus.io_read_u8(0x22e).unwrap();
+    }
 }

@@ -399,3 +399,23 @@ fn sound_opl2_native_pcm_matches_pinned_ymfm() {
     }
     assert_eq!(hash, 0x2f5c58faefe37adc);
 }
+
+#[test]
+fn silent_queue_keeps_order_and_drops_oldest_frames() {
+    let mut sound = Sound::default();
+    sound.enable(0);
+    sound.mixer.gain = [32768; 2];
+    sound.mixer.pcm = [10, -11];
+    sound.mixer.render(tick(5, SAMPLE_RATE.into()));
+    sound.mixer.pcm = [0; 2];
+    sound
+        .mixer
+        .render(tick(QUEUE_FRAMES as u64 + 2, SAMPLE_RATE.into()));
+    assert_eq!(sound.dropped_frames(), 2);
+    assert_eq!(sound.mixer.queue.len(), 3);
+    let mut out = Vec::new();
+    sound.drain(&mut out);
+    assert_eq!(out.len(), QUEUE_FRAMES * 2);
+    assert_eq!(&out[..6], &[10, -11, 10, -11, 10, -11]);
+    assert!(out[6..].iter().all(|&v| v == 0));
+}

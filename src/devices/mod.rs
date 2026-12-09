@@ -8,6 +8,7 @@ pub(crate) mod pit;
 pub(crate) mod sb16;
 // Common PC device-clock units; the machine selects wall time or instruction time.
 pub(crate) const TICKS_PER_SECOND: u64 = 16 * 1_193_182;
+pub(crate) const HARDWARE_POLL_TICKS: u64 = TICKS_PER_SECOND.div_ceil(120);
 pub mod ps2;
 pub mod usb;
 pub mod vga;

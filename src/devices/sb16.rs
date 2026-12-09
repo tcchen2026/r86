@@ -148,17 +148,26 @@ impl Sb16 {
         }
         self.last_tick = now;
         let due = now.saturating_sub(p.epoch) * u64::from(p.rate) / TICKS_PER_SECOND;
+        // DSP 80h is a one-shot silent interval. Its only remaining event is IRQ8-bit.
+        if p.silence {
+            if due >= p.units + u64::from(p.remaining) {
+                self.irq_status |= 1;
+                self.sync_request(dma);
+            } else {
+                p.remaining -= due.saturating_sub(p.units) as u32;
+                p.units = due;
+                self.playback = Some(p);
+            }
+            return;
+        }
         let mut scratch = [0u8; 2048];
         while p.units < due {
             let width = if p.wide { 2 } else { 1 };
             let wanted = (due - p.units)
                 .min(u64::from(p.remaining))
                 .min((scratch.len() / width) as u64) as usize;
-            let count = if p.silence {
-                wanted
-            } else {
-                dma.read_memory(channel.unwrap(), ram, &mut scratch[..wanted * width]) / width
-            };
+            let count =
+                dma.read_memory(channel.unwrap(), ram, &mut scratch[..wanted * width]) / width;
             if count == 0 {
                 // DREQ was not served: do not accumulate catch-up transfers.
                 p.epoch = now;
@@ -167,22 +176,20 @@ impl Sb16 {
             }
             for i in 0..count {
                 p.units += 1;
-                if !p.silence {
-                    let value = if p.wide {
-                        let raw = u16::from_le_bytes([scratch[2 * i], scratch[2 * i + 1]]);
-                        (raw ^ if p.signed { 0 } else { 0x8000 }) as i16
-                    } else {
-                        i16::from((scratch[i] ^ if p.signed { 0 } else { 0x80 }) as i8) << 8
-                    };
-                    if !p.stereo {
-                        self.dac = [value; 2];
-                        sample(p.tick(p.units), self.dac);
-                    } else if let Some(left) = p.left.take() {
-                        self.dac = [left, value];
-                        sample(p.tick(p.units), self.dac);
-                    } else {
-                        p.left = Some(value);
-                    }
+                let value = if p.wide {
+                    let raw = u16::from_le_bytes([scratch[2 * i], scratch[2 * i + 1]]);
+                    (raw ^ if p.signed { 0 } else { 0x8000 }) as i16
+                } else {
+                    i16::from((scratch[i] ^ if p.signed { 0 } else { 0x80 }) as i8) << 8
+                };
+                if !p.stereo {
+                    self.dac = [value; 2];
+                    sample(p.tick(p.units), self.dac);
+                } else if let Some(left) = p.left.take() {
+                    self.dac = [left, value];
+                    sample(p.tick(p.units), self.dac);
+                } else {
+                    p.left = Some(value);
                 }
             }
             p.remaining -= count as u32;

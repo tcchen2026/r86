@@ -5,12 +5,7 @@
 //! Both use the same oscillator units so devices have only one implementation.
 //! Slow ISA accesses add wait ticks to this clock, including deterministic mode.
 
-pub(super) use crate::devices::TICKS_PER_SECOND;
-#[cfg(any(
-    feature = "host",
-    all(feature = "web-frontend", target_arch = "wasm32")
-))]
-const POLL_INSTRUCTIONS: u64 = 8192;
+pub(super) use crate::devices::{HARDWARE_POLL_TICKS, TICKS_PER_SECOND};
 
 #[derive(Debug, Default)]
 pub(super) struct Clock {
@@ -36,6 +31,8 @@ struct Realtime {
     origin: f64,
     ticks: u64,
     tsc_offset: u64,
+    last_poll: Option<(u64, u64)>,
+    steps_per_poll: u64,
 }
 
 #[cfg(any(
@@ -92,6 +89,8 @@ impl Clock {
                 origin: crate::browser::now_ms(),
                 ticks: 0,
                 tsc_offset: 0,
+                last_poll: None,
+                steps_per_poll: 32_768,
             }),
         }
     }
@@ -155,22 +154,54 @@ impl Clock {
         instruction_step.saturating_add(self.io_ticks)
     }
 
+    /// Estimate the next running CPU budget from work observed over a poll period.
+    /// Discard a period containing a halt or host pause.
+    pub fn observe_poll(&mut self, step: u64, halted: bool) {
+        #[cfg(any(
+            feature = "host",
+            all(feature = "web-frontend", target_arch = "wasm32")
+        ))]
+        if let Some(c) = &mut self.realtime {
+            if halted {
+                c.last_poll = None;
+            } else {
+                let (previous_step, previous_tick) = *c.last_poll.get_or_insert((step, c.ticks));
+                let elapsed = c.ticks.saturating_sub(previous_tick);
+                if elapsed >= HARDWARE_POLL_TICKS / 2 {
+                    if elapsed <= HARDWARE_POLL_TICKS * 4 {
+                        c.steps_per_poll = (step
+                            .saturating_sub(previous_step)
+                            .saturating_mul(HARDWARE_POLL_TICKS)
+                            / elapsed)
+                            .clamp(1, 1 << 22);
+                    }
+                    c.last_poll = Some((step, c.ticks));
+                }
+            }
+        }
+        let _ = (step, halted);
+    }
+
     pub fn poll_step(&self, instruction_step: u64, device_deadline: u64) -> u64 {
         #[cfg(any(
             feature = "host",
             all(feature = "web-frontend", target_arch = "wasm32")
         ))]
-        if self.realtime.is_some() {
-            return instruction_step.saturating_add(POLL_INSTRUCTIONS);
+        if let Some(c) = &self.realtime {
+            let remaining = device_deadline
+                .saturating_sub(c.ticks)
+                .min(HARDWARE_POLL_TICKS);
+            let steps = (remaining * c.steps_per_poll).div_ceil(HARDWARE_POLL_TICKS);
+            return instruction_step.saturating_add(steps.max(1));
+        }
+        if device_deadline == u64::MAX {
+            return u64::MAX;
         }
         let due = device_deadline.saturating_sub(self.io_ticks);
         #[cfg(feature = "clock-rate")]
         if let Some((rate, from)) = self.rate
             && due > from
         {
-            if device_deadline == u64::MAX {
-                return u64::MAX;
-            }
             // The first instruction boundary at or after the device tick.
             return from
                 .saturating_add((due - from).div_ceil(u64::from(rate.get())))

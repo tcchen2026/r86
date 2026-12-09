@@ -29,7 +29,7 @@
 // Source commit: bb779689554ca5e69e0ac0bb56f90c41c64a80bb (MIT).
 
 use super::tablet::{IN, OUT, Reply, SETUP, Tablet};
-use crate::devices::TICKS_PER_SECOND;
+use crate::devices::{HARDWARE_POLL_TICKS, TICKS_PER_SECOND};
 use alloc::vec::Vec;
 
 const RUN: u16 = 1;
@@ -57,6 +57,7 @@ const USB_HZ: u64 = 12_000_000;
 struct IdleFrame {
     head: u32,
     words: Vec<(u32, u32)>,
+    waits_for_report: bool,
 }
 
 pub(crate) struct Uhci {
@@ -126,13 +127,46 @@ impl Uhci {
             || (self.status & RESUME != 0 && self.interrupt & 2 != 0)
             || (self.interrupt_reason & ((self.interrupt >> 2) as u8) != 0)
     }
-    pub fn next_event(&self) -> u64 {
-        if self.bus_master {
-            self.next_frame
+    pub fn next_event(&self, ram: &[u8]) -> u64 {
+        if !self.bus_master || !self.running() {
+            return u64::MAX;
+        }
+        let report = self.tablet.next_report_tick();
+        if report.is_some_and(|tick| tick <= self.next_frame) {
+            return self.next_frame;
+        }
+        // At the fastest allowed SOF, at most nine frames can precede the
+        // next housekeeping poll. An unknown or edited head needs a real walk.
+        const FRAMES: u64 = HARDWARE_POLL_TICKS.div_ceil(11936 * TICKS_PER_SECOND / USB_HZ);
+        let idle = self.idle_prefix(ram, FRAMES, false);
+        let transfer = if idle < FRAMES {
+            self.frame_tick(idle)
         } else {
             u64::MAX
-        }
+        };
+        report.map_or(transfer, |tick| {
+            transfer.min(self.frame_tick(self.frames_through(tick - 1)))
+        })
     }
+
+    fn period(&self) -> u64 {
+        (11936 + u64::from(self.sof)) * TICKS_PER_SECOND
+    }
+
+    pub(super) fn frame_tick(&self, count: u64) -> u64 {
+        let clocks = u128::from(count) * u128::from(self.period()) + u128::from(self.fraction);
+        self.next_frame
+            .saturating_add((clocks / u128::from(USB_HZ)).min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn frames_through(&self, tick: u64) -> u64 {
+        if tick < self.next_frame {
+            return 0;
+        }
+        let elapsed = (u128::from(tick - self.next_frame) + 1) * u128::from(USB_HZ);
+        ((elapsed - 1 - u128::from(self.fraction)) / u128::from(self.period()) + 1) as u64
+    }
+
     pub fn input(&mut self, x: u16, y: u16, buttons: u8, wheel: i8) {
         let changed = self.tablet.input(x, y, buttons, wheel);
         if changed && self.connected && self.tablet.remote_wakeup && self.ports[0] & ENABLED != 0 {
@@ -161,7 +195,7 @@ impl Uhci {
         }
     }
     fn schedule_frame(&mut self) {
-        let clocks = (11936 + u64::from(self.sof)) * TICKS_PER_SECOND + self.fraction;
+        let clocks = self.period() + self.fraction;
         self.next_frame = self.next_frame.saturating_add(clocks / USB_HZ);
         self.fraction = clocks % USB_HZ;
     }
@@ -302,23 +336,34 @@ impl Uhci {
         if !self.running() || self.next_frame > now {
             return;
         }
-        // Without PCI bus mastering only the SOF/frame clock runs. Batch it.
-        if !bus_master {
-            let period = (11936 + u64::from(self.sof)) * TICKS_PER_SECOND;
-            let count = ((u128::from(now - self.next_frame + 1) * u128::from(USB_HZ)
-                - 1
-                - u128::from(self.fraction))
-                / u128::from(period)
-                + 1) as u64;
-            self.frame = self.frame.wrapping_add(count as u16) & 0x7ff;
-            let clocks = u128::from(count) * u128::from(period) + u128::from(self.fraction);
-            self.next_frame = self
-                .next_frame
-                .saturating_add((clocks / u128::from(USB_HZ)) as u64);
-            self.fraction = (clocks % u128::from(USB_HZ)) as u64;
-            return;
-        }
         while self.next_frame <= now && self.running() {
+            // Guest RAM is stable within this call until an active TD writes it.
+            // Certify each distinct idle schedule once across the elapsed list.
+            let ready = self.tablet.next_report_tick();
+            let until = ready
+                .filter(|&t| t > self.next_frame)
+                .map_or(now, |t| now.min(t - 1));
+            if !bus_master || until - self.next_frame >= TICKS_PER_SECOND / 1000 {
+                let count = self.frames_through(until);
+                let skip = if bus_master {
+                    self.idle_prefix(ram, count, ready.is_some_and(|t| t <= self.next_frame))
+                } else {
+                    count
+                };
+                if skip != 0 {
+                    self.frame = self.frame.wrapping_add(skip as u16) & 0x7ff;
+                    let clocks =
+                        u128::from(skip) * u128::from(self.period()) + u128::from(self.fraction);
+                    self.next_frame = self
+                        .next_frame
+                        .saturating_add((clocks / u128::from(USB_HZ)) as u64);
+                    self.fraction = (clocks % u128::from(USB_HZ)) as u64;
+                    if self.next_frame == u64::MAX {
+                        break;
+                    }
+                    continue;
+                }
+            }
             if self.process_frame(ram, &mut notify).is_err() {
                 self.fail(HOST_ERROR);
                 break;
@@ -329,21 +374,57 @@ impl Uhci {
             }
         }
     }
+    // A full UHCI frame list repeats after 1024 entries, even after a long pause.
+    // Stop before an unknown head, changed witness, input deadline or invalid DMA.
+    fn idle_prefix(&self, ram: &[u8], count: u64, report_ready: bool) -> u64 {
+        let mut checked = 0u32;
+        let mut last = None;
+        for i in 0..count.min(1024) {
+            let frame = (u32::from(self.frame) + i as u32) & 1023;
+            let Ok(head) = read32(ram, self.base + frame * 4) else {
+                return i;
+            };
+            if head & 1 != 0 || last == Some(head) {
+                continue;
+            }
+            let Some((index, idle)) = self
+                .idle
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item.head == head)
+            else {
+                return i;
+            };
+            if checked & (1 << index) == 0 {
+                if report_ready && idle.waits_for_report
+                    || !idle
+                        .words
+                        .iter()
+                        .all(|&(addr, v)| read32(ram, addr) == Ok(v))
+                {
+                    return i;
+                }
+                checked |= 1 << index;
+            }
+            last = Some(head);
+        }
+        count
+    }
+
     fn process_frame(
         &mut self,
         ram: &mut [u8],
         notify: &mut impl FnMut(u32, u8),
     ) -> Result<(), ()> {
         let head = read32(ram, self.base + u32::from(self.frame & 1023) * 4)?;
-        if !self.tablet.ready(self.next_frame)
-            && self.idle.iter().any(|idle| {
-                idle.head == head
-                    && idle
-                        .words
-                        .iter()
-                        .all(|&(addr, value)| read32(ram, addr) == Ok(value))
-            })
-        {
+        if self.idle.iter().any(|idle| {
+            idle.head == head
+                && (!idle.waits_for_report || !self.tablet.ready(self.next_frame))
+                && idle
+                    .words
+                    .iter()
+                    .all(|&(addr, value)| read32(ram, addr) == Ok(value))
+        }) {
             return Ok(());
         }
         #[cfg(test)]
@@ -356,6 +437,7 @@ impl Uhci {
         let mut visited_len = 0;
         let mut witness = Vec::new();
         let mut idle = true;
+        let mut waits_for_report = false;
         let mut bytes = 0;
         let mut iterations = 0;
         while link & 1 == 0 && iterations < 256 && bytes < 1280 {
@@ -445,6 +527,7 @@ impl Uhci {
                         visited_len = 0;
                     }
                     Err(Reply::Nak) => {
+                        waits_for_report = true;
                         control |= NAK;
                     }
                     Err(Reply::Stall) => {
@@ -518,6 +601,7 @@ impl Uhci {
             self.idle.push(IdleFrame {
                 head,
                 words: witness,
+                waits_for_report,
             });
         } else {
             self.idle.clear();
