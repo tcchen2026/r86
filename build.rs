@@ -80,7 +80,7 @@ fn ctr_platform() {
         );
     }
     println!(
-        "cargo::rustc-link-arg-bin=r86-handheld=-Wl,--wrap=pthread_create,--wrap=pthread_exit"
+        "cargo::rustc-link-arg-bin=r86-handheld=-Wl,--wrap=pthread_create,--wrap=pthread_exit,--wrap=gfxFlushBuffers"
     );
     for flag in arch {
         println!("cargo::rustc-link-arg-bin=r86-handheld={flag}");

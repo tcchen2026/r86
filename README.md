@@ -60,6 +60,8 @@ The top screen uses 800×240 2D mode on supported models. The original 2DS
 uses 400×240. Both use a 400:240 display aspect ratio. In **keep aspect**,
 a 640×480 desktop is centered in 640×240 wide-mode samples. The CPU samples
 the guest at the nearest pixel center and writes the rotated RGB565 framebuffer.
+On New 3DS, core 0 hands the sampled VGA rows to a display thread on core 2.
+Old 3DS draws inline. Homebrew launches without core-2 access also draw inline.
 In 80×25 text mode, the wide display uses native 8×8 VGA glyphs in cells
 10 samples wide and 9 or 10 rows tall. Integer zoom uses the guest raster.
 

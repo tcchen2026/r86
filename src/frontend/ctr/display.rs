@@ -41,6 +41,10 @@ impl Nearest {
         Self { geometry, x, rows }
     }
 
+    pub fn source_rows(&self) -> impl Iterator<Item = u16> + '_ {
+        self.rows.iter().map(|&(y, _)| y)
+    }
+
     pub fn draw(
         &self,
         panel: &mut [u16],

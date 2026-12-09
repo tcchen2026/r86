@@ -34,6 +34,9 @@ mod ctr;
 #[cfg(any(target_os = "horizon", test))]
 #[path = "../ctr/display.rs"]
 mod ctr_display;
+#[cfg(any(target_os = "horizon", test))]
+#[path = "../ctr/worker.rs"]
+mod ctr_worker;
 mod device;
 mod keymap;
 #[cfg(not(target_os = "horizon"))]

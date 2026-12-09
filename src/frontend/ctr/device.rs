@@ -73,7 +73,7 @@ unsafe extern "C" {
     fn r86_3ds_keyboard(text: *mut c_char, capacity: usize, initial: *const c_char) -> bool;
 }
 
-fn present(pixels: &[u16]) -> Result<(), String> {
+pub(super) fn present(pixels: &[u16]) -> Result<(), String> {
     if unsafe { r86_3ds_present(pixels.as_ptr(), pixels.len()) } {
         Ok(())
     } else {
@@ -84,6 +84,7 @@ fn present(pixels: &[u16]) -> Result<(), String> {
 pub struct Console {
     is_new: bool,
     renderer: super::ctr_display::Renderer,
+    worker: Option<super::ctr_worker::Worker>,
     held: u32,
     delta: (i32, i32),
     events: Vec<KeyEvent>,
@@ -118,8 +119,18 @@ impl Console {
             let _ = std::fs::write("/3ds/r86/last-error.txt", &message);
             eprintln!("{message}");
         }));
+        let is_new = unsafe { r86_3ds_is_new() };
+        let worker = if is_new {
+            super::ctr_worker::Worker::start()
+        } else {
+            None
+        };
+        if is_new && worker.is_none() {
+            println!("Core 2 unavailable. Display runs on core 0.");
+        }
         Ok(Self {
-            is_new: unsafe { r86_3ds_is_new() },
+            is_new,
+            worker,
             renderer: Default::default(),
             held: 0,
             delta: (0, 0),
@@ -174,7 +185,10 @@ impl Device for Console {
         super::device::vblank_slot(unsafe { r86_3ds_vblanks() }, hz)
     }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
-        present(&canvas.pixels)
+        match &mut self.worker {
+            Some(worker) => worker.canvas(&canvas.pixels),
+            None => present(&canvas.pixels),
+        }
     }
     fn present_graphics(
         &mut self,
@@ -182,6 +196,9 @@ impl Device for Console {
         rows: r86::devices::vga::VgaRows<'_>,
         strip: &[u16],
     ) -> Result<(), String> {
+        if let Some(worker) = &mut self.worker {
+            return worker.graphics(map, rows, strip);
+        }
         present(
             self.renderer
                 .graphics(map, &rows.decoder, |_, y| rows.row(y), strip),

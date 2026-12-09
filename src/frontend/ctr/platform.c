@@ -16,6 +16,7 @@ u32 __ctru_heap_size = R86_APP_HEAP_MIB << 20;
 u32 __stacksize__ = 2 << 20;
 static void *sockets;
 static void shutdown_console(void);
+void r86_3ds_stop_display(void);
 static atomic_uint top_vblanks;
 
 static void top_vblank(void *unused) {
@@ -68,15 +69,78 @@ void r86_3ds_error(const char *text) {
 }
 
 static void shutdown_console(void) {
+    r86_3ds_stop_display();
     if (sockets) { socExit(); free(sockets); sockets = NULL; }
     romfsExit();
     gspSetEventCallback(GSPGPU_EVENT_VBlank0, NULL, NULL, false);
     gfxExit();
 }
 
+// libctru's text console normally flushes both LCDs after a newline. It
+// owns only the bottom LCD here. The top writer flushes its own back buffer.
+void __wrap_gfxFlushBuffers(void) {
+    u16 w, h;
+    void *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+    GSPGPU_FlushDataCache(fb, (size_t)w * h * gspGetBytesPerPixel(gfxGetScreenFormat(GFX_BOTTOM)));
+}
+
+static Thread display_thread;
+static LightEvent frame_ready, display_active;
+static LightLock lcd_access;
+static aptHookCookie display_hook;
+static unsigned paused;
+static atomic_bool stopping;
+
+static void display_lifecycle(APT_HookType hook, void *unused) {
+    (void)unused;
+    LightLock_Lock(&lcd_access);
+    switch (hook) {
+        case APTHOOK_ONSUSPEND: paused |= 1; break;
+        case APTHOOK_ONRESTORE: paused &= ~1u; break;
+        case APTHOOK_ONSLEEP:   paused |= 2; break;
+        case APTHOOK_ONWAKEUP:  paused &= ~2u; break;
+        default: break;
+    }
+    if (paused) LightEvent_Clear(&display_active);
+    else LightEvent_Signal(&display_active);
+    LightLock_Unlock(&lcd_access);
+}
+
+bool r86_3ds_start_display(ThreadFunc entry, void *data) {
+    LightEvent_Init(&frame_ready, RESET_ONESHOT);
+    LightEvent_Init(&display_active, RESET_STICKY);
+    LightEvent_Signal(&display_active);
+    paused = 0;
+    atomic_store(&stopping, false);
+    display_thread = threadCreate(entry, data, 64 * 1024, 0x30, 2, false);
+    if (!display_thread) return false;
+    aptHook(&display_hook, display_lifecycle, NULL);
+    return true;
+}
+
+void r86_3ds_wake_display(void) {
+    LightEvent_Signal(&frame_ready);
+}
+
+bool r86_3ds_wait_frame(void) {
+    LightEvent_Wait(&frame_ready);
+    return !atomic_load(&stopping);
+}
+
+void r86_3ds_stop_display(void) {
+    if (!display_thread) return;
+    aptUnhook(&display_hook);
+    atomic_store(&stopping, true);
+    LightEvent_Signal(&display_active);
+    LightEvent_Signal(&frame_ready);
+    if (R_FAILED(threadJoin(display_thread, U64_MAX))) abort();
+    threadFree(display_thread);
+    display_thread = NULL;
+}
+
 // libctru returns the back buffer in portrait order. Each band writes a
 // whole 32-byte cache line per column before moving to the next column.
-bool r86_3ds_present(const u16 *pixels, size_t count) {
+static bool write_top(const u16 *pixels, size_t count) {
     while (gspIsPresentPending(GFX_TOP)) gspWaitForVBlank();
     u16 rows, columns;
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &rows, &columns);
@@ -92,6 +156,24 @@ bool r86_3ds_present(const u16 *pixels, size_t count) {
     if (R_FAILED(GSPGPU_FlushDataCache(fb, count * sizeof(*fb)))) return false;
     gfxScreenSwapBuffers(GFX_TOP, false);
     return true;
+}
+
+bool r86_3ds_present(const u16 *pixels, size_t count) {
+    if (!display_thread) return write_top(pixels, count);
+    // Finish an in-flight write before APT gives GSP to HOME or the keyboard.
+    for (;;) {
+        LightEvent_Wait(&display_active);
+        LightLock_Lock(&lcd_access);
+        if (atomic_load(&stopping)) {
+            LightLock_Unlock(&lcd_access);
+            return true;
+        }
+        if (!paused) break;
+        LightLock_Unlock(&lcd_access);
+    }
+    bool ok = write_top(pixels, count);
+    LightLock_Unlock(&lcd_access);
+    return ok;
 }
 
 struct Input { u32 held; s16 dx, dy; };
