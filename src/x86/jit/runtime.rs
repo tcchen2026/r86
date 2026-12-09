@@ -282,7 +282,7 @@ struct Entry {
 
 /// This helper borrows the invocation's sole CPU/HostBus owner without reading
 /// GPRs, EIP, arithmetic flags or time, which are still resident in native code.
-/// The probe changes only derived translations and framebuffer dirty metadata,
+/// The probe changes only derived translations,
 /// never architectural state or guest memory. Its returned framebuffer pointer
 /// is confined to native execution and never enters Cpu's RAM/fetch caches.
 unsafe extern "C" fn refill_data_translation(view: *mut View, page_tag: u32, write: u32) -> u64 {
@@ -1483,7 +1483,7 @@ impl Engine {
                     // HostBus issues stable RAM/linear-framebuffer pointers;
                     // guards establish segment, paging and backing permission.
                     // The refill helper borrows this same owner to update only
-                    // translations/dirty metadata while GPRs/flags stay native.
+                    // translations while GPRs/flags stay native.
                     // Device reconfiguration and code publication require exit.
                     unsafe { self.arena.invoke(self.entry.handle, &mut frame) }
                         .map_err(|error| format!("JIT execution: {error:?}"))?;

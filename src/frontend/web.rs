@@ -25,8 +25,7 @@ mod wasm {
         buffer: Vec<u8>,
         output: String,
         pixels: Vec<u8>,
-        scanout: Option<r86::devices::vga::Scanout>,
-        changed_rows: u32,
+
         error: String,
         async_stack: Vec<u32>,
         input: super::vm_control::Input,
@@ -90,8 +89,7 @@ mod wasm {
             buffer: Vec::new(),
             output: String::new(),
             pixels: Vec::new(),
-            scanout: None,
-            changed_rows: 0,
+
             error: String::new(),
             async_stack: Vec::new(),
             input: super::vm_control::Input::default(),
@@ -279,28 +277,14 @@ mod wasm {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn r86_frame(handle: *mut WebMachine) -> *const u8 {
         let s = unsafe { state(handle) };
-        if !s.pixels.is_empty() && !s.machine.vga().whole_frame_dirty() {
-            return std::ptr::null();
-        }
         let info = s.machine.vga().mode_info();
         s.pixels
             .resize(usize::from(info.width) * usize::from(info.height) * 4, 0);
-        let rows = s
-            .machine
+        s.machine
             .vga()
-            .render_changed_rows(&mut s.pixels, &mut s.scanout, r86::devices::Viewer::Local)
+            .render_rgba(&mut s.pixels)
             .expect("sized RGBA buffer");
-        s.machine.clear_frame_dirty();
-        if rows.is_empty() {
-            return std::ptr::null();
-        }
-        s.changed_rows = rows.start as u32 | ((rows.end as u32) << 16);
         s.pixels.as_ptr()
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn r86_changed_rows(handle: *mut WebMachine) -> u32 {
-        unsafe { state(handle) }.changed_rows
     }
 
     #[unsafe(no_mangle)]

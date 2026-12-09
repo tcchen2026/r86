@@ -28,7 +28,6 @@ use super::ws_frontend::Remote;
 mod vm_control;
 
 const SLICE_STEPS: u64 = 200_000;
-const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// About a quarter second of 48 kHz stereo; older samples are dropped.
 const AUDIO_SAMPLES: usize = 48_000 / 4 * 2;
 /// The guest tools disc beside the firmware, for the console's media tools.
@@ -183,7 +182,6 @@ impl Running {
                         boots: 0,
                         display: None,
                         samples: Vec::new(),
-                        scanout: None,
                     })
                 })();
                 match core {
@@ -372,7 +370,6 @@ struct Core {
     /// The last display mode shown, for the run's events.
     display: Option<VgaModeInfo>,
     samples: Vec<i16>,
-    scanout: Option<r86::devices::vga::Scanout>,
 }
 
 impl Core {
@@ -410,8 +407,13 @@ impl Core {
     }
 
     fn execute(&mut self) -> Result<(), String> {
-        let mut display_clock =
-            r86::display_clock::DisplayClock::new(Instant::now(), FRAME_INTERVAL);
+        let mut display_clock = r86::display_clock::DisplayClock::new(
+            Instant::now(),
+            r86::display_clock::frame_period(r86::display_clock::refresh_rate(
+                self.vm.refresh_hz,
+                60,
+            )),
+        );
         let mut second = (Instant::now(), self.machine.step_count());
         loop {
             let commands = {
@@ -454,9 +456,13 @@ impl Core {
                 }
                 self.input.paused = paused;
             }
+            if display_clock.tick(Instant::now()) {
+                self.publish_frame();
+                display_clock.tick(Instant::now());
+            }
             if self.input.paused {
                 self.publish_state(State::Paused, 0);
-                let wait = self.remote_wait(Duration::from_millis(200));
+                let wait = self.remote_wait(display_clock.until_next(Instant::now()));
                 let input = lock(&self.shared.input);
                 if input.commands.is_empty() && !input.stop {
                     drop(self.shared.wake.wait_timeout(input, wait));
@@ -481,10 +487,6 @@ impl Core {
             }
             (self.shared.pointer).store(self.machine.guest_pointer_active(), Ordering::Relaxed);
             let now = Instant::now();
-            if display_clock.tick(now) && self.machine.vga().whole_frame_dirty() {
-                self.publish_frame();
-                display_clock.tick(Instant::now());
-            }
             if now.duration_since(second.0) >= Duration::from_secs(1) {
                 let steps = self.machine.step_count();
                 let elapsed = now.duration_since(second.0).as_secs_f64();
@@ -714,19 +716,10 @@ impl Core {
         let (width, height) = (u32::from(info.width), u32::from(info.height));
         let mut frame = lock(&self.shared.frame);
         frame.rgba.resize(width as usize * height as usize * 4, 0);
-        let rows = self
-            .machine
+        self.machine
             .vga()
-            .render_changed_rows(
-                &mut frame.rgba,
-                &mut self.scanout,
-                r86::devices::Viewer::Local,
-            )
+            .render_rgba(&mut frame.rgba)
             .expect("sized RGBA buffer");
-        self.machine.clear_frame_dirty();
-        if rows.is_empty() && frame.width == width && frame.height == height {
-            return;
-        }
         frame.width = width;
         frame.height = height;
         frame.serial += 1;

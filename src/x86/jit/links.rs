@@ -20,7 +20,6 @@
 //! valid until
 //! architectural invalidation. Cold guards revalidate or refill derived entries;
 //! failed guards commit exact progress and return before the next instruction.
-//! Linear framebuffer writes notify dirty pages without changing device decode.
 //! A chain shares one memory view and frame until the next event deadline.
 //!
 //! Reclamation clears links before executable storage or version storage can

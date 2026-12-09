@@ -226,11 +226,13 @@ pub fn run(
                 screen = Screen::default();
                 size = new_size;
             }
-            if machine.vga().whole_frame_dirty() || screen.mode.is_none() {
-                let mode = machine.vga().mode_info().mode;
-                let text = machine.vga().text_snapshot();
+            let vga = machine.vga();
+            let mode = vga.mode_info().mode;
+            let text = vga.text_snapshot();
+            if screen.mode != Some(mode)
+                || (mode == RenderMode::Text && screen.previous.as_ref() != Some(&text))
+            {
                 write_output(&screen.render(mode, &text, size))?;
-                machine.clear_frame_dirty();
             }
             display_clock.tick(Instant::now());
         }

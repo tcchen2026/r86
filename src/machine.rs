@@ -937,14 +937,6 @@ impl Machine {
         self.bus.drain_ps2_effects();
     }
 
-    pub fn clear_frame_dirty(&mut self) {
-        self.bus.vga.clear_dirty();
-        self.bus.sync_ioram(&mut self.cpu);
-    }
-    pub fn clear_frame_dirty_for(&mut self, viewer: crate::devices::Viewer) {
-        self.bus.vga.clear_frame_dirty_for(viewer);
-        self.bus.sync_ioram(&mut self.cpu);
-    }
     pub fn text_snapshot(&self) -> String {
         vga_text_snapshot_string(&self.bus)
     }
@@ -2456,7 +2448,7 @@ impl HostBus {
             ))
             .map_err(|err| format!("failed to build firmware region map: {err:?}"))?;
         regions
-            .push(PhysRegion::fb_dirty_tracked(
+            .push(PhysRegion::framebuffer(
                 PhysAddr(crate::devices::vga::DEFAULT_LFB_BASE),
                 crate::devices::vga::DEFAULT_LFB_LEN,
             ))
@@ -2749,7 +2741,7 @@ impl HostBus {
 
     fn classify_phys_kind(&self, addr: PhysAddr, len: u32) -> PhysRegionKind {
         if self.vga_lfb_enabled_contains(addr, len) {
-            return PhysRegionKind::FbDirtyTracked;
+            return PhysRegionKind::Framebuffer;
         }
         self.regions.classify(addr, len)
     }
@@ -2942,7 +2934,7 @@ impl HostBus {
     fn ram_byte_index(&self, addr: PhysAddr) -> Result<usize, MemError> {
         match self.classify_phys_kind(addr, 1) {
             PhysRegionKind::Ram => self.backing_index_for_len(addr, 1),
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked => Err(MemError::Mmio { addr }),
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer => Err(MemError::Mmio { addr }),
             PhysRegionKind::Rom | PhysRegionKind::Hole | PhysRegionKind::Mixed => {
                 Err(MemError::OutOfRange { addr })
             }
@@ -2967,7 +2959,7 @@ impl HostBus {
     fn backing_byte_index(&self, addr: PhysAddr) -> Result<usize, MemError> {
         match self.classify_phys_kind(addr, 1) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => self.backing_index_for_len(addr, 1),
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked => Err(MemError::Mmio { addr }),
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer => Err(MemError::Mmio { addr }),
             PhysRegionKind::Hole | PhysRegionKind::Mixed => Err(MemError::OutOfRange { addr }),
         }
     }
@@ -3205,8 +3197,8 @@ impl HostBus {
     // pages. Device grants must also fit a complete reported physical page;
     // ordinary RAM retains its existing larger-range operations.
     // Bulk destination probes exclude Rom. For the remaining RAM and VGA
-    // ranges, read/write grants have identical admission; write grants add
-    // dirty tracking. No mapping change can intervene between probe and commit.
+    // ranges, reads and writes have identical admission. The mapping stays
+    // fixed between the probe and the commit.
     fn direct_range(&mut self, addr: PhysAddr, len: usize, write: bool) -> Option<*mut u8> {
         let addr = self.cpu_phys_range(addr, u32::try_from(len).ok()?)?;
         if len == 0 {
@@ -3280,12 +3272,12 @@ impl HostBus {
                 // reaching the bus. Split commits dispatch each physical byte.
                 Ok(())
             }
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked | PhysRegionKind::Rom
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer | PhysRegionKind::Rom
                 if matches!(write.origin, WriteOrigin::Cpu | WriteOrigin::Device) =>
             {
                 Ok(())
             }
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked | PhysRegionKind::Rom => {
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer | PhysRegionKind::Rom => {
                 Err(MemError::OutOfRange { addr: write.addr })
             }
             PhysRegionKind::Hole | PhysRegionKind::Mixed => {
@@ -3922,7 +3914,7 @@ impl Bus for HostBus {
                 let index = self.backing_byte_index(addr)?;
                 Ok(self.ram[index])
             }
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked | PhysRegionKind::Hole => {
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer | PhysRegionKind::Hole => {
                 self.unclaimed_memory(addr, false, 0xff)?;
                 Ok(0xff)
             }
@@ -4121,13 +4113,13 @@ impl Bus for HostBus {
             PhysRegionKind::Ram | PhysRegionKind::Rom => self.backing_byte_index(addr).map(|_| ()),
             PhysRegionKind::Mmio if PcVga::contains_legacy(addr.as_u64()) => Ok(()),
             PhysRegionKind::Mmio => Ok(()),
-            PhysRegionKind::FbDirtyTracked
+            PhysRegionKind::Framebuffer
                 if PcVga::contains_lfb(addr.as_u64(), 1, self.pci.vga_lfb_base())
                     && self.pci.vga_mem_enabled() =>
             {
                 Ok(())
             }
-            PhysRegionKind::FbDirtyTracked => Ok(()),
+            PhysRegionKind::Framebuffer => Ok(()),
             PhysRegionKind::Hole if addr.0 < PC_PHYS_LIMIT => Ok(()),
             PhysRegionKind::Hole | PhysRegionKind::Mixed => Err(MemError::OutOfRange { addr }),
         }
@@ -4157,7 +4149,7 @@ impl Bus for HostBus {
                 Ok(())
             }
             PhysRegionKind::Rom => Ok(()),
-            PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked | PhysRegionKind::Hole => {
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer | PhysRegionKind::Hole => {
                 self.unclaimed_memory(addr, true, value)
             }
             PhysRegionKind::Mixed => Err(MemError::OutOfRange { addr }),
@@ -4512,7 +4504,7 @@ impl Bus for HostBus {
     fn ioram_page(&mut self, page: PhysAddr, write: bool) -> Option<BackingToken> {
         let page = self.cpu_phys_range(page, 4096)?;
         let ptr = if self.vga.contains_memory(page.0, 4096) {
-            self.vga.direct_page(page.0, write)
+            self.vga.direct_page(page.0)
         } else if !write || self.cached_write_translation_allowed(page) {
             self.pci.firmware.direct_page(&mut self.ram, page.0, write)
         } else {
@@ -4549,7 +4541,6 @@ impl Bus for HostBus {
             return false;
         }
         // A writable cache grant excludes code watches and tracked tables.
-        // Device grants have already dirtied the destination page.
         unsafe {
             core::ptr::copy_nonoverlapping(src.0 as *const u8, dst.0 as *mut u8, len as usize);
         }
@@ -11177,7 +11168,7 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
-    fn jit_ioram_bank_mode_and_dirty_changes_match_interpretation() {
+    fn jit_ioram_bank_and_mode_changes_match_interpretation() {
         let make = || {
             let mut cpu = Cpu::new();
             cpu.enter_protected_flat(0x1000, 0);
@@ -11195,7 +11186,6 @@ mod host_bus_tests {
         let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
         for phase in 0..5u64 {
             for b in [&mut reference, &mut bus] {
-                b.vga.clear_dirty();
                 if phase == 1 {
                     b.io_write_u16(0x1ce, 5).unwrap();
                     b.io_write_u16(0x1cf, 1).unwrap();
@@ -11225,9 +11215,6 @@ mod host_bus_tests {
                     reference.read_phys_u32(addr).unwrap()
                 );
             }
-            for page in 0..32 {
-                assert_eq!(bus.vga.dirty_page(page), reference.vga.dirty_page(page));
-            }
         }
         assert!(engine.stats.native_steps > 1000);
         assert!(engine.stats.native_memory_writes > 0);
@@ -11235,7 +11222,7 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
-    fn jit_framebuffer_accesses_preserve_bytes_dirty_pages_faults_and_pci_decode() {
+    fn jit_framebuffer_accesses_preserve_bytes_faults_and_pci_decode() {
         use crate::devices::vga::DEFAULT_LFB_BASE;
         for case in 0..16 {
             let shape = case % 4;
@@ -11273,7 +11260,7 @@ mod host_bus_tests {
                 let mut code = Vec::new();
                 if case & 8 != 0 {
                     // An initial read proof must not authorize the following
-                    // write or omit its dirty notification, including RO PTEs.
+                    // write, including through a read-only PTE.
                     // NOP gives even a faulting first read a native prefix;
                     // SS keeps its read proof separate from the DS store range.
                     code.extend([0x90, 0x36, 0x8b, 0x1e]);
@@ -11326,7 +11313,6 @@ mod host_bus_tests {
                             .unwrap();
                     }
                     bus.attention = false;
-                    bus.vga.clear_dirty();
                 }
                 let reference =
                     Interpreter::run_batch(&mut expected, &mut expected_bus, steps, budget);
@@ -11349,16 +11335,6 @@ mod host_bus_tests {
                         expected_bus
                             .vga
                             .lfb_read_u8(DEFAULT_LFB_BASE + offset, DEFAULT_LFB_BASE)
-                    );
-                }
-                assert_eq!(
-                    actual_bus.vga.whole_frame_dirty(),
-                    expected_bus.vga.whole_frame_dirty()
-                );
-                for page in 0..actual_bus.vga.vram_len() / 4096 {
-                    assert_eq!(
-                        actual_bus.vga.dirty_page(page),
-                        expected_bus.vga.dirty_page(page)
                     );
                 }
             }
@@ -12968,7 +12944,7 @@ mod host_bus_tests {
         );
         assert_eq!(
             bus.classify_phys(PhysAddr(0xe000_0000), 1),
-            PhysRegionKind::FbDirtyTracked
+            PhysRegionKind::Framebuffer
         );
         assert_eq!(bus.classify_phys(PhysAddr(0xc0000), 1), PhysRegionKind::Rom);
         assert_eq!(
@@ -13253,7 +13229,7 @@ mod host_bus_tests {
     }
 
     #[test]
-    fn ioram_cache_revocation_preserves_ram_and_remarks_presented_pages() {
+    fn ioram_mapping_changes_revoke_vga_and_preserve_ram() {
         let mut bus = HostBus::new_firmware(2 << 20).unwrap();
         enable_test_vbe(&mut bus);
         let mut cpu = Cpu::new();
@@ -13264,13 +13240,8 @@ mod host_bus_tests {
         mmu::write_linear_u32(&mut cpu, &mut bus, bank, 0xaabbccdd).unwrap();
         assert!(cpu.cached_write_translation(bank, false).is_some());
         assert!(cpu.cached_write_translation(ram, false).is_some());
-        bus.vga.clear_dirty();
-        bus.sync_ioram(&mut cpu);
-        assert!(cpu.cached_write_translation(bank, false).is_none());
-        assert!(cpu.cached_write_translation(ram, false).is_some());
-        assert!(!bus.vga.dirty_page(2));
         mmu::write_linear_u16(&mut cpu, &mut bus, bank, 0x1122).unwrap();
-        assert!(bus.vga.dirty_page(2));
+
         bus.io_write_u16(0x1ce, 5).unwrap();
         bus.io_write_u16(0x1cf, 1).unwrap();
         bus.sync_ioram(&mut cpu);
@@ -13391,7 +13362,7 @@ mod host_bus_tests {
     }
 
     #[test]
-    fn ioram_split_faults_do_not_dirty_or_commit_the_first_page() {
+    fn ioram_split_faults_leave_the_first_page_intact() {
         for width in [2, 4] {
             for present in [false, true] {
                 let mut bus = HostBus::new_firmware(2 << 20).unwrap();
@@ -13404,7 +13375,7 @@ mod host_bus_tests {
                 write_ram_u32(&mut bus, 0x5018, 0xe0002007);
                 write_ram_u32(&mut bus, 0x501c, if present { 0xe0003005 } else { 0 });
                 bus.sync_ioram(&mut cpu);
-                bus.vga.clear_dirty();
+
                 bus.sync_ioram(&mut cpu);
                 let result = if width == 2 {
                     mmu::write_linear_u16(&mut cpu, &mut bus, LinearAddr(0x6fff), 0x1234)
@@ -13414,14 +13385,12 @@ mod host_bus_tests {
                 assert!(matches!(result, Err(mmu::Fault::Page(_))));
                 assert_eq!(cpu.cr2, 0x7000);
                 assert_eq!(bus.read_phys_u32(PhysAddr(0xe0002ffc)).unwrap(), 0);
-                assert!(!bus.vga.dirty_page(2));
-                assert!(!bus.vga.dirty_page(3));
             }
         }
     }
 
     #[test]
-    fn rep_movsd_lfb_routes_preserve_data_registers_and_dirty_pages() {
+    fn rep_movsd_lfb_routes_preserve_data_and_registers() {
         for base in [0xe000_0000u32, 0xfd00_0000, 0x0100_0000] {
             for (src_lfb, dst_lfb) in [(false, true), (true, false), (true, true)] {
                 let mut bus = HostBus::new_firmware(32 << 20).unwrap();
@@ -13437,7 +13406,7 @@ mod host_bus_tests {
                     bus.write_phys_u8(PhysAddr(u64::from(src) + i as u64), byte)
                         .unwrap();
                 }
-                bus.vga.clear_dirty();
+
                 let mut cpu = Cpu::new();
                 cpu.enter_protected_flat(0x1000, 0);
                 cpu.set_reg(Reg32::Esi, src);
@@ -13458,12 +13427,6 @@ mod host_bus_tests {
                 assert_eq!(cpu.reg(Reg32::Edi), dst + 32);
                 assert_eq!(cpu.reg(Reg32::Ecx), 0);
                 assert_eq!(cpu.eip, 0x1002);
-                for page in 0..6 {
-                    assert_eq!(
-                        bus.vga.dirty_page(page),
-                        dst_lfb && (page == 4 || page == 5)
-                    );
-                }
                 if dst_lfb && base == 0x0100_0000 {
                     assert_eq!(&bus.ram[dst as usize..dst as usize + 32], &[0; 32]);
                 }
@@ -13482,7 +13445,7 @@ mod host_bus_tests {
                 bus.write_phys_u32(PhysAddr(u64::from(base + 0x400 + i * 4)), i + 1)
                     .unwrap();
             }
-            bus.vga.clear_dirty();
+
             let src = base + 0x400 + if a20 { 0 } else { 0x100000 };
             let dst = base + 0x404;
             let mut cpu = Cpu::new();
@@ -13504,7 +13467,6 @@ mod host_bus_tests {
             assert_eq!(cpu.reg(Reg32::Esi), src + 16);
             assert_eq!(cpu.reg(Reg32::Edi), dst + 16);
             assert_eq!(cpu.reg(Reg32::Ecx), 0);
-            assert!(bus.vga.dirty_page(0));
         }
     }
 
@@ -13530,7 +13492,7 @@ mod host_bus_tests {
             bus.io_write_u32(0xcfc, bar).unwrap();
             bus.io_write_u32(0xcf8, 0x8000_1004).unwrap();
             bus.io_write_u32(0xcfc, enabled).unwrap();
-            bus.vga.clear_dirty();
+
             let mut cpu = Cpu::new();
             cpu.enter_protected_flat(0x1000, 0);
             cpu.set_reg(Reg32::Esi, source + 0x2000);
@@ -13541,7 +13503,6 @@ mod host_bus_tests {
                 Ok(StepOutcome::Running)
             );
             assert_eq!(&bus.ram[0x8000..0x8010], &[expected; 16]);
-            assert!(!bus.vga.whole_frame_dirty());
         }
     }
 
@@ -13555,7 +13516,7 @@ mod host_bus_tests {
 
         assert_eq!(
             bus.classify_phys(PhysAddr(0xfd00_0000), 4),
-            PhysRegionKind::FbDirtyTracked
+            PhysRegionKind::Framebuffer
         );
         bus.before_phys_write(PhysWrite::new(WriteOrigin::Cpu, PhysAddr(0xfd00_0000), 4))
             .unwrap();
@@ -13610,8 +13571,7 @@ mod host_bus_tests {
         // SAFETY: the grant covers the last complete backing page.
         unsafe { (token.0 as *mut u8).add(4095).write(0xa5) };
         assert_eq!(bus.read_phys_u8(PhysAddr(end - 1)).unwrap(), 0xa5);
-        assert!(bus.vga.dirty_page(255));
-        assert!(!bus.vga.dirty_page(256));
+
         assert!(bus.ioram_page(PhysAddr(end), false).is_none());
         assert!(bus.ioram_page(PhysAddr(end), true).is_none());
         assert!(!PcVga::contains_lfb(end - 1, 2, u64::from(base)));

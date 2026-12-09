@@ -41,6 +41,7 @@ pub struct Vm {
     pub vga_bios: Option<PathBuf>,
     /// How graphics fill the screen: "aspect", "stretch" or "integer".
     pub scale: String,
+    pub refresh_hz: u8,
     /// Sound playback level in percent; 0 mutes.
     pub volume: u8,
     /// User-mode NAT networking (DHCP, DNS, outbound TCP).
@@ -183,6 +184,7 @@ impl Vm {
             bios: None,
             vga_bios: None,
             scale: "aspect".into(),
+            refresh_hz: 0,
             volume: 100,
             network: true,
             notes: String::new(),
@@ -207,6 +209,7 @@ impl Vm {
         if !matches!(self.scale.as_str(), "aspect" | "stretch" | "integer") {
             return Err("Unknown screen scaling.".into());
         }
+        r86::display_clock::validate_refresh_hz(self.refresh_hz)?;
         if self.volume > 100 {
             return Err("Volume must be between 0 and 100.".into());
         }
@@ -304,6 +307,11 @@ impl Vm {
             },
             engine: stored_engine(&text("cpu-engine")?).into(),
             boot_order: text("boot-order")?,
+            refresh_hz: if table.contains_key("refresh-hz") {
+                u8::try_from(number("refresh-hz")?).map_err(|_| "Invalid refresh-hz")?
+            } else {
+                0
+            },
             scale: match table.get("scale") {
                 None => "aspect".into(),
                 Some(_) => text("scale")?,
@@ -353,6 +361,7 @@ impl Vm {
             ("memory-mib", u64::from(self.memory)),
             ("disk-mib", self.disk_mib),
             ("volume", u64::from(self.volume)),
+            ("refresh-hz", u64::from(self.refresh_hz)),
         ] {
             table.insert(key.into(), Value::Integer(value as i64));
         }
@@ -604,6 +613,34 @@ impl Vm {
 mod tests {
     use super::super::guest_os::PRESETS;
     use super::*;
+
+    #[test]
+    fn refresh_hz_loads_auto_and_round_trips_only_supported_rates() {
+        let mut vm = Vm::new(Path::new("VMs"), "Guest".into(), &PRESETS[0]);
+        let mut table: Table = vm.to_toml().unwrap().parse().unwrap();
+        table.remove("refresh-hz");
+        let load =
+            |t: &Table| Vm::from_toml(PathBuf::from("VMs/Guest"), &toml::to_string(t).unwrap());
+        assert_eq!(load(&table).unwrap().refresh_hz, 0);
+        for hz in [0, 10, 20, 30, 60] {
+            vm.refresh_hz = hz;
+            assert_eq!(
+                Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap())
+                    .unwrap()
+                    .refresh_hz,
+                hz
+            );
+        }
+        for invalid in [
+            Value::Integer(-1),
+            Value::Integer(15),
+            Value::Integer(256),
+            Value::String("20".into()),
+        ] {
+            table.insert("refresh-hz".into(), invalid);
+            assert!(load(&table).is_err());
+        }
+    }
 
     #[test]
     fn names_disks_settings_and_locks_survive_reopen_without_overwriting() {

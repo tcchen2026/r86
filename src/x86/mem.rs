@@ -38,7 +38,7 @@ pub enum PhysRegionKind {
     Ram,
     Rom,
     Mmio,
-    FbDirtyTracked,
+    Framebuffer,
     Hole,
     Mixed,
 }
@@ -80,8 +80,8 @@ impl PhysRegion {
         Self::new(base, len, PhysRegionKind::Mmio)
     }
 
-    pub const fn fb_dirty_tracked(base: PhysAddr, len: u64) -> Self {
-        Self::new(base, len, PhysRegionKind::FbDirtyTracked)
+    pub const fn framebuffer(base: PhysAddr, len: u64) -> Self {
+        Self::new(base, len, PhysRegionKind::Framebuffer)
     }
 
     pub fn contains_range(self, addr: PhysAddr, len: u32) -> bool {
@@ -598,8 +598,7 @@ pub trait Bus {
     }
 
     /// Plain bytes owned by a device, for one complete physical page. The
-    /// owner marks writes dirty when granting access and revokes cached slots
-    /// through sync_ioram before changing its mapping or clearing dirty state.
+    /// owner revokes cached slots through sync_ioram when its mapping changes.
     fn ioram_page(&mut self, _page: PhysAddr, _write: bool) -> Option<BackingToken> {
         None
     }
@@ -794,7 +793,7 @@ pub trait Bus {
 pub fn check_phys_ram<B: Bus>(bus: &B, addr: PhysAddr, len: u32) -> Result<(), MemError> {
     match bus.classify_phys(addr, len) {
         PhysRegionKind::Ram => Ok(()),
-        PhysRegionKind::Mmio | PhysRegionKind::FbDirtyTracked => Err(MemError::Mmio { addr }),
+        PhysRegionKind::Mmio | PhysRegionKind::Framebuffer => Err(MemError::Mmio { addr }),
         PhysRegionKind::Rom | PhysRegionKind::Hole | PhysRegionKind::Mixed => {
             Err(MemError::OutOfRange { addr })
         }

@@ -468,7 +468,7 @@ fn translation_cache_target_is_ram<B: Bus>(bus: &B, phys: PhysAddr) -> bool {
 
 /// Resolve a native data miss without executing an x86 instruction. Ordinary
 /// RAM can populate the shared cache; device reporters supply a
-/// transient native-only pointer and mark dirty pages before writes. It cannot
+/// transient native-only pointer to plain backing. It cannot
 /// survive interpretation or device/event handling. This performs
 /// no paging writes or fault delivery: missing A/D bits, PAE/large pages and
 /// permission failures remain the shared walker's responsibility. Paging-off
@@ -1517,8 +1517,8 @@ pub fn probe_linear_write_u8_at_priv<B: Bus>(
     let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     bus.probe_phys_write_u8(phys)?;
-    // Split operands qualify every page before a commit. A device write
-    // grant dirties its page, so do not acquire one during this preflight.
+    // Split operands qualify every page before a commit. Only RAM can
+    // populate the ordinary translation cache during this preflight.
     if translation_cache_target_is_ram(bus, phys) {
         fill_linear_translation_cache(cpu, bus, linear, AccessKind::Write, priv_, translation);
     }

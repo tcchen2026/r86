@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use r86::devices::{Ps2ButtonState, Ps2Key};
 use sdl2::event::{Event, WindowEvent};
@@ -7,8 +7,6 @@ use sdl2::mouse::MouseButton;
 use sdl2::pixels::PixelFormatEnum;
 
 use super::{GuestStepStatus, Machine, Sdl2Options, print_machine_stop};
-
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub fn run(
     machine: &mut Machine,
@@ -43,8 +41,6 @@ pub fn run(
         tex_width: 0,
         tex_height: 0,
         pixels: Vec::new(),
-        scanout: None,
-        exposed: true,
     };
     set_mouse_grab(
         machine,
@@ -55,7 +51,9 @@ pub fn run(
     );
 
     let mut texture = None;
-    let mut display_clock = r86::display_clock::DisplayClock::new(Instant::now(), FRAME_INTERVAL);
+    let period =
+        r86::display_clock::frame_period(r86::display_clock::refresh_rate(options.refresh_hz, 60));
+    let mut display_clock = r86::display_clock::DisplayClock::new(Instant::now(), period);
     render(
         machine,
         &mut canvas,
@@ -64,6 +62,7 @@ pub fn run(
         &mut frontend,
     )?;
 
+    display_clock.tick(Instant::now());
     loop {
         for event in event_pump.poll_iter() {
             if matches!(event, Event::RenderDeviceReset { .. }) {
@@ -146,7 +145,7 @@ pub fn run(
         if machine.powered_off() {
             // Keep the final screen and host event handling without repeatedly
             // running the powered-off machine or flushing the same disk.
-            std::thread::sleep(FRAME_INTERVAL);
+            std::thread::sleep(display_clock.until_next(Instant::now()));
         }
     }
 }
@@ -185,36 +184,12 @@ fn create_canvas_with_mode(
 }
 
 fn render<'a>(
-    machine: &mut Machine,
+    machine: &Machine,
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     texture: &mut Option<sdl2::render::Texture<'a>>,
     frontend: &mut FrontendState,
 ) -> Result<(), String> {
-    let changed = if texture.is_none() || machine.vga().whole_frame_dirty() {
-        update_texture(machine, canvas, texture_creator, texture, frontend)?
-    } else {
-        false
-    };
-    if !changed && !frontend.exposed {
-        return Ok(());
-    }
-    frontend.exposed = false;
-    canvas.clear();
-    canvas
-        .copy(texture.as_ref().unwrap(), None, None)
-        .map_err(|err| format!("failed to draw SDL2 texture: {err}"))?;
-    canvas.present();
-    Ok(())
-}
-
-fn update_texture<'a>(
-    machine: &mut Machine,
-    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
-    texture: &mut Option<sdl2::render::Texture<'a>>,
-    frontend: &mut FrontendState,
-) -> Result<bool, String> {
     let info = machine.vga().mode_info();
     let width = u32::from(info.width);
     let height = u32::from(info.height);
@@ -227,18 +202,10 @@ fn update_texture<'a>(
         frontend.pixels.resize(len, 0);
     }
     let dimensions_changed = frontend.tex_width != width || frontend.tex_height != height;
-    if texture.is_none() || dimensions_changed {
-        frontend.scanout = None;
-    }
-    let rows = machine
+    machine
         .vga()
-        .render_changed_rows(
-            &mut frontend.pixels,
-            &mut frontend.scanout,
-            r86::devices::Viewer::Local,
-        )
+        .render_rgba(&mut frontend.pixels)
         .ok_or("Invalid SDL2 scanout")?;
-    machine.clear_frame_dirty();
     if texture.is_none() || dimensions_changed {
         *texture = Some(
             texture_creator
@@ -263,19 +230,15 @@ fn update_texture<'a>(
     let texture = texture
         .as_mut()
         .ok_or_else(|| "SDL2 texture was not initialized".to_string())?;
-    if rows.is_empty() {
-        return Ok(false);
-    }
-    let pitch = width as usize * 4;
-    let rect = sdl2::rect::Rect::new(0, rows.start as i32, width, rows.len() as u32);
     texture
-        .update(
-            rect,
-            &frontend.pixels[rows.start * pitch..rows.end * pitch],
-            pitch,
-        )
+        .update(None, &frontend.pixels, width as usize * 4)
         .map_err(|err| format!("failed to update SDL2 texture: {err}"))?;
-    Ok(true)
+    canvas.clear();
+    canvas
+        .copy(texture, None, None)
+        .map_err(|err| format!("failed to draw SDL2 texture: {err}"))?;
+    canvas.present();
+    Ok(())
 }
 
 fn handle_event(
@@ -297,14 +260,6 @@ fn handle_event(
             release_input(machine, frontend);
             return Ok(true);
         }
-        Event::Window {
-            win_event:
-                WindowEvent::Exposed
-                | WindowEvent::Shown
-                | WindowEvent::Restored
-                | WindowEvent::SizeChanged(_, _),
-            ..
-        } => frontend.exposed = true,
         Event::Window {
             win_event: WindowEvent::FocusLost | WindowEvent::Hidden | WindowEvent::Minimized,
             ..
@@ -569,8 +524,6 @@ struct FrontendState {
     tex_width: u32,
     tex_height: u32,
     pixels: Vec<u8>,
-    scanout: Option<r86::devices::vga::Scanout>,
-    exposed: bool,
 }
 
 #[cfg(test)]
@@ -630,8 +583,6 @@ mod tests {
                     tex_width: 0,
                     tex_height: 0,
                     pixels: Vec::new(),
-                    scanout: None,
-                    exposed: true,
                 },
                 events,
                 pump,

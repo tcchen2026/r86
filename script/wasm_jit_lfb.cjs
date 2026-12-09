@@ -1,7 +1,6 @@
 "use strict";
 /** Executes the framebuffer lifetime guest with both engines. Guest assertions
- * cover PCI/PTE changes; host pixel checks observe dirty-page notification after
- * rendering clears it. Usage: node script/wasm_jit_lfb.cjs [core.wasm].
+ * cover PCI/PTE changes. The host checks the colors after the marked stores. Usage: node script/wasm_jit_lfb.cjs [core.wasm].
  */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -51,7 +50,7 @@ async function main() {
                 const count = key => Number(new RegExp(`${key}: (\\d+)`).exec(report)?.[1] ?? 0);
                 assert.ok(count("native_steps") > 3600000, "framebuffer loops must actually execute generated code\n" + report);
             }
-            console.log(`${engine}: framebuffer bytes, dirty rendering, PCI decode and read-only paging OK`);
+            console.log(`${engine}: framebuffer bytes, rendered colors, PCI decode and read-only paging OK`);
         }
     } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 }

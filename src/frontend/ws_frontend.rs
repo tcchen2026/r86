@@ -1,13 +1,13 @@
 //! Browser and debugger share one machine, owned by this thread. Socket workers
 //! deliver remote CD reads synchronously requested by the core. Execution jobs yield between
-//! instruction slices. Active display polling consumes VGA damage on a 20 Hz clock.
+//! instruction slices. Remote viewers share a full-frame cache sampled on demand at up to 20 Hz.
 //! Logs use caller-owned offsets, so readers never consume each other's data.
 use super::disk_files;
 use super::keys::{InputKey, inject_input_key, parse_named_key};
 use super::media::{Image, ImageKind, MEDIA_LIMIT, Upload};
 use super::protocol::*;
 use super::ws;
-use r86::devices::{Ps2ButtonState, Viewer};
+use r86::devices::Ps2ButtonState;
 use r86::machine::{GuestStepStatus, Machine};
 use r86::remote_cd::{RemoteCd, Stats as RemoteStats};
 use std::collections::{BTreeMap, VecDeque};
@@ -205,10 +205,10 @@ struct Service {
     events: VecDeque<(u64, String)>,
     event_next: u64,
     frame: Option<Arc<[u8]>>,
-    scanout: Option<r86::devices::vga::Scanout>,
+    frame_size: (u32, u32),
+    frame_pixels: Vec<u8>,
+    frame_time: Instant,
     frame_id: u64,
-    frame_requested: bool,
-    display_clock: r86::display_clock::DisplayClock,
     text_queue: VecDeque<PendingText>,
     /// At most one virtual-media upload at a time, across all clients.
     upload: Option<Upload>,
@@ -306,13 +306,10 @@ impl Service {
             events: VecDeque::new(),
             event_next: 0,
             frame: None,
-            scanout: None,
+            frame_size: (0, 0),
+            frame_pixels: Vec::new(),
+            frame_time: Instant::now(),
             frame_id: 0,
-            frame_requested: false,
-            display_clock: r86::display_clock::DisplayClock::new(
-                Instant::now(),
-                Duration::from_millis(50),
-            ),
             text_queue: VecDeque::new(),
             upload: None,
             media_name: None,
@@ -781,7 +778,7 @@ impl Service {
                     self.failure(machine, &error);
                     return Err(error);
                 }
-                self.frame = None;
+
                 self.last_stop = "null".into();
                 self.clients
                     .get_mut(&id)
@@ -1028,11 +1025,7 @@ impl Service {
             }
             "frame" => {
                 let since = json_u64(message, "since")?;
-                // Prime a new viewer once. Subsequent requests read the last display tick.
-                if self.frame.is_none() {
-                    self.publish_frame(machine);
-                }
-                self.frame_requested = true;
+                self.sample_frame(machine, Instant::now());
                 let changed = since != Some(self.frame_id);
                 return Ok(Some(Reply {
                     text: format!(
@@ -1077,7 +1070,7 @@ impl Service {
             Ok(report) => {
                 if machine.reset_count() != reset_count {
                     self.cancel_text(machine, None, "guest reset");
-                    self.frame = None;
+
                     self.event(machine, "reset", "guest requested reset");
                 }
                 if let Some(stop) = &report.stop
@@ -1098,43 +1091,41 @@ impl Service {
         }
     }
 
-    fn display_tick(&mut self, machine: &mut Machine, now: Instant) {
-        if self.display_clock.tick(now)
-            && std::mem::take(&mut self.frame_requested)
-            && !self.clients.is_empty()
-            && machine.vga().frame_dirty_for(Viewer::Remote)
-        {
-            self.publish_frame(machine);
-            self.display_clock.tick(Instant::now());
+    fn sample_frame(&mut self, machine: &Machine, now: Instant) {
+        if self.frame.is_some() && now.duration_since(self.frame_time) < Duration::from_millis(50) {
+            return;
         }
-    }
-
-    fn publish_frame(&mut self, machine: &mut Machine) {
-        let info = machine.vga().mode_info();
-        let width = u32::from(info.width);
-        let height = u32::from(info.height);
-        let len = ws::FRAME_HEADER_LEN + width as usize * height as usize * 4;
-        let fresh = self.frame.as_ref().is_none_or(|frame| frame.len() != len);
-        if fresh {
-            self.frame = Some(vec![0; len].into());
-            self.scanout = None;
-        }
-        let frame = Arc::make_mut(self.frame.as_mut().unwrap());
-        let (header, pixels) = frame.split_at_mut(ws::FRAME_HEADER_LEN);
-        let rows = machine
-            .vga()
-            .render_changed_rows(pixels, &mut self.scanout, Viewer::Remote)
+        self.frame_time = now;
+        let vga = machine.vga();
+        let info = vga.mode_info();
+        let size = (u32::from(info.width), u32::from(info.height));
+        self.frame_pixels
+            .resize(size.0 as usize * size.1 as usize * 4, 0);
+        vga.render_rgba(&mut self.frame_pixels)
             .expect("sized remote RGBA buffer");
-        if fresh || !rows.is_empty() {
-            header.copy_from_slice(&ws::rgba_frame_header(
-                machine.step_count(),
-                width,
-                height,
-                width * 4,
-            ));
-            self.frame_id += 1;
+        if self.frame_size == size
+            && let Some(old) = &self.frame
+            && old[ws::FRAME_HEADER_LEN..] == self.frame_pixels
+        {
+            return;
         }
-        machine.clear_frame_dirty_for(Viewer::Remote);
+        self.frame_size = size;
+        let header = ws::rgba_frame_header(machine.step_count(), size.0, size.1, size.0 * 4);
+        if let Some(bytes) = self.frame.as_mut().and_then(Arc::get_mut)
+            && bytes.len() == ws::FRAME_HEADER_LEN + self.frame_pixels.len()
+        {
+            let (old_header, pixels) = bytes.split_at_mut(ws::FRAME_HEADER_LEN);
+            old_header.copy_from_slice(&header);
+            pixels.copy_from_slice(&self.frame_pixels);
+        } else {
+            self.frame = Some(
+                header
+                    .into_iter()
+                    .chain(self.frame_pixels.iter().copied())
+                    .collect(),
+            );
+        }
+        self.frame_id += 1;
     }
 
     fn retire_remote(&mut self, reason: &str) {
@@ -1403,7 +1394,7 @@ impl Service {
             let _ = disk_files::delete(disk, &put.path);
         }
         machine.reboot()?;
-        self.frame = None;
+
         self.last_stop = "null".into();
         self.running = true;
         self.event(machine, "power-on", "powered on");
@@ -1766,7 +1757,7 @@ impl Remote {
     pub fn reset(&mut self, machine: &mut Machine) -> Result<(), String> {
         self.service.cancel_text(machine, None, "reset");
         machine.reboot()?;
-        self.service.frame = None;
+
         self.service
             .event(machine, "reset", "reset from the device");
         Ok(())
@@ -1822,7 +1813,6 @@ impl Remote {
 
     /// Handles every queued request without blocking.
     pub fn poll(&mut self, machine: &mut Machine) {
-        self.service.display_tick(machine, Instant::now());
         self.service.check_remote(machine);
         while let Ok(request) = self.rx.try_recv() {
             self.handle(machine, request);
@@ -2230,7 +2220,7 @@ pub fn serve_ws(
             remote.poll(machine);
         } else {
             let request = remote.rx.recv().map_err(|e| e.to_string())?;
-            remote.service.display_tick(machine, Instant::now());
+
             remote.handle(machine, request);
         }
         let service = &mut remote.service;
@@ -2416,38 +2406,34 @@ mod import_tests {
     use std::time::Duration;
 
     #[test]
-    fn display_polls_share_generations_until_the_next_tick() {
+    fn frame_generation_changes_only_for_a_new_image_after_the_poll_period() {
         let mut service = Service::new();
         let mut machine = Machine::new_firmware(2 << 20, r86::FirmwareDisplay::Vga).unwrap();
         machine
             .load_bootsector(include_bytes!("../../tests/bootsectors/ws_ps2_vga.bin"))
             .unwrap();
         machine.enter_bootsector();
-        service.clients.insert(
-            1,
-            Client {
-                session: WsSession::new(1000, None),
-                reply: Arc::new(mpsc::sync_channel(2).0),
-                remote: Arc::new(Mutex::new(RemoteSlot::default())),
-            },
-        );
-        let poll = |s: &mut Service, m: &mut Machine| {
-            s.command(m, 1, r#"{"cmd":"frame"}"#).unwrap().unwrap();
-            s.frame_id
-        };
         let start = Instant::now();
-        service.display_clock =
-            r86::display_clock::DisplayClock::new(start, Duration::from_millis(50));
-        service.display_tick(&mut machine, start);
-        let first = poll(&mut service, &mut machine);
+        let ms = Duration::from_millis;
+        service.sample_frame(&machine, start);
+        let first = service.frame.clone().unwrap();
+        let id = service.frame_id;
         machine.run_steps(2000).unwrap();
-        assert!(machine.vga().frame_dirty_for(Viewer::Remote));
-        service.display_tick(&mut machine, start + Duration::from_millis(49));
-        assert_eq!(poll(&mut service, &mut machine), first);
-        service.display_tick(&mut machine, start + Duration::from_millis(50));
-        assert_eq!(poll(&mut service, &mut machine), first + 1);
-        service.display_tick(&mut machine, start + Duration::from_millis(200));
-        assert_eq!(poll(&mut service, &mut machine), first + 1);
+        service.sample_frame(&machine, start + ms(49));
+        assert_eq!(service.frame_id, id);
+        service.sample_frame(&machine, start + ms(50));
+        assert_eq!(service.frame_id, id + 1);
+        let changed = service.frame.clone().unwrap();
+        assert_ne!(
+            first[ws::FRAME_HEADER_LEN..],
+            changed[ws::FRAME_HEADER_LEN..]
+        );
+        service.sample_frame(&machine, start + ms(100));
+        assert_eq!(service.frame_id, id + 1);
+        assert!(Arc::ptr_eq(service.frame.as_ref().unwrap(), &changed));
+        let poll = format!(r#"{{"cmd":"frame","since":{}}}"#, id + 1);
+        let reply = service.command(&mut machine, 1, &poll).unwrap().unwrap();
+        assert!(reply.binary.is_none());
     }
 
     #[cfg(debug_assertions)]

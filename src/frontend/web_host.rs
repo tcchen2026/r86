@@ -160,8 +160,8 @@ impl Media {
             );
         }
         let (width, height, _) = recommended.unwrap_or((0, 0, 16));
-        let config = format!("{{\"engine\":\"jit\",\"memoryMiB\":{},\"diskSectors\":{},\"cdBytes\":{cd_bytes},\"cdFirst\":{},\"cdrom\":{},\"readOnly\":false,\"usbTablet\":{},\"recommended\":[{width},{height}],\"jitMiB\":128,\"jitThreshold\":256,\"frozen\":{frozen}}}",
-            vm.memory, disk.sectors(), vm.boot_order == "cdrom", vm.cdrom, vm.usb_tablet).into_bytes();
+        let config = format!("{{\"engine\":\"jit\",\"refresh_hz\":{},\"memoryMiB\":{},\"diskSectors\":{},\"cdBytes\":{cd_bytes},\"cdFirst\":{},\"cdrom\":{},\"readOnly\":false,\"usbTablet\":{},\"recommended\":[{width},{height}],\"jitMiB\":128,\"jitThreshold\":256,\"frozen\":{frozen}}}",
+            vm.refresh_hz, vm.memory, disk.sectors(), vm.boot_order == "cdrom", vm.cdrom, vm.usb_tablet).into_bytes();
         Ok(Self {
             disk,
             cd,

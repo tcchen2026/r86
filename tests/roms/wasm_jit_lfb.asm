@@ -98,10 +98,10 @@ payload:
     mov esi, 0x300000
     mov eax, 0xff0000
     call paint
-    mark 'R'                   ; host renders and clears the dirty page
+    mark 'R'                   ; host checks the displayed red pixel
     mov eax, 0x00ff00
     call paint
-    mark 'G'                   ; the next generated store must dirty it again
+    mark 'G'                   ; the next generated store changes the displayed color
 
     ; No PTE change: an old device pointer must expire on the PCI write.
     pci 0x80001010, 0xfd000000

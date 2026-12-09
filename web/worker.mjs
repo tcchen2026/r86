@@ -141,7 +141,7 @@ async function run(options) {
             if (status === 2) { stop = "poweroff"; break; }
             if (performance.now() >= nextFrame) {
                 nextFrame = performance.now() + options.frameMs;
-                frame = pc.frame() ?? frame;
+                frame = pc.frame();
                 polls++;
                 if (frame?.width === 800 && frame.height === 600 && points.every(([x, y, r, g, b]) => {
                     const i = (y * 800 + x) * 4;

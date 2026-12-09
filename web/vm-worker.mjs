@@ -128,13 +128,13 @@ self.onmessage = ({data}) => {
 };
 
 async function run({base, canvas, displayHz}) {
-    const framePeriod = 1000 / (displayHz === 60 ? 60 : 20);
     const context = canvas.getContext("2d", {alpha: false});
     if (!context) throw new Error("OffscreenCanvas 2D is unavailable");
     const [config, core, bios, vga] = await Promise.all([
         get(new URL("config", base), true), get(new URL("app/r86-jit.wasm", base)),
         get(new URL("rom/0", base)), get(new URL("rom/1", base)),
     ]);
+    const framePeriod = 1000 / (config.refresh_hz || displayHz);
     const disks = new Disks(base, [config.diskSectors * 512, config.cdBytes]);
     let ioMessages = 0;
     const pc = new WasmPc(disks, {
@@ -203,19 +203,18 @@ async function run({base, canvas, displayHz}) {
             const slot = Math.floor(now / framePeriod);
             if (slot !== frameSlot) {
                 frameSlot = slot;
-                const frame = pc.frame(true);
-                if (frame) {
-                    if (width !== frame.width || height !== frame.height) {
-                        canvas.width = width = frame.width;
-                        canvas.height = height = frame.height;
-                    }
-                    context.putImageData(new ImageData(new Uint8ClampedArray(frame.pixels.buffer), width, frame.rows), 0, frame.first);
-                    frameSlot = Math.floor(performance.now() / framePeriod);
+                const frame = pc.frame();
+                if (width !== frame.width || height !== frame.height) {
+                    canvas.width = width = frame.width;
+                    canvas.height = height = frame.height;
                 }
+                context.putImageData(new ImageData(new Uint8ClampedArray(frame.pixels.buffer), width, height), 0, 0);
+                frameSlot = Math.floor(performance.now() / framePeriod);
             }
             if (now - lastReport >= 500) report();
+            const untilFrame = Math.max(0, (frameSlot + 1) * framePeriod - performance.now());
             const wait = Math.min(500 - (performance.now() - lastReport),
-                paused ? 500 : status === 1 ? Math.min(framePeriod, pc.exports.r86_halted_wait_ms(pc.handle)) : 0);
+                paused ? untilFrame : status === 1 ? Math.min(untilFrame, pc.exports.r86_halted_wait_ms(pc.handle)) : 0);
             if (!commands.length && wait > 0) {
                 await sleep(wait);
                 lastYield = performance.now();

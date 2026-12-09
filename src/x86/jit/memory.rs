@@ -6,7 +6,7 @@
 //!
 //! SoftMMU handles semantic misses with the shared page walker/access helper.
 //! Native guards admit complete permitted RAM ranges and explicitly qualified
-//! linear-framebuffer ranges with dirty notification. Code promotion revokes
+//! linear-framebuffer ranges. Code promotion revokes
 //! writable aliases; ordinary page-table RAM stores obey TLB lifetime rules.
 //!
 //! A fault site is immediately before an architecturally faultable ARM64 access.

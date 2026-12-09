@@ -461,17 +461,13 @@ Display and binary frame format
 
 ``hash-frame`` returns a JSON object with the current frame hash. ``screenshot``
 first returns a JSON acknowledgement and then sends one binary frame.
-Live display frames share a 20 Hz presentation clock. The first request primes
-an empty cache. Subsequent polls read the latest published generation. Use
-``screenshot`` to capture the exact current instruction boundary.
-
-``frame`` is the cheaper polling command: its JSON contains ``generation`` and
-``changed``; a binary frame follows only when changed is true. Pass the last
-received generation as ``since``; omit it for a full frame, including after a
-reconnect. All viewers share the rendered cache; one viewer cannot clear another
-viewer's pending update. Dirty frames are converted only when queried, with no
-hashing on this path. The Web UI polls at most 10 times per second while the
-guest runs, once per second while paused, and not while powered off.
+``frame`` samples the complete image on demand, at most once per 50 ms
+across all clients. The first poll populates the cache. Later polls return its
+``generation`` and a ``changed`` flag. A new size or different pixels advance
+the generation. Pass the last generation as ``since`` to receive binary pixels
+only on a change, or omit it for the cached full frame. The Web UI polls at
+most ten times per second while running and once per second while paused.
+The VGA status reports mode, dimensions, depth and stride.
 The binary header's step is the time of capture; the JSON step is the current
 VM time. No display frames are pushed unsolicited.
 

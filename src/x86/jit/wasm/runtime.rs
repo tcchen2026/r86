@@ -1612,11 +1612,8 @@ impl Engine {
                 });
             }
             if uncached_miss {
-                // Interpretation can change translations, PCI decode or the
-                // VGA dirty state. Requalify in the resulting state instead
-                // of retaining the pointer obtained before that instruction.
-                // A write proof marks the entire page dirty. No device/event
-                // callback runs during subsequent generated execution.
+                // Requalify after interpretation, which can change translations
+                // or PCI decode. The grant lasts for this native invocation.
                 let linear = LinearAddr(self.frame.refill_linear & !4095);
                 let write = self.frame.refill_intent == 2;
                 if let Some(token) =

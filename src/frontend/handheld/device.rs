@@ -24,9 +24,11 @@ impl VmDisplay {
 /// Screen and keyboard of the handheld (or of a desktop window imitating it).
 pub trait Device {
     fn size(&self) -> (i32, i32);
-    /// Successive presentation slots. Several guest writes can occupy one slot.
-    fn guest_frame_slot(&mut self, elapsed: std::time::Duration) -> u64 {
-        (elapsed.as_millis() / 40) as u64
+    fn auto_refresh_hz(&self) -> u8 {
+        60
+    }
+    fn guest_frame_slot(&self, elapsed: std::time::Duration, hz: u8) -> u64 {
+        (elapsed.as_nanos() * u128::from(hz) / 1_000_000_000) as u64
     }
     /// Framebuffer samples across one square layout pixel.
     fn horizontal_samples(&self) -> i32 {
@@ -36,13 +38,6 @@ pub trait Device {
     /// The local UI and optional guest pixels. Menus use `present`.
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)
-    }
-    fn present_guest_rows(
-        &mut self,
-        guest: &Canvas,
-        _rows: std::ops::Range<usize>,
-    ) -> Result<(), String> {
-        self.present_vm(guest, Some(guest))
     }
     fn display_choices(&self) -> Vec<VmDisplay> {
         Vec::new()
@@ -132,4 +127,21 @@ pub fn request_stop() {
 
 pub fn stop_requested() -> bool {
     STOP.load(Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "horizon", test))]
+pub fn vblank_slot(counter: u32, hz: u8) -> u64 {
+    u64::from(counter / (60 / u32::from(hz)))
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    #[test]
+    fn refresh_hz_divides_top_screen_vblanks() {
+        for (hz, divisor) in [(10, 6), (20, 3), (30, 2), (60, 1)] {
+            for n in 0..=60 {
+                assert_eq!(super::vblank_slot(n, hz), u64::from(n / divisor));
+            }
+        }
+    }
 }

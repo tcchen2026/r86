@@ -57,35 +57,42 @@ static bool create_image(Image *image, int w, int h) {
 // Each 8x8 texture tile interleaves the low three x and y bits.
 static const u8 morton[8] = {0, 1, 4, 5, 16, 17, 20, 21};
 
-static bool upload(Image *image, int w, int h, const void *pixels, bool rgba, int first, int end) {
-    if (image->w != w || image->h != h) {
-        if (!create_image(image, w, h)) return false;
-        first = 0;
-        end = h;
-    }
-    for (int by = first / TILE * TILE; first < end && by < end; by += TILE) {
-        int y0 = first > by ? first - by : 0;
-        int y1 = end - by < TILE ? end - by : TILE;
+// Rust supplies RGBA bytes. ARM11 can load a pixel in one word; memcpy
+// also permits an unaligned source. The 3DS is little-endian.
+static inline u16 rgb565(const u8 *p) {
+    u32 c;
+    memcpy(&c, p, sizeof(c));
+    return ((c & 0xf8) << 8) | ((c >> 5) & 0x7e0) | ((c >> 19) & 0x1f);
+}
+
+static bool upload(Image *image, int w, int h, const void *pixels, bool rgba) {
+    if ((image->w != w || image->h != h) && !create_image(image, w, h)) return false;
+    for (int by = 0; by < h; by += TILE) {
+        int height = h - by < TILE ? h - by : TILE;
         for (int bx = 0; bx < w; bx += TILE) {
             C3D_Tex *tex = &image->tiles[(by / TILE) * image->columns + bx / TILE];
             int width = w - bx < TILE ? w - bx : TILE;
             u16 *data = tex->data;
-            for (int y = y0; y < y1; ++y) {
+            for (int y = 0; y < height; ++y) {
                 int source = (by+y)*w + bx;
                 u16 *block = data + (y & ~7)*tex->width + 2*morton[y & 7];
-                for (int x = 0; x < width; ++x) {
-                    u16 color;
-                    if (rgba) {
-                        const u8 *p = (const u8 *)pixels + 4*(source+x);
-                        color = ((p[0] & 0xf8u) << 8) | ((p[1] & 0xfcu) << 3) | (p[2] >> 3);
-                    } else {
-                        color = ((const u16 *)pixels)[source+x];
+                int x = 0;
+                for (; x + 8 <= width; x += 8, block += 64) {
+                    // Each group has the same eight Morton offsets.
+                    #pragma GCC unroll 8
+                    for (int i = 0; i < 8; ++i) {
+                        int at = source + x + i;
+                        block[morton[i]] = rgba ? rgb565((const u8 *)pixels + 4 * at)
+                                                : ((const u16 *)pixels)[at];
                     }
-                    block[(x & ~7)*8 + morton[x & 7]] = color;
+                }
+                for (int i = 0; x + i < width; ++i) {
+                    int at = source + x + i;
+                    block[morton[i]] = rgba ? rgb565((const u8 *)pixels + 4 * at)
+                                            : ((const u16 *)pixels)[at];
                 }
             }
-            int top = y0 & ~7, bottom = (y1 + 7) & ~7;
-            GSPGPU_FlushDataCache(data + top*tex->width, (bottom-top)*tex->width*sizeof(*data));
+            GSPGPU_FlushDataCache(data, ((height + 7) & ~7) * tex->width * sizeof(*data));
         }
     }
     return true;
@@ -205,7 +212,7 @@ static void start_drawing(void) {
 
 bool r86_3ds_present(const u16 *pixels, size_t count) {
     if (count != (size_t)columns*240 || !C3D_FrameBegin(0)) return false;
-    bool ok = upload(&ui, columns, 240, pixels, false, 0, 240);
+    bool ok = upload(&ui, columns, 240, pixels, false);
     if (ok) {
         Rect all = {0, 0, columns, 240};
         start_drawing();
@@ -215,20 +222,20 @@ bool r86_3ds_present(const u16 *pixels, size_t count) {
     return ok;
 }
 
-bool r86_3ds_guest(const u8 *rgba, int w, int h, int first, int end, Rect src, Rect dst,
+bool r86_3ds_guest(const u8 *rgba, int w, int h, Rect src, Rect dst,
                    const u16 *canvas, const Rect *overlays, unsigned count) {
     if (!C3D_FrameBegin(0)) return false;
-    bool ok = upload(&guest, w, h, rgba, true, first, end);
+    bool ok = upload(&guest, w, h, rgba, true) &&
+              (!count || upload(&ui, columns, 240, canvas, false));
     if (ok) {
         start_drawing();
         draw(&guest, src, dst);
         for (unsigned i = 0; i < count; ++i) {
             Rect r = overlays[i];
-            if (!upload(&ui, columns, 240, canvas, false, r.y, r.y+r.h)) { ok = false; break; }
             draw(&ui, r, r);
         }
     }
-    // Upload flushes only modified texture bands. No GPU command references guest RAM.
+    // The GPU reads the uploaded textures after the CPU cache flush.
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     return ok;
 }

@@ -12,8 +12,7 @@
 //! witnesses or call the shared probe to fill a translation with already-set
 //! A/D bits. Watched code never receives a native write token. Page-table RAM
 //! stores need no write barrier: architectural invalidation expires old mappings.
-//! The probe may also return an uncached linear-framebuffer pointer after dirty
-//! notification; it never publishes that pointer in a RAM or execute cache.
+//! Linear-framebuffer pointers remain local to the native invocation.
 //! Banked/planar VGA and other devices retain their ordinary callbacks.
 //!
 //! Failed probes, split pages and complex segments return before the scalar
@@ -186,7 +185,7 @@ impl View {
     }
 
     /// The probe has already checked this page's current mapping and access,
-    /// including A/D and host dirty bookkeeping. A write proof also permits
+    /// including the architectural A/D bits. A write proof also permits
     /// reads. Native execution cannot change its mapping context, code watches
     /// or device decode; recreating the view discards this proof before reentry.
     #[cfg(a64_jit)]

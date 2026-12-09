@@ -74,7 +74,7 @@ pub struct Frame {
     /// No deliverable PIC request or bus attention at entry, independent of IF.
     /// Constant for this invocation: generated code accesses only RAM or plain
     /// framebuffer backing, never device registers. `refill_data_translation`
-    /// reads resident RAM page tables and updates translation/dirty metadata;
+    /// reads resident RAM page tables and updates derived translations;
     /// `load_cached_segment` reads only RAM descriptors (other backing exits);
     /// `execute_mmx` touches only CPU/FPU state. None advances devices or time.
     /// The native budget cannot cross the next device-service boundary. Masked

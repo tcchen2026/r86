@@ -71,15 +71,19 @@ the console's DSP firmware is available.
 
 ## Display refresh
 
-The emulator schedules presentation independently of guest VGA writes. VRAM
-writes mark dirty pages. At the next display tick the VGA device maps them to
-visible rows. Palette, scroll and mode changes can invalidate the whole image.
-Each viewer consumes its own damage. Missed refresh slots coalesce and input,
-audio and guest timers continue between frames.
+Each active display renders and presents the complete guest frame on its own
+clock. Guest VGA writes only update the device. Missed ticks coalesce.
 
-The 3DS uses every third top-screen vblank and the CardputerZero uses a 20 Hz
-timer. Apple apps target 60 Hz. Browser displays target 20 Hz, including the
-remote console. An explicit debugger screenshot captures the current guest image.
+In `vm.toml`, `refresh-hz` accepts 10, 20, 30 or 60. A missing key or 0
+selects Auto. CardputerZero, Nintendo 3DS and browser VMs default to 20 Hz.
+macOS, iOS and SDL default to 60 Hz, including the Apple-hosted web display.
+The 3DS divides the top LCD's 60 Hz vblank by the selected rate. The Zero
+uses a timer. Standalone SDL2 accepts the same setting with `--refresh-hz`.
+
+Remote console frame requests share a 20 Hz limit. Each eligible request
+renders a full image. The generation advances only when the dimensions or
+pixels change, so a client polling with its last generation receives only
+changed images. Debugger screenshots and frame hashes capture the guest live.
 
 ## Why it's fast
 

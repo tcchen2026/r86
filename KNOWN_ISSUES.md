@@ -44,15 +44,6 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
 
 ## P2: specific guests or drivers; smaller or unmeasured cost; bad input
 
-- **perf** VGA converts one full-width band between the first and last dirty
-  rows. In a 640×340 Windows 2000 Minesweeper restore, 8,334 pixels changed
-  across rows 123–311. The smallest such band contains 120,960 pixels.
-  Changing two opposite corners in a probe converted all 217,600 pixels.
-  [VGA scanout](src/devices/vga.rs)
-- **perf** In 32-bit VBE mode, writing a VGA palette entry or rewriting the
-  current pixel mask marks the entire frame dirty. Each operation triggered
-  a 640×340 conversion with zero changed output pixels in the probe.
-  [VGA register writes](src/devices/vga.rs)
 - **host** The remote console sends a complete RGBA frame for each changed
   generation. One changed pixel at 640×340 produced an 870,432-byte binary
   message, including the 32-byte header. [WebSocket frontend](src/frontend/ws_frontend.rs)

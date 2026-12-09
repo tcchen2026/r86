@@ -188,48 +188,18 @@ impl Canvas {
         );
     }
 
-    #[cfg(test)]
     pub(super) fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
-        self.blit_rows(
-            to,
-            rgba,
-            stride,
-            from,
-            from.y as usize..(from.y + from.h) as usize,
-        );
-    }
-
-    pub(super) fn blit_rows(
-        &mut self,
-        to: Rect,
-        rgba: &[u8],
-        stride: usize,
-        from: Rect,
-        rows: std::ops::Range<usize>,
-    ) -> std::ops::Range<usize> {
         if to.w <= 0 || to.h <= 0 || from.w <= 0 || from.h <= 0 {
-            return 0..0;
+            return;
         }
-        let first = (rows.start as i32).max(from.y);
-        let end = (rows.end as i32).min(from.y + from.h);
-        if first >= end {
-            return 0..0;
-        }
-        // Keep the full source-to-destination mapping even for fractional scales.
-        let y0 = (to.y + (first - from.y) * to.h / from.h).max(0);
-        let y1 = (to.y + ((end - from.y) * to.h + from.h - 1) / from.h).min(self.height);
-        if y0 >= y1 {
-            return 0..0;
-        }
-        let band = y0 as usize..y1 as usize;
-        let clip = y0..y1;
+        let clip = to.y.max(0)..(to.y + to.h).min(self.height);
         if self.horizontal_samples == 2 || cfg!(target_os = "horizon") {
             self.blit_nearest(to, rgba, stride, from, clip);
-            return band;
+            return;
         }
         if from.w == 2 * to.w && from.h == 2 * to.h {
             self.blit_half_rgba(to, rgba, stride, from, clip);
-            return band;
+            return;
         }
         // Below a 2:1 reduction, averaging only blurs (320x200 games on the
         // 170-line panel); sample one pixel per span instead. Larger
@@ -270,7 +240,6 @@ impl Canvas {
                     rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
             }
         }
-        band
     }
 
     // CPU previews beneath the handheld menus use the GPU's nearest texel convention.
@@ -608,29 +577,6 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retained_scaling_matches_full_for_fractional_and_half_size_windows() {
-        for (w, h, dw, dh) in [(25, 13, 16, 7), (32, 16, 16, 8), (8, 5, 12, 9)] {
-            let mut c = Canvas::new(20, 12);
-            let from = Rect { x: 0, y: 0, w, h };
-            let to = Rect {
-                x: 2,
-                y: 1,
-                w: dw,
-                h: dh,
-            };
-            let mut rgba = vec![0; (w * h * 4) as usize];
-            c.blit_samples(to, &rgba, w as usize, from);
-            for y in 0..h as usize {
-                rgba[y * w as usize * 4..(y + 1) * w as usize * 4].fill((17 * y + 9) as u8);
-                c.blit_rows(to, &rgba, w as usize, from, y..y + 1);
-                let mut full = Canvas::new(20, 12);
-                full.blit_samples(to, &rgba, w as usize, from);
-                assert_eq!(c.pixels, full.pixels);
-            }
-        }
-    }
 
     #[test]
     fn wide_vga_preserves_columns_and_samples_row_pairs() {

@@ -116,8 +116,6 @@ struct Session<'a> {
     pointer: (i32, i32),
     modifiers: Modifiers,
     rgba: Vec<u8>,
-    scanout: Option<r86::devices::vga::Scanout>,
-    guest_layout: Option<(Rect, Rect)>,
     frame: (i32, i32),
     guest: Canvas,
     overlay: Option<Stack>,
@@ -125,8 +123,6 @@ struct Session<'a> {
     toast: Option<(String, Instant)>,
     redraw: bool,
     reset_count: u64,
-    /// Drawing 80-column text natively, so the cursor blinks.
-    native_text: bool,
     blink_phase: u128,
     remote: Option<Remote>,
     #[cfg(target_os = "horizon")]
@@ -224,8 +220,6 @@ fn run_locked(
         pointer: (0, 0),
         modifiers: Modifiers::default(),
         rgba: Vec::new(),
-        scanout: None,
-        guest_layout: None,
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
             canvas.width,
@@ -236,7 +230,6 @@ fn run_locked(
         labels: Rc::new(RefCell::new(OverlayLabels::default())),
         toast: None,
         redraw: true,
-        native_text: false,
         blink_phase: 0,
         remote,
         #[cfg(target_os = "horizon")]
@@ -274,7 +267,8 @@ impl Session<'_> {
     fn run(&mut self, device: &mut dyn Device, canvas: &mut Canvas) -> Result<End, String> {
         let mut events = Vec::new();
         let started = Instant::now();
-        let mut last_frame = device.guest_frame_slot(Duration::ZERO);
+        let hz = r86::display_clock::refresh_rate(self.vm.refresh_hz, device.auto_refresh_hz());
+        let mut last_frame = device.guest_frame_slot(Duration::ZERO, hz);
         #[cfg(target_os = "horizon")]
         let mut progress = super::ctr::VmProgress::new(self.machine.step_count());
         loop {
@@ -333,10 +327,6 @@ impl Session<'_> {
             if self.machine.reset_count() != self.reset_count {
                 // A board reset drops device input; forget what we held.
                 self.reset_count = self.machine.reset_count();
-                #[cfg(target_os = "horizon")]
-                {
-                    self.scanout = None;
-                }
                 self.event("reset by the guest or the web console");
                 self.forget_input();
             }
@@ -362,8 +352,13 @@ impl Session<'_> {
                 device.wait(self.remote_wait(500));
                 continue;
             }
-            if self.held_by_remote(device, canvas)? {
-                device.wait(self.remote_wait(REMOTE_IDLE_MS));
+            if self.held_by_remote(device, canvas, started, hz, &mut last_frame)? {
+                let wait = if self.machine.powered_off() {
+                    REMOTE_IDLE_MS
+                } else {
+                    1000 / i32::from(hz)
+                };
+                device.wait(self.remote_wait(wait));
                 continue;
             }
             self.remote_shown = None;
@@ -396,22 +391,12 @@ impl Session<'_> {
                 _ => {}
             }
             let now = Instant::now();
-            // VGA blinks the cursor every 16 frames at 60 Hz.
-            let phase = started.elapsed().as_millis() / 267;
-            if self.native_text && phase != self.blink_phase {
-                self.redraw = true;
-            }
-            self.blink_phase = phase;
-            let slot = device.guest_frame_slot(now.duration_since(started));
-            if slot != last_frame {
-                last_frame = slot;
-                if self.redraw || self.machine.vga().whole_frame_dirty() {
-                    let note = self.toast.as_ref().map(|(text, _)| text.clone());
-                    self.show_frame(device, canvas, note.as_deref())?;
-                    self.redraw = false;
-                    // A slow drawing pass may have crossed more display slots.
-                    last_frame = device.guest_frame_slot(started.elapsed());
-                }
+            if device.guest_frame_slot(now.duration_since(started), hz) != last_frame {
+                self.blink_phase = now.duration_since(started).as_millis() / 267;
+                let note = self.toast.as_ref().map(|(text, _)| text.clone());
+                self.show_frame(device, canvas, note.as_deref())?;
+                self.redraw = false;
+                last_frame = device.guest_frame_slot(started.elapsed(), hz);
             }
             if let Some(idle) = idle {
                 device.wait(idle.min(Duration::from_millis(16)).as_millis() as i32);
@@ -426,6 +411,9 @@ impl Session<'_> {
         &mut self,
         device: &mut dyn Device,
         canvas: &mut Canvas,
+        started: Instant,
+        hz: u8,
+        last_frame: &mut u64,
     ) -> Result<bool, String> {
         let Some(remote) = &self.remote else {
             return Ok(false);
@@ -435,7 +423,9 @@ impl Session<'_> {
             return Ok(false);
         }
         let state = (off, remote.clients());
-        if self.remote_shown == Some(state) && !self.redraw {
+        let elapsed = started.elapsed();
+        let tick = !off && device.guest_frame_slot(elapsed, hz) != *last_frame;
+        if self.remote_shown == Some(state) && !self.redraw && !tick {
             return Ok(true);
         }
         if off {
@@ -450,7 +440,9 @@ impl Session<'_> {
                 .as_ref()
                 .map_or("Paused from the browser", |(text, _)| text)
                 .to_string();
+            self.blink_phase = elapsed.as_millis() / 267;
             self.show_frame(device, canvas, Some(&note))?;
+            *last_frame = device.guest_frame_slot(started.elapsed(), hz);
         }
         self.remote_shown = Some(state);
         self.redraw = false;
@@ -503,20 +495,12 @@ impl Session<'_> {
             {
                 return self.present_gpu_guest(canvas, info, note);
             }
-            self.scanout = None;
         }
-        let layer = device.guest_layer() && self.render_rgba(info).is_some();
-        if layer {
-            self.guest_layout = None;
-            self.native_text = false;
-        } else {
-            let rows = self.render_guest();
+        let layer = device.guest_layer() && self.render_rgba(info);
+        if !layer {
+            self.render_guest();
             if note.is_none() && !self.osk_shown && device.guest_notice().is_none() {
-                return if rows.is_empty() {
-                    Ok(())
-                } else {
-                    device.present_guest_rows(&self.guest, rows)
-                };
+                return device.present_vm(&self.guest, Some(&self.guest));
             }
             let background = device.guest_notice().unwrap_or(&self.guest);
             canvas.pixels.copy_from_slice(&background.pixels);
@@ -555,11 +539,8 @@ impl Session<'_> {
         note: Option<&str>,
     ) -> Result<(), String> {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
-        self.guest_layout = None;
-        self.native_text = false;
-        let rows = self.render_rgba(info).ok_or("Invalid 3DS guest scanout")?;
-        if rows.is_empty() && !self.redraw {
-            return Ok(());
+        if !self.render_rgba(info) {
+            return Err("Invalid 3DS guest scanout".into());
         }
         let (src, dst) = self.guest_rects(w, h, info.mode == RenderMode::Text);
         let backdrop = |c: &mut Canvas, area: Rect| {
@@ -592,39 +573,24 @@ impl Session<'_> {
             };
             count += 1;
         }
-        super::ctr::present_guest(
-            &self.rgba,
-            (w, h),
-            rows,
-            src,
-            dst,
-            canvas,
-            &overlays[..count],
-        )
+        super::ctr::present_guest(&self.rgba, (w, h), src, dst, canvas, &overlays[..count])
     }
 
-    /// Decode VGA damage into the retained native-resolution image.
-    fn render_rgba(&mut self, info: VgaModeInfo) -> Option<std::ops::Range<usize>> {
+    fn render_rgba(&mut self, info: VgaModeInfo) -> bool {
         let (w, h) = (i32::from(info.width), i32::from(info.height));
         self.rgba.resize(w as usize * h as usize * 4, 0);
-        let rows = self.machine.vga().render_changed_rows(
-            &mut self.rgba,
-            &mut self.scanout,
-            r86::devices::Viewer::Local,
-        );
-        self.machine.clear_frame_dirty();
+        self.machine
+            .vga()
+            .render_rgba(&mut self.rgba)
+            .expect("sized guest RGBA buffer");
         if self.frame != (w, h) {
             self.frame = (w, h);
             self.pointer = (w / 2, h / 2);
         }
-        if w == 0 || h == 0 || info.mode == RenderMode::Blank {
-            None
-        } else {
-            rows
-        }
+        w != 0 && h != 0 && info.mode != RenderMode::Blank
     }
 
-    fn render_guest(&mut self) -> std::ops::Range<usize> {
+    fn render_guest(&mut self) {
         let info = self.machine.vga().mode_info();
         // Native 80-column text fills the panel; integer scale shows the
         // 720x400 text 1:1 around the cursor instead.
@@ -643,36 +609,14 @@ impl Session<'_> {
                     &colors,
                     self.blink_phase.is_multiple_of(2),
                 );
-                self.machine.clear_frame_dirty();
-                self.native_text = true;
-                self.guest_layout = None;
-                self.scanout = None;
-                return 0..self.guest.height as usize;
+                return;
             }
         }
-        self.native_text = false;
-        let Some(mut rows) = self.render_rgba(info) else {
-            self.guest.fill(BLACK);
-            self.guest_layout = None;
-            return 0..self.guest.height as usize;
-        };
-        // On Horizon a CPU menu preview consumed the VGA damage without uploading it.
-        #[cfg(target_os = "horizon")]
-        {
-            self.scanout = None;
-        }
-        let (w, h) = self.frame;
-        let (from, to) = self.guest_rects(w, h, info.mode == RenderMode::Text);
-        let full = self.guest_layout.replace((from, to)) != Some((from, to)) || self.redraw;
-        if full {
-            self.guest.fill(BLACK);
-            rows = 0..h as usize;
-        }
-        let band = self.guest.blit_rows(to, &self.rgba, w as usize, from, rows);
-        if full {
-            0..self.guest.height as usize
-        } else {
-            band
+        self.guest.fill(BLACK);
+        if self.render_rgba(info) {
+            let (w, h) = self.frame;
+            let (from, to) = self.guest_rects(w, h, info.mode == RenderMode::Text);
+            self.guest.blit_samples(to, &self.rgba, w as usize, from);
         }
     }
 
@@ -750,10 +694,6 @@ impl Session<'_> {
             self.guest = Canvas::with_horizontal_samples(w, h, device.horizontal_samples());
         }
         if device.display() != VmDisplay::Hdmi {
-            #[cfg(target_os = "horizon")]
-            {
-                self.scanout = None;
-            }
             self.render_guest();
         }
     }
