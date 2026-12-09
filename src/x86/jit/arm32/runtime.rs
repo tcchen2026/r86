@@ -44,8 +44,10 @@ use hashbrown::HashMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
-const HEAT: usize = 4096;
-pub(crate) const HOT: u8 = 16;
+const HEAT_BITS: u32 = 13;
+const HEAT: usize = 1 << HEAT_BITS;
+const COUNT_BITS: u32 = 4;
+pub(crate) const HOT: u8 = 1 << COUNT_BITS;
 // A cold Win16 entry is sampled after a shared interpreter slice. Several
 // such visits already represent substantially more execution than single steps.
 const PM16_COLD_STEPS: u64 = 128;
@@ -163,8 +165,8 @@ pub struct Engine {
     interpret: u32,
     shared_words: usize,
     blocks: HashMap<Key, Entry, BuildHasherDefault<KeyHasher>>,
-    /// Visits of not yet admitted entries: (EIP, count), direct-mapped.
-    heat: Box<[(u32, u8)]>,
+    /// Direct-mapped hotness hints, with four visit bits per word.
+    heat: Box<[u32]>,
     /// Two planes (supervisor, user) of [eip, code] pairs.
     table: Box<[[u32; 2]]>,
     /// Table indices filled since the last clear.
@@ -224,7 +226,7 @@ impl Engine {
             interpret: (entry + shared.interpret * 4) as u32,
             shared_words: shared.words.len(),
             blocks: HashMap::default(),
-            heat: alloc::vec![(0, 0); HEAT].into_boxed_slice(),
+            heat: alloc::vec![0; HEAT].into_boxed_slice(),
             table: alloc::vec![[0, miss]; 2 * PLANE].into_boxed_slice(),
             filled: Vec::new(),
             pages: alloc::vec![(0, core::ptr::null()); 2 * PLANE].into_boxed_slice(),
@@ -442,22 +444,34 @@ impl Engine {
                 Lookup::Native(block)
             });
         }
-        let heat = &mut self.heat
-            [(cpu.eip ^ (cpu.eip >> 12) ^ (hit.backing.0 as u32 >> 7)) as usize & (HEAT - 1)];
-        if heat.0 != cpu.eip {
-            *heat = (cpu.eip, 1);
-            return Ok(Lookup::Cold);
-        }
-        heat.1 += 1;
-        let threshold = if cfg!(feature = "jit-arm32-pm16") && cpu.code_default16() {
-            3
+        let hash = cpu.eip ^ (cpu.eip >> 12) ^ (hit.backing.0 as u32 >> 7);
+        let (slot, tag, threshold) = if cfg!(feature = "jit-arm32-pm16") && cpu.code_default16() {
+            // Preserve the Win16 address mapping and its three-visit threshold.
+            (
+                (hash as usize & (HEAT / 2 - 1)) * 2,
+                (1 << 31) | (cpu.eip << COUNT_BITS),
+                3,
+            )
         } else {
-            HOT
+            // The slot supplies the upper bits of the hash. Store its remaining
+            // bits alongside the count so 8,192 hints still fit in 32 KiB.
+            let mixed = hash.wrapping_mul(0x9e37_79b9);
+            let slot = (mixed >> (32 - HEAT_BITS)) as usize;
+            let tag = (mixed & (u32::MAX >> HEAT_BITS)) << COUNT_BITS;
+            (slot, tag, u32::from(HOT))
         };
-        if heat.1 < threshold {
+        let heat = &mut self.heat[slot];
+        let count_mask = u32::from(HOT - 1);
+        let visits = 1 + if *heat & !count_mask == tag {
+            *heat & count_mask
+        } else {
+            0
+        };
+        if visits < threshold {
+            *heat = tag | visits;
             return Ok(Lookup::Cold);
         }
-        *heat = (0, 0);
+        *heat = 0;
         if self.blocks.len() >= BLOCKS {
             self.clear(bus)?;
         }
