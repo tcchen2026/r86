@@ -12,8 +12,9 @@
 //! The 3DS frontend enables `jit-arm32-pm16` and also admits protected
 //! 16-bit CS with a limit up to 64 KiB and SS.B=0. Blocks qualify CS limits,
 //! check data segment rights and bounds, and share the same 4 MiB arena.
-//! A Win16 byte XCHG on a resident writable VGA mapping calls the VGA device
-//! in the native block. Cold Win16 code runs in short interpreter batches.
+//! On resident writable VGA mappings a Win16 byte XCHG reads then writes.
+//! A flat PM32 MOV [r32],r8 to the legacy aperture uses its existing latches.
+//! Both can continue in the native block. Cold Win16 code runs in short interpreter batches.
 //! On an unresolved memory miss the interpreter executes one instruction.
 //! The engine can resume at its compiled successor after checking the guest
 //! PC, code, mappings and deadline.

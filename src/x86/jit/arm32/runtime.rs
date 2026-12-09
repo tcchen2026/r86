@@ -62,7 +62,7 @@ const PLANE: usize = 1 << TABLE_BITS;
 type Key = (u64, u64);
 
 #[cfg(feature = "jit-arm32-pm16")]
-extern "C" fn vga_xchg(frame: &Frame, linear: u32, value: u32) -> u32 {
+extern "C" fn vga_byte(frame: &Frame, linear: u32, value: u32, exchange: u32) -> u32 {
     // The invocation owns both objects until native code returns. Only
     // control state, the resident page tables and the device are accessed.
     let (cpu, bus) = unsafe {
@@ -71,9 +71,23 @@ extern "C" fn vga_xchg(frame: &Frame, linear: u32, value: u32) -> u32 {
             &mut *(frame.bus as *mut HostBus),
         )
     };
-    crate::x86::mmu::resident_write_phys(cpu, bus, LinearAddr(linear))
-        .and_then(|phys| bus.vga_exchange_byte(phys, value as u8))
-        .map_or(256, u32::from)
+    let Some(phys) = crate::x86::mmu::resident_write_phys(cpu, bus, LinearAddr(linear)) else {
+        return 256;
+    };
+    if exchange != 0 {
+        return bus
+            .vga_exchange_byte(phys, value as u8)
+            .map_or(256, u32::from);
+    }
+    // In the legacy VGA aperture the only device write grant is VGA. The
+    // scalar bus write applies the current mode, masks and existing latches.
+    if !crate::devices::PcVga::contains_legacy(phys.0) || !bus.device_write_width_supported(phys, 1)
+    {
+        return 256;
+    }
+    bus.write_phys_u8(phys, value as u8)
+        .expect("qualified VGA byte write");
+    0
 }
 
 /// Mixes the two key words; the default byte hasher is needlessly slow here.
@@ -543,7 +557,7 @@ impl Engine {
             #[cfg(feature = "jit-arm32-pm16")]
             {
                 frame.pm16_segments = cpu.arm_pm16_segments.as_ptr() as usize as u32;
-                frame.vga_xchg = vga_xchg as *const () as usize as u32;
+                frame.vga_byte = vga_byte as *const () as usize as u32;
                 frame.cpu = core::ptr::from_ref(&*cpu) as usize as u32;
                 frame.bus = core::ptr::from_mut(&mut *bus) as usize as u32;
             }

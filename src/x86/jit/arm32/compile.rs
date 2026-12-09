@@ -87,7 +87,7 @@ pub struct Frame {
     #[cfg(feature = "jit-arm32-pm16")]
     pub string_control: u32,
     #[cfg(feature = "jit-arm32-pm16")]
-    pub vga_xchg: u32,
+    pub vga_byte: u32,
     #[cfg(feature = "jit-arm32-pm16")]
     pub cpu: u32,
     #[cfg(feature = "jit-arm32-pm16")]
@@ -494,6 +494,8 @@ impl Lower {
         let mut terminated = false;
         #[cfg(feature = "jit-arm32-pm16")]
         let mut continuations = Vec::new();
+        #[cfg(feature = "jit-arm32-pm16")]
+        let mut vga_stores = Vec::new();
         for (index, instruction) in block.instructions.iter().enumerate() {
             terminated =
                 self.instruction(index, instruction.op, instruction.next_eip, needed[index]);
@@ -511,6 +513,28 @@ impl Lower {
                 self.clobber();
                 continuations.push((index, self.a.offset()));
             }
+            #[cfg(feature = "jit-arm32-pm16")]
+            if !self.code16()
+                && let Op::Store {
+                    address:
+                        Address {
+                            bits: 32,
+                            base: Some(base),
+                            index: None,
+                            displacement: 0,
+                            segment: SegmentReg::Ds | SegmentReg::Es | SegmentReg::Ss,
+                            ..
+                        },
+                    bits: 8,
+                    src: Value::Register(src),
+                } = instruction.op
+            {
+                // The block proves this segment flat and writable. At its sole
+                // guard miss the base and source are still in guest registers.
+                let next = self.a.label();
+                self.a.bind(next);
+                vga_stores.push((index, base, src, next));
+            }
         }
         if !terminated {
             let last = block.instructions.last().unwrap();
@@ -518,9 +542,25 @@ impl Lower {
         }
         #[cfg(feature = "jit-arm32-pm16")]
         let mut continuations = continuations.into_iter().peekable();
+        #[cfg(feature = "jit-arm32-pm16")]
+        let mut vga_stores = vga_stores.into_iter().peekable();
         for (label, code) in core::mem::take(&mut self.misses) {
             let index = code as usize - 1;
             self.a.bind(label);
+            #[cfg(feature = "jit-arm32-pm16")]
+            if let Some((_, base, src, next)) = vga_stores.next_if(|v| v.0 == index) {
+                let interpret = self.a.label();
+                self.a.ldr(R12, FRAME, field(offset_of!(Frame, vga_byte)));
+                self.a.cmp(R12, Operand::Imm(0));
+                self.a.b_cond(Cond::Eq, interpret);
+                self.a.mov(R1, guest(base));
+                self.a.extend(8, false, R2, guest(src.index), src.shift);
+                self.a.mov(R3, Operand::Imm(0)); // write only
+                self.call_frame();
+                self.a.cmp(R0, Operand::Imm(256));
+                self.a.b_cond(Cond::Cc, next);
+                self.a.bind(interpret);
+            }
             self.a.ldr(R1, FRAME, REMAINING);
             self.a
                 .dp(Dp::Add, false, R1, R1, Operand::Imm(count - index as u32));
@@ -2150,11 +2190,12 @@ impl Lower {
                     let done = self.a.label();
                     self.a.b(done);
                     self.a.bind(vga);
-                    self.a.ldr(R12, FRAME, field(offset_of!(Frame, vga_xchg)));
+                    self.a.ldr(R12, FRAME, field(offset_of!(Frame, vga_byte)));
                     self.a.cmp(R12, Operand::Imm(0));
                     self.a.b_cond(Cond::Eq, miss);
                     self.a.mov(R1, linear);
                     self.a.extend(8, false, R2, guest(src.index), src.shift);
+                    self.a.mov(R3, Operand::Imm(1)); // read before write
                     self.call_frame();
                     self.a.cmp(R0, Operand::Imm(256));
                     self.a.b_cond(Cond::Cs, miss);
