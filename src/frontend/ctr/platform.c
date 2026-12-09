@@ -1,5 +1,6 @@
 #include <3ds.h>
 #include <malloc.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,8 +16,21 @@ u32 __ctru_heap_size = R86_APP_HEAP_MIB << 20;
 u32 __stacksize__ = 2 << 20;
 static void *sockets;
 static void shutdown_console(void);
-bool r86_video_init(void);
-void r86_video_exit(void);
+static atomic_uint top_vblanks;
+
+static void top_vblank(void *unused) {
+    (void)unused;
+    atomic_fetch_add_explicit(&top_vblanks, 1, memory_order_relaxed);
+}
+
+u32 r86_3ds_vblanks(void) {
+    return atomic_load_explicit(&top_vblanks, memory_order_relaxed);
+}
+
+bool r86_3ds_is_new(void) {
+    bool is_new = false;
+    return R_SUCCEEDED(APT_CheckNew3DS(&is_new)) && is_new;
+}
 
 int r86_3ds_init(void) {
     gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
@@ -29,7 +43,7 @@ int r86_3ds_init(void) {
     consoleInit(GFX_BOTTOM, NULL);
     osSetSpeedupEnable(true);
     if (atexit(shutdown_console)) return -1;
-    if (!r86_video_init()) return -1;
+    gspSetEventCallback(GSPGPU_EVENT_VBlank0, top_vblank, NULL, false);
     int rc = romfsInit();
     if (rc) return rc;
     chdir("sdmc:/");
@@ -56,8 +70,28 @@ void r86_3ds_error(const char *text) {
 static void shutdown_console(void) {
     if (sockets) { socExit(); free(sockets); sockets = NULL; }
     romfsExit();
-    r86_video_exit();
+    gspSetEventCallback(GSPGPU_EVENT_VBlank0, NULL, NULL, false);
     gfxExit();
+}
+
+// libctru returns the back buffer in portrait order. Each band writes a
+// whole 32-byte cache line per column before moving to the next column.
+bool r86_3ds_present(const u16 *pixels, size_t count) {
+    while (gspIsPresentPending(GFX_TOP)) gspWaitForVBlank();
+    u16 rows, columns;
+    u16 *fb = (u16 *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &rows, &columns);
+    if (!fb || rows != 240 || count != (size_t)columns * rows) return false;
+    for (unsigned y = 0; y < rows; y += 16) {
+        for (unsigned x = 0; x < columns; x++) {
+            u16 *dst = fb + x * rows + (rows - y - 16);
+            const u16 *src = pixels + y * columns + x;
+            for (unsigned i = 0; i < 16; i++)
+                dst[15-i] = src[i * columns];
+        }
+    }
+    if (R_FAILED(GSPGPU_FlushDataCache(fb, count * sizeof(*fb)))) return false;
+    gfxScreenSwapBuffers(GFX_TOP, false);
+    return true;
 }
 
 struct Input { u32 held; s16 dx, dy; };

@@ -49,7 +49,6 @@ pub enum UiKey {
     Char(char),
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {
     pub x: i32,
@@ -143,15 +142,7 @@ impl Canvas {
         cx
     }
 
-    /// Fit in square layout coordinates, then round once at framebuffer
-    /// precision. The handheld view caps enlargement at 2x.
-    #[cfg(test)]
-    pub fn blit_aspect_rgba(&mut self, rgba: &[u8], stride: usize, from: Rect) {
-        if let Some(to) = self.aspect_rect(from) {
-            self.blit_samples(to, rgba, stride, from);
-        }
-    }
-
+    /// Fit in square layout coordinates, then round once at framebuffer precision.
     pub(super) fn aspect_rect(&self, from: Rect) -> Option<Rect> {
         if from.w <= 0 || from.h <= 0 || self.width <= 0 || self.height <= 0 {
             return None;
@@ -188,15 +179,12 @@ impl Canvas {
         );
     }
 
+    #[cfg(not(target_os = "horizon"))]
     pub(super) fn blit_samples(&mut self, to: Rect, rgba: &[u8], stride: usize, from: Rect) {
         if to.w <= 0 || to.h <= 0 || from.w <= 0 || from.h <= 0 {
             return;
         }
         let clip = to.y.max(0)..(to.y + to.h).min(self.height);
-        if self.horizontal_samples == 2 || cfg!(target_os = "horizon") {
-            self.blit_nearest(to, rgba, stride, from, clip);
-            return;
-        }
         if from.w == 2 * to.w && from.h == 2 * to.h {
             self.blit_half_rgba(to, rgba, stride, from, clip);
             return;
@@ -242,26 +230,7 @@ impl Canvas {
         }
     }
 
-    // CPU previews beneath the handheld menus use the GPU's nearest texel convention.
-    pub(super) fn blit_nearest(
-        &mut self,
-        to: Rect,
-        rgba: &[u8],
-        stride: usize,
-        from: Rect,
-        clip: std::ops::Range<i32>,
-    ) {
-        let columns = self.columns();
-        for y in clip {
-            let sy = from.y + ((2 * (y - to.y) + 1) * from.h) / (2 * to.h);
-            for x in to.x.max(0)..(to.x + to.w).min(columns) {
-                let sx = from.x + ((2 * (x - to.x) + 1) * from.w) / (2 * to.w);
-                let at = 4 * (sy as usize * stride + sx as usize);
-                self.pixels[(y * columns + x) as usize] = rgb(rgba[at], rgba[at + 1], rgba[at + 2]);
-            }
-        }
-    }
-
+    #[cfg(not(target_os = "horizon"))]
     fn blit_half_rgba(
         &mut self,
         to: Rect,
@@ -577,122 +546,6 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wide_vga_preserves_columns_and_samples_row_pairs() {
-        let mut c = Canvas::with_horizontal_samples(400, 240, 2);
-        let stride = 647;
-        let mut rgba = vec![0; stride * 482 * 4];
-        let from = Rect {
-            x: 3,
-            y: 2,
-            w: 640,
-            h: 480,
-        };
-        for y in 0..480 {
-            for x in 0..640 {
-                let i = ((y + 2) * stride + x + 3) * 4;
-                rgba[i..i + 4].copy_from_slice(&[
-                    if x % 2 == 0 { 255 } else { 0 },
-                    if y % 2 == 0 { 255 } else { 0 },
-                    (y / 2) as u8,
-                    (x ^ y) as u8,
-                ]);
-            }
-        }
-        c.fill(ACCENT);
-        c.blit_aspect_rgba(&rgba, stride, from);
-        for (y, row) in c.pixels.chunks_exact(800).enumerate() {
-            for (x, &pixel) in row.iter().enumerate() {
-                let want = if (80..720).contains(&x) {
-                    rgb(if x % 2 == 0 { 255 } else { 0 }, 0, y as u8)
-                } else {
-                    ACCENT
-                };
-                assert_eq!(pixel, want, "sample ({x},{y})");
-            }
-        }
-
-        // An odd sample width must survive fitting in logical coordinates.
-        let mut small = Canvas::with_horizontal_samples(5, 2, 2);
-        small.blit_aspect_rgba(
-            &[255; 5 * 4 * 4],
-            5,
-            Rect {
-                x: 0,
-                y: 0,
-                w: 5,
-                h: 4,
-            },
-        );
-        assert_eq!(
-            &small.pixels[..10],
-            &[0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn nearest_preview_preserves_single_rows_and_adjacent_wide_columns() {
-        let mut c = Canvas::with_horizontal_samples(2, 2, 2);
-        let rgba: Vec<_> = (0..16u8).flat_map(|v| [v * 16, 0, 0, 255]).collect();
-        c.blit_samples(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 4,
-                h: 2,
-            },
-            &rgba,
-            4,
-            Rect {
-                x: 0,
-                y: 0,
-                w: 4,
-                h: 4,
-            },
-        );
-        assert_eq!(
-            c.pixels,
-            [4u8, 5, 6, 7, 12, 13, 14, 15].map(|v| rgb(v * 16, 0, 0))
-        );
-    }
-
-    #[test]
-    fn wide_fractional_scale_selects_nearest_texels() {
-        let mut c = Canvas::with_horizontal_samples(2, 2, 2);
-        let to = Rect {
-            x: 0,
-            y: 0,
-            w: 2,
-            h: 2,
-        };
-        let image = |width: usize| -> Vec<u8> {
-            (0..3)
-                .flat_map(|y| {
-                    (0..width).flat_map(move |x| [if x == 1 { 200 } else { 0 }, 120 * y, 255, 255])
-                })
-                .collect()
-        };
-        for (width, red) in [(5, [0, 200, 0, 0]), (2, [0, 0, 200, 200])] {
-            c.blit_rgba(
-                to,
-                &image(width),
-                width,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: width as i32,
-                    h: 3,
-                },
-            );
-            for (y, green) in [0, 240].into_iter().enumerate() {
-                assert_eq!(
-                    &c.pixels[y * 4..y * 4 + 4],
-                    &red.map(|r| rgb(r, green, 255))
-                );
-            }
-        }
-    }
 
     #[test]
     fn wide_menu_uses_square_logical_pixels() {

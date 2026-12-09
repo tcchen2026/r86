@@ -1,10 +1,6 @@
 //! libctru display and input for the shared handheld library and session.
 use super::device::{Device, KeyEvent, request_stop};
-use super::{
-    guest_os, keymap as key,
-    ui::{Canvas, Rect},
-    vm_store,
-};
+use super::{guest_os, keymap as key, ui::Canvas, vm_store};
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -70,59 +66,24 @@ unsafe extern "C" {
     fn r86_3ds_init() -> i32;
     fn r86_3ds_error(text: *const c_char);
     fn gfxIsWide() -> bool;
-    fn C3D_FrameCounter(screen: i32) -> u32;
+    fn r86_3ds_vblanks() -> u32;
+    fn r86_3ds_is_new() -> bool;
     fn r86_3ds_present(pixels: *const u16, count: usize) -> bool;
-    fn r86_3ds_guest(
-        rgba: *const u8,
-        w: i32,
-        h: i32,
-        src: Rect,
-        dst: Rect,
-        canvas: *const u16,
-        overlays: *const Rect,
-        count: u32,
-    ) -> bool;
-    fn r86_video_release_guest();
     fn r86_3ds_poll(input: &mut Input) -> i32;
     fn r86_3ds_keyboard(text: *mut c_char, capacity: usize, initial: *const c_char) -> bool;
 }
 
-pub(super) fn release_guest_video() {
-    unsafe { r86_video_release_guest() };
-}
-
-pub(super) fn present_guest(
-    rgba: &[u8],
-    size: (i32, i32),
-    src: Rect,
-    dst: Rect,
-    canvas: &Canvas,
-    overlays: &[Rect],
-) -> Result<(), String> {
-    let (w, h) = size;
-    debug_assert_eq!(rgba.len(), w as usize * h as usize * 4);
-    debug_assert!(src.x >= 0 && src.y >= 0 && src.x + src.w <= w && src.y + src.h <= h);
-    if unsafe {
-        r86_3ds_guest(
-            rgba.as_ptr(),
-            w,
-            h,
-            src,
-            dst,
-            canvas.pixels.as_ptr(),
-            overlays.as_ptr(),
-            overlays.len() as u32,
-        )
-    } {
+fn present(pixels: &[u16]) -> Result<(), String> {
+    if unsafe { r86_3ds_present(pixels.as_ptr(), pixels.len()) } {
         Ok(())
     } else {
-        Err(format!(
-            "Cannot draw the {w}×{h} guest image on the 3DS GPU"
-        ))
+        Err("Cannot present the 3DS top framebuffer".into())
     }
 }
 
 pub struct Console {
+    is_new: bool,
+    renderer: super::ctr_display::Renderer,
     held: u32,
     delta: (i32, i32),
     events: Vec<KeyEvent>,
@@ -158,6 +119,8 @@ impl Console {
             eprintln!("{message}");
         }));
         Ok(Self {
+            is_new: unsafe { r86_3ds_is_new() },
+            renderer: Default::default(),
             held: 0,
             delta: (0, 0),
             events: Vec::new(),
@@ -205,18 +168,24 @@ impl Device for Console {
         if unsafe { gfxIsWide() } { 2 } else { 1 }
     }
     fn auto_refresh_hz(&self) -> u8 {
-        20
+        if self.is_new { 20 } else { 10 }
     }
     fn guest_frame_slot(&self, _elapsed: Duration, hz: u8) -> u64 {
-        // citro3d advances this counter from the top LCD's VBlank interrupt.
-        super::device::vblank_slot(unsafe { C3D_FrameCounter(0) }, hz)
+        super::device::vblank_slot(unsafe { r86_3ds_vblanks() }, hz)
     }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
-        if unsafe { r86_3ds_present(canvas.pixels.as_ptr(), canvas.pixels.len()) } {
-            Ok(())
-        } else {
-            Err("Cannot draw the 3DS UI".into())
-        }
+        present(&canvas.pixels)
+    }
+    fn present_graphics(
+        &mut self,
+        map: &std::sync::Arc<super::ctr_display::Nearest>,
+        rows: r86::devices::vga::VgaRows<'_>,
+        strip: &[u16],
+    ) -> Result<(), String> {
+        present(
+            self.renderer
+                .graphics(map, &rows.decoder, |_, y| rows.row(y), strip),
+        )
     }
     fn read(&mut self, out: &mut Vec<KeyEvent>) {
         self.poll();

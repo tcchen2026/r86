@@ -31,6 +31,9 @@ mod cardputer;
 #[cfg(target_os = "horizon")]
 #[path = "../ctr/device.rs"]
 mod ctr;
+#[cfg(any(target_os = "horizon", test))]
+#[path = "../ctr/display.rs"]
+mod ctr_display;
 mod device;
 mod keymap;
 #[cfg(not(target_os = "horizon"))]

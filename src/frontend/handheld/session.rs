@@ -115,6 +115,10 @@ struct Session<'a> {
     /// Approximate guest pointer position, for wide frames at integer scale.
     pointer: (i32, i32),
     modifiers: Modifiers,
+    #[cfg(target_os = "horizon")]
+    nearest: Option<std::sync::Arc<super::ctr_display::Nearest>>,
+    #[cfg(target_os = "horizon")]
+    line: Vec<u16>,
     rgba: Vec<u8>,
     frame: (i32, i32),
     guest: Canvas,
@@ -219,6 +223,10 @@ fn run_locked(
         buttons: Ps2ButtonState::default(),
         pointer: (0, 0),
         modifiers: Modifiers::default(),
+        #[cfg(target_os = "horizon")]
+        nearest: None,
+        #[cfg(target_os = "horizon")]
+        line: Vec::new(),
         rgba: Vec::new(),
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
@@ -245,8 +253,6 @@ fn run_locked(
         session.notify(&format!("{}: r86 menu", device.menu_keys()));
     }
     let result = session.run(device, canvas);
-    #[cfg(target_os = "horizon")]
-    super::ctr::release_guest_video();
     run_log::poll(&session.machine);
     let display_closed = device.set_display(VmDisplay::Lcd, &session.vm.name);
     let flushed = session.machine.flush_disks();
@@ -487,14 +493,22 @@ impl Session<'_> {
             self.event(&format!("display {mode}"));
         }
         #[cfg(target_os = "horizon")]
+        if !matches!(info.mode, RenderMode::Blank | RenderMode::Text)
+            && info.width != 0
+            && info.height != 0
         {
-            let native_text = info.mode == RenderMode::Text
-                && self.view != View::Integer
-                && text80::fits(&self.machine.vga().text_snapshot(), &self.guest);
-            if info.mode != RenderMode::Blank && info.width != 0 && info.height != 0 && !native_text
-            {
-                return self.present_gpu_guest(canvas, info, note);
-            }
+            let map = self.nearest_map(info);
+            let clear = |c: &mut Canvas, r| c.rect(r, BLACK);
+            let keyboard = self.osk_shown.then(|| self.osk.draw(canvas, clear));
+            let bottom = keyboard.map_or(canvas.height, |r| r.y);
+            let top = note.map_or(bottom, |text| draw_toast(canvas, text, bottom, clear).y);
+            let strip = &canvas.pixels[(top.max(0) * canvas.columns()) as usize..];
+            let rows = self
+                .machine
+                .vga()
+                .graphics_rows()
+                .expect("graphics scanout");
+            return device.present_graphics(&map, rows, strip);
         }
         let layer = device.guest_layer() && self.render_rgba(info);
         if !layer {
@@ -532,48 +546,25 @@ impl Session<'_> {
     }
 
     #[cfg(target_os = "horizon")]
-    fn present_gpu_guest(
-        &mut self,
-        canvas: &mut Canvas,
-        info: VgaModeInfo,
-        note: Option<&str>,
-    ) -> Result<(), String> {
-        let (w, h) = (i32::from(info.width), i32::from(info.height));
-        if !self.render_rgba(info) {
-            return Err("Invalid 3DS guest scanout".into());
-        }
-        let (src, dst) = self.guest_rects(w, h, info.mode == RenderMode::Text);
-        let backdrop = |c: &mut Canvas, area: Rect| {
-            c.rect(area, BLACK);
-            let first = area.y.max(dst.y).max(0);
-            let end = (area.y + area.h).min(dst.y + dst.h).min(c.height);
-            c.blit_nearest(dst, &self.rgba, w as usize, src, first..end);
+    fn nearest_map(&mut self, info: VgaModeInfo) -> std::sync::Arc<super::ctr_display::Nearest> {
+        self.set_frame_size(info);
+        let (from, to) =
+            self.guest_rects(self.frame.0, self.frame.1, info.mode == RenderMode::Text);
+        let geometry = super::ctr_display::Geometry {
+            size: (info.width, info.height),
+            from,
+            to,
+            columns: self.guest.columns() as usize,
         };
-        let keyboard = self.osk_shown.then(|| self.osk.draw(canvas, backdrop));
-        let bottom = keyboard.map_or(canvas.height, |r| r.y);
-        let toast = note.map(|text| draw_toast(canvas, text, bottom, backdrop));
-        let mut overlays = [Rect {
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
-        }; 2];
-        let mut count = 0;
-        for r in [keyboard, toast].into_iter().flatten() {
-            let left = r.x.clamp(0, canvas.width);
-            let right = (r.x + r.w).clamp(left, canvas.width);
-            let top = r.y.clamp(0, canvas.height);
-            let end = (r.y + r.h).clamp(top, canvas.height);
-            let samples = canvas.columns() / canvas.width;
-            overlays[count] = Rect {
-                x: left * samples,
-                y: top,
-                w: (right - left) * samples,
-                h: end - top,
-            };
-            count += 1;
+        super::ctr_display::Nearest::for_geometry(&mut self.nearest, geometry).clone()
+    }
+
+    fn set_frame_size(&mut self, info: VgaModeInfo) {
+        let size = (i32::from(info.width), i32::from(info.height));
+        if self.frame != size {
+            self.frame = size;
+            self.pointer = (size.0 / 2, size.1 / 2);
         }
-        super::ctr::present_guest(&self.rgba, (w, h), src, dst, canvas, &overlays[..count])
     }
 
     fn render_rgba(&mut self, info: VgaModeInfo) -> bool {
@@ -583,10 +574,7 @@ impl Session<'_> {
             .vga()
             .render_rgba(&mut self.rgba)
             .expect("sized guest RGBA buffer");
-        if self.frame != (w, h) {
-            self.frame = (w, h);
-            self.pointer = (w / 2, h / 2);
-        }
+        self.set_frame_size(info);
         w != 0 && h != 0 && info.mode != RenderMode::Blank
     }
 
@@ -613,6 +601,26 @@ impl Session<'_> {
             }
         }
         self.guest.fill(BLACK);
+        #[cfg(target_os = "horizon")]
+        if info.width != 0 && info.height != 0 && info.mode != RenderMode::Blank {
+            let map = self.nearest_map(info);
+            if let Some(rows) = self.machine.vga().graphics_rows() {
+                // Background for the paused VM menu.
+                map.draw(&mut self.guest.pixels, &mut self.line, |_, y, out| {
+                    rows.decoder.rgb565(rows.row(y), out)
+                });
+            } else {
+                // Integer zoom and non-80-column text retain the guest font raster.
+                self.render_rgba(info);
+                map.draw(&mut self.guest.pixels, &mut self.line, |_, y, out| {
+                    let start = usize::from(y) * usize::from(info.width) * 4;
+                    for (dst, p) in out.iter_mut().zip(self.rgba[start..].chunks_exact(4)) {
+                        *dst = ui::rgb(p[0], p[1], p[2]);
+                    }
+                });
+            }
+        }
+        #[cfg(not(target_os = "horizon"))]
         if self.render_rgba(info) {
             let (w, h) = self.frame;
             let (from, to) = self.guest_rects(w, h, info.mode == RenderMode::Text);
@@ -620,7 +628,7 @@ impl Session<'_> {
         }
     }
 
-    /// Source pixels and destination LCD samples for both CPU and GPU presentation.
+    /// Source pixels and destination LCD samples for the selected view.
     fn guest_rects(&self, w: i32, h: i32, text: bool) -> (Rect, Rect) {
         let c = &self.guest;
         let whole = Rect { x: 0, y: 0, w, h };

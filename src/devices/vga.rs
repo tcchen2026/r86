@@ -55,6 +55,96 @@ pub struct VgaModeInfo {
     pub stride: u32,
 }
 
+/// Visible bytes of a graphics scanline. A row cut off by VRAM can be short.
+pub struct VgaRows<'a> {
+    pub decoder: RowDecoder,
+    data: &'a [u8],
+    stride: usize,
+    row_bytes: usize,
+}
+
+impl VgaRows<'_> {
+    pub fn row(&self, y: u16) -> &[u8] {
+        let data = self.data.get(usize::from(y) * self.stride..).unwrap_or(&[]);
+        &data[..self.row_bytes.min(data.len())]
+    }
+}
+
+/// A graphics mode's pixel format and effective DAC colors, independent of VRAM.
+#[derive(Clone)]
+pub enum RowDecoder {
+    Indexed([[u8; 4]; 256]),
+    Planar([[u8; 4]; 16]),
+    Bgr555,
+    Bgr565,
+    Bgr24,
+    Bgr32,
+    Black,
+}
+
+impl RowDecoder {
+    pub fn rgb565(&self, src: &[u8], out: &mut [u16]) {
+        self.decode(src, out, |[r, g, b, _]| {
+            ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
+        });
+    }
+
+    fn decode<P: Copy>(&self, src: &[u8], out: &mut [P], pack: impl Fn([u8; 4]) -> P) {
+        match self {
+            Self::Indexed(palette) => {
+                let n = out.len().min(src.len());
+                for (p, &index) in out[..n].iter_mut().zip(src) {
+                    *p = pack(palette[usize::from(index)]);
+                }
+                out[n..].fill(pack(palette[0]));
+            }
+            Self::Planar(palette) => {
+                // Spread each plane byte across eight nibbles, MSB first.
+                const BITS: [u32; 256] = {
+                    let mut bits = [0; 256];
+                    let mut i = 1;
+                    while i < 256 {
+                        bits[i] = (bits[i >> 1] << 4) | (i as u32 & 1);
+                        i += 1;
+                    }
+                    bits
+                };
+                let (planes, _) = src.as_chunks::<4>();
+                for (i, group) in out.chunks_mut(8).enumerate() {
+                    let [a, b, c, d] = planes.get(i).copied().unwrap_or_default();
+                    let mut indices = BITS[a as usize]
+                        | (BITS[b as usize] << 1)
+                        | (BITS[c as usize] << 2)
+                        | (BITS[d as usize] << 3);
+                    for pixel in group {
+                        *pixel = pack(palette[(indices >> 28) as usize]);
+                        indices <<= 4;
+                    }
+                }
+            }
+            Self::Bgr555 => packed_row(src, out, |p| pack(rgb555_to_rgba(u16::from_le_bytes(p)))),
+            Self::Bgr565 => packed_row(src, out, |p| pack(rgb565_to_rgba(u16::from_le_bytes(p)))),
+            Self::Bgr24 => packed_row(src, out, |[b, g, r]| pack([r, g, b, 255])),
+            Self::Bgr32 => packed_row(src, out, |[b, g, r, _]| pack([r, g, b, 255])),
+            Self::Black => out.fill(pack([0, 0, 0, 255])),
+        }
+    }
+}
+
+// Missing components of a final partial pixel and all unbacked pixels read as zero.
+fn packed_row<const N: usize, P: Copy>(src: &[u8], out: &mut [P], color: impl Fn([u8; N]) -> P) {
+    let (words, tail) = src.as_chunks::<N>();
+    for (dst, &word) in out.iter_mut().zip(words) {
+        *dst = color(word);
+    }
+    if let Some((pixel, rest)) = out.get_mut(words.len()..).and_then(|s| s.split_first_mut()) {
+        let mut partial = [0; N];
+        partial[..tail.len()].copy_from_slice(tail);
+        *pixel = color(partial);
+        rest.fill(color([0; N]));
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextSnapshot {
     pub cols: u16,
@@ -1082,10 +1172,14 @@ impl PcVga {
         match info.mode {
             RenderMode::Blank => out[..needed].fill(0),
             RenderMode::Text => self.render_text(out, info.width as usize, info.height as usize),
-            RenderMode::Chain4 => self.render_256(out, &info),
-            RenderMode::Planar if info.bpp == 8 => self.render_256(out, &info),
-            RenderMode::Planar => self.render_planar(out, &info, self.crtc_start_addr() as usize),
-            RenderMode::Vbe => self.render_vbe(out, &info),
+            _ if needed != 0 => {
+                let rows = self.graphics_rows_for(info);
+                let (pixels, _) = out[..needed].as_chunks_mut::<4>();
+                for (y, row) in pixels.chunks_exact_mut(usize::from(info.width)).enumerate() {
+                    rows.decoder.decode(rows.row(y as u16), row, |rgba| rgba);
+                }
+            }
+            _ => {}
         }
         Some(info)
     }
@@ -1415,119 +1509,49 @@ impl PcVga {
         }
     }
 
-    fn render_256(&self, out: &mut [u8], info: &VgaModeInfo) {
-        let width = info.width as usize;
-        let start = self.crtc_start_addr() as usize * 4;
-        for y in 0..info.height as usize {
-            for x in 0..width {
-                let index = start + y * info.stride as usize + x;
-                let color =
-                    self.palette_rgba(self.vram.get(index).copied().unwrap_or(0) & self.pel_mask);
-                put_rgba(out, width, x, y, color);
-            }
+    pub fn graphics_rows(&self) -> Option<VgaRows<'_>> {
+        let info = self.mode_info();
+        match info.mode {
+            RenderMode::Blank | RenderMode::Text => None,
+            _ => Some(self.graphics_rows_for(info)),
         }
     }
 
-    fn planar_palette(&self) -> [[u8; 4]; 16] {
-        core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]))
-    }
-
-    fn render_planar(&self, out: &mut [u8], info: &VgaModeInfo, start: usize) {
-        let palette = self.planar_palette();
-        // One plane byte contributes one bit to each of eight palette indices.
-        const PLANE_BITS: [u32; 256] = {
-            let mut table = [0; 256];
-            let mut i = 1;
-            while i < 256 {
-                table[i] = (table[i >> 1] << 4) | (i as u32 & 1);
-                i += 1;
-            }
-            table
+    fn graphics_rows_for(&self, info: VgaModeInfo) -> VgaRows<'_> {
+        let vbe = info.mode == RenderMode::Vbe;
+        let width = usize::from(info.width);
+        let mut stride = info.stride as usize;
+        let mut start = if vbe {
+            self.vbe_start_addr as usize
+        } else {
+            usize::from(self.crtc_start_addr()) * 4
         };
-        let width = info.width as usize;
-        if width == 0 {
-            return;
-        }
-        let (vram, _) = self.vram.as_chunks::<4>();
-        let (pixels, _) = out[..width * info.height as usize * 4].as_chunks_mut::<4>();
-        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-            let row_start = start + y * info.stride as usize;
-            for (x, group) in row.chunks_mut(8).enumerate() {
-                let [p0, p1, p2, p3] = vram.get(row_start + x).copied().unwrap_or([0; 4]);
-                let mut indices = PLANE_BITS[p0 as usize]
-                    | (PLANE_BITS[p1 as usize] << 1)
-                    | (PLANE_BITS[p2 as usize] << 2)
-                    | (PLANE_BITS[p3 as usize] << 3);
-                for pixel in group {
-                    *pixel = palette[(indices >> 28) as usize];
-                    indices <<= 4;
+        let (decoder, row_bytes) = match info.bpp {
+            4 => {
+                // Planar pitch and the DISPI start are in four-plane groups.
+                stride *= 4;
+                if vbe {
+                    start *= 4;
                 }
+                let palette =
+                    core::array::from_fn(|i| self.attribute_rgba(i as u8 & self.attr[0x12]));
+                (RowDecoder::Planar(palette), width.div_ceil(8) * 4)
             }
-        }
-    }
-
-    fn render_vbe(&self, out: &mut [u8], info: &VgaModeInfo) {
-        match info.bpp {
-            4 => self.render_planar(out, info, self.vbe_start_addr as usize),
-            8 => self.render_vbe_pixels::<8>(out, info),
-            15 => self.render_vbe_pixels::<15>(out, info),
-            16 => self.render_vbe_pixels::<16>(out, info),
-            24 => self.render_vbe_pixels::<24>(out, info),
-            32 => self.render_vbe_pixels::<32>(out, info),
-            _ => {
-                for pixel in
-                    out[..info.width as usize * info.height as usize * 4].chunks_exact_mut(4)
-                {
-                    pixel.copy_from_slice(&[0, 0, 0, 0xff]);
-                }
+            8 => {
+                let palette = core::array::from_fn(|i| self.palette_rgba(i as u8 & self.pel_mask));
+                (RowDecoder::Indexed(palette), width)
             }
-        }
-    }
-
-    // Select the format once and bound each row before its pixel loop. Guest
-    // offsets may put part or all of a row beyond VRAM; absent components still
-    // read as zero, including a partial final pixel. Output length was checked
-    // by render_rgba. No alignment or native-endian pixel layout is assumed.
-    // Consulted tiny386 vga.c for packed BGR formats and pitch; retain our
-    // existing 5/6-bit color expansion. v86 vga.rs agrees on the formats but
-    // expands with *255/31 and *255/63, and ignores virtual-width writes.
-    fn render_vbe_pixels<const BPP: u16>(&self, out: &mut [u8], info: &VgaModeInfo) {
-        let width = info.width as usize;
-        let height = info.height as usize;
-        if width == 0 {
-            return; // Live register writes can temporarily select an empty mode.
-        }
-        let bytes = bytes_per_pixel(BPP) as usize;
-        let color = |src: &[u8]| match BPP {
-            8 => self.palette_rgba(src[0] & self.pel_mask),
-            15 => rgb555_to_rgba(u16::from_le_bytes([src[0], src[1]])),
-            16 => rgb565_to_rgba(u16::from_le_bytes([src[0], src[1]])),
-            24 | 32 => [src[2], src[1], src[0], 0xff],
-            _ => unreachable!(),
+            15 => (RowDecoder::Bgr555, width * 2),
+            16 => (RowDecoder::Bgr565, width * 2),
+            24 => (RowDecoder::Bgr24, width * 3),
+            32 => (RowDecoder::Bgr32, width * 4),
+            _ => (RowDecoder::Black, 0),
         };
-        for (y, row) in out[..width * height * 4]
-            .chunks_exact_mut(width * 4)
-            .enumerate()
-        {
-            let start = self.vbe_start_addr as usize + y * info.stride as usize;
-            let end = (start + width * bytes).min(self.vram.len());
-            let source = &self.vram[start.min(self.vram.len())..end];
-            let complete = source.len() / bytes;
-            let (pixels, tail) = row.split_at_mut(complete * 4);
-            for (src, dst) in source.chunks_exact(bytes).zip(pixels.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&color(src));
-            }
-            let mut tail = tail.chunks_exact_mut(4);
-            if let Some(pixel) = tail.next() {
-                let mut partial = [0; 4];
-                let remaining = &source[complete * bytes..];
-                partial[..remaining.len()].copy_from_slice(remaining);
-                pixel.copy_from_slice(&color(&partial));
-                let missing = color(&[0; 4]);
-                for pixel in tail {
-                    pixel.copy_from_slice(&missing);
-                }
-            }
+        VgaRows {
+            decoder,
+            data: self.vram.get(start..).unwrap_or(&[]),
+            stride,
+            row_bytes,
         }
     }
 

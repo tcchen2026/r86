@@ -35,6 +35,13 @@ pub trait Device {
         1
     }
     fn present(&mut self, canvas: &Canvas) -> Result<(), String>;
+    #[cfg(target_os = "horizon")]
+    fn present_graphics(
+        &mut self,
+        map: &std::sync::Arc<super::ctr_display::Nearest>,
+        rows: r86::devices::vga::VgaRows<'_>,
+        strip: &[u16],
+    ) -> Result<(), String>;
     /// The local UI and optional guest pixels. Menus use `present`.
     fn present_vm(&mut self, canvas: &Canvas, _guest: Option<&Canvas>) -> Result<(), String> {
         self.present(canvas)

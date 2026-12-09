@@ -1,8 +1,0 @@
-; Screen positions are already in clip coordinates in the rotated LCD target.
-.out positionOut position
-.out textureOut texcoord0
-.proc main
-    mov positionOut, v0
-    mov textureOut.xy, v1
-    end
-.end

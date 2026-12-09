@@ -58,8 +58,8 @@ can be selected per VM in Settings.
 
 The top screen uses 800×240 2D mode on supported models. The original 2DS
 uses 400×240. Both use a 400:240 display aspect ratio. In **keep aspect**,
-a 640×480 desktop is centered in 640×240 wide-mode samples. The PICA200 GPU uses nearest-neighbor scaling, retains all 640 columns and
-rotates the image for the top LCD.
+a 640×480 desktop is centered in 640×240 wide-mode samples. The CPU samples
+the guest at the nearest pixel center and writes the rotated RGB565 framebuffer.
 In 80×25 text mode, the wide display uses native 8×8 VGA glyphs in cells
 10 samples wide and 9 or 10 rows tall. Integer zoom uses the guest raster.
 
@@ -75,7 +75,8 @@ Each active display renders and presents the complete guest frame on its own
 clock. Guest VGA writes only update the device. Missed ticks coalesce.
 
 In `vm.toml`, `refresh-hz` accepts 10, 20, 30 or 60. A missing key or 0
-selects Auto. CardputerZero, Nintendo 3DS and browser VMs default to 20 Hz.
+selects Auto. New 3DS, CardputerZero and browser VMs default to 20 Hz.
+Old 3DS and original 2DS default to 10 Hz.
 macOS, iOS and SDL default to 60 Hz, including the Apple-hosted web display.
 The 3DS divides the top LCD's 60 Hz vblank by the selected rate. The Zero
 uses a timer. Standalone SDL2 accepts the same setting with `--refresh-hz`.
