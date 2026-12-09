@@ -15,6 +15,8 @@ const POLL_INSTRUCTIONS: u64 = 8192;
 #[derive(Debug, Default)]
 pub(super) struct Clock {
     io_ticks: u64,
+    #[cfg(feature = "clock-rate")]
+    rate: Option<(core::num::NonZeroU32, u64)>,
     #[cfg(any(
         feature = "host",
         all(feature = "web-frontend", target_arch = "wasm32")
@@ -69,6 +71,11 @@ impl Realtime {
 }
 
 impl Clock {
+    #[cfg(feature = "clock-rate")]
+    pub fn set_rate(&mut self, ticks_per_step: core::num::NonZeroU32, from_step: u64) {
+        self.rate = (ticks_per_step.get() != 1).then_some((ticks_per_step, from_step));
+    }
+
     #[cfg(any(
         feature = "host",
         all(feature = "web-frontend", target_arch = "wasm32")
@@ -76,6 +83,8 @@ impl Clock {
     pub fn realtime() -> Self {
         Self {
             io_ticks: 0,
+            #[cfg(feature = "clock-rate")]
+            rate: None,
             realtime: Some(Realtime {
                 #[cfg(feature = "host")]
                 origin: std::time::Instant::now(),
@@ -136,6 +145,13 @@ impl Clock {
         if let Some(clock) = &self.realtime {
             return clock.ticks;
         }
+        #[cfg(feature = "clock-rate")]
+        if let Some((rate, from)) = self.rate
+            && instruction_step > from
+        {
+            let elapsed = (instruction_step - from).saturating_mul(u64::from(rate.get()));
+            return from.saturating_add(elapsed).saturating_add(self.io_ticks);
+        }
         instruction_step.saturating_add(self.io_ticks)
     }
 
@@ -147,9 +163,20 @@ impl Clock {
         if self.realtime.is_some() {
             return instruction_step.saturating_add(POLL_INSTRUCTIONS);
         }
-        device_deadline
-            .saturating_sub(self.io_ticks)
-            .max(instruction_step)
+        let due = device_deadline.saturating_sub(self.io_ticks);
+        #[cfg(feature = "clock-rate")]
+        if let Some((rate, from)) = self.rate
+            && due > from
+        {
+            if device_deadline == u64::MAX {
+                return u64::MAX;
+            }
+            // The first instruction boundary at or after the device tick.
+            return from
+                .saturating_add((due - from).div_ceil(u64::from(rate.get())))
+                .max(instruction_step);
+        }
+        due.max(instruction_step)
     }
 
     /// Fixed 1 GHz TSC in realtime mode. This is a clock frequency, not an

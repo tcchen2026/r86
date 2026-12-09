@@ -994,6 +994,21 @@ impl Machine {
         self.bus.clock.is_realtime()
     }
 
+    /// Configure device ticks per instruction or idle step after a fixed step boundary.
+    #[cfg(feature = "clock-rate")]
+    pub fn set_deterministic_clock_rate(
+        &mut self,
+        rate: core::num::NonZeroU32,
+        from_step: u64,
+    ) -> Result<(), String> {
+        if self.step != 0 || self.uses_realtime_clock() {
+            return Err("select the deterministic clock rate before running the machine".into());
+        }
+        self.bus.clock.set_rate(rate, from_step);
+        self.bus.set_attention();
+        Ok(())
+    }
+
     /// Absolute input for the magic instruction pointer command. See its
     /// protocol for queue capacity and retry behavior.
     pub fn inject_pointer(
@@ -14665,6 +14680,46 @@ mod host_bus_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "clock-rate")]
+    #[test]
+    fn deterministic_clock_rate_wakes_hlt_at_the_first_due_step() {
+        let mut m = Machine::new(0x4000);
+        let rate = core::num::NonZeroU32::new(6).unwrap();
+        m.set_deterministic_clock_rate(rate, 20).unwrap();
+        assert_eq!(m.bus.clock.ticks(20), 20);
+        assert_eq!(m.bus.clock.ticks(21), 26);
+        assert_eq!(m.bus.clock.poll_step(19, 20), 20);
+        assert_eq!(m.bus.clock.poll_step(19, 27), 22);
+        m.set_deterministic_clock_rate(rate, 0).unwrap();
+        m.cpu.eflags |= EFLAGS_IF;
+        m.bus.io_write_u8(0x21, 0xfe).unwrap();
+        m.bus.io_write_u8(0x43, 0x10).unwrap();
+        m.bus.io_write_u8(0x40, 20).unwrap();
+        m.bus.clock.io_wait(5);
+        let mut perf = PerfCounters::default();
+        assert_eq!(
+            poll_pending_external_irq(0, &m.cpu, &mut m.bus, &mut perf),
+            None
+        );
+        assert_eq!(m.bus.next_attention_step, 56);
+        m.cpu.halted = true;
+        assert!(m.advance_halted(55));
+        assert_eq!(m.bus.clock.ticks(m.step), 335);
+        assert_eq!(
+            poll_pending_external_irq(m.step, &m.cpu, &mut m.bus, &mut perf),
+            None
+        );
+        assert!(m.advance_halted(20));
+        assert_eq!((m.step, m.cpu.tsc()), (56, 56));
+        assert_eq!(
+            poll_pending_external_irq(m.step, &m.cpu, &mut m.bus, &mut perf),
+            Some(0)
+        );
+        assert!(m.set_deterministic_clock_rate(rate, 0).is_err());
+        assert_eq!(m.bus.clock.ticks(u64::MAX), u64::MAX);
+        assert_eq!(m.bus.clock.poll_step(56, u64::MAX), u64::MAX);
     }
 
     #[test]
