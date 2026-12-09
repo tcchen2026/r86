@@ -337,6 +337,34 @@ enum Prefix {
     Repne,
 }
 
+// Cold interpretation returns to the JIT at a block edge. A scalar string
+// port operation falls through; a repeat-prefixed one ends the cold block.
+const COLD_OPCODE_BOUNDARY: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = match i as u8 {
+            0x07
+            | 0x17
+            | 0x1f
+            | 0x70..=0x7f
+            | 0x8e
+            | 0x9a
+            | 0xa4
+            | 0xa5
+            | 0xc2..=0xc5
+            | 0xca..=0xcf
+            | 0xe0..=0xe3
+            | 0xe8..=0xeb
+            | 0xfb => 2,
+            0x6c..=0x6f | 0xa6 | 0xa7 | 0xaa..=0xaf => 1,
+            _ => 0,
+        };
+        i += 1;
+    }
+    table
+};
+
 const PREFIX_NONE: u8 = 0;
 const PREFIX_SEG_ES: u8 = 1;
 const PREFIX_SEG_CS: u8 = 2;
@@ -2924,26 +2952,20 @@ impl Interpreter {
                 stop!(BatchStepStop::Attention);
             }
             if CONTROL
+                && chunk_left > 1
                 && (cold_boundary
-                    || matches!(opcode,
-                        0x07 | 0x17 | 0x1f | 0x70..=0x7f | 0x8e | 0x9a | 0xa4 | 0xa5 |
-                        0xc2..=0xc5 | 0xca..=0xcf | 0xe0..=0xe3 | 0xe8..=0xeb | 0xfb)
-                    || (!matches!(prefix, Prefix::None)
-                        && matches!(opcode, 0x6c..=0x6f | 0xa6 | 0xa7 | 0xaa..=0xaf))
+                    || COLD_OPCODE_BOUNDARY[usize::from(opcode)]
+                        > u8::from(matches!(prefix, Prefix::None))
                     || (cpu.seg(SegmentReg::Cs).base.wrapping_add(start_eip)
                         ^ cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip))
                         & !4095
                         != 0)
             {
-                // At the last instruction, retain the ordinary attention/shadow
-                // boundary below. A block edge must not postpone a due event.
-                if chunk_left > 1 {
-                    cpu.materialize_flags();
-                    return BatchResult {
-                        ran: instruction_step.wrapping_sub(start_step).wrapping_add(1),
-                        stop: BatchStop::Budget,
-                    };
-                }
+                cpu.materialize_flags();
+                return BatchResult {
+                    ran: instruction_step.wrapping_sub(start_step).wrapping_add(1),
+                    stop: BatchStop::Budget,
+                };
             }
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             if let Some(cold) = until_control.as_deref_mut() {
