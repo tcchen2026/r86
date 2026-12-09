@@ -57,18 +57,18 @@ impl Controller {
 
     fn set_pin(&mut self, irq: u8, high: bool) -> bool {
         let bit = 1 << irq;
-        let changed = (self.pins & bit != 0) != high;
-        let rising = high && self.pins & bit == 0;
-        self.pins = (self.pins & !bit) | if high { bit } else { 0 };
-        if self.init != 0 {
-            return changed;
+        if (self.pins & bit != 0) == high {
+            return false;
         }
-        if self.levels() & bit != 0 {
-            self.irr = (self.irr & !bit) | (self.pins & bit);
-        } else if rising {
-            self.irr |= bit;
+        self.pins ^= bit;
+        if self.init == 0 {
+            if high {
+                self.irr |= bit;
+            } else if self.levels() & bit != 0 {
+                self.irr &= !bit;
+            }
         }
-        changed
+        true
     }
 
     fn resample_levels(&mut self) {
@@ -216,7 +216,9 @@ impl Pic {
     pub fn set_irq(&mut self, irq: u8, high: bool) -> bool {
         debug_assert!(irq < 16 && irq != 2, "IR2 is wired to the slave PIC");
         let changed = self.chips[usize::from(irq >> 3)].set_pin(irq & 7, high);
-        self.sync_cascade();
+        if changed && irq >= 8 {
+            self.sync_cascade();
+        }
         changed
     }
 

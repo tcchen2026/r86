@@ -41,6 +41,21 @@ struct Realtime {
     all(feature = "web-frontend", target_arch = "wasm32")
 ))]
 impl Realtime {
+    fn elapsed_ticks(&self) -> u128 {
+        #[cfg(feature = "host")]
+        {
+            let elapsed = self.origin.elapsed();
+            // A subsecond nanosecond count fits in 30 bits. Keep the division
+            // in 64 bits on ARM11 and retain full precision for whole seconds.
+            let fraction = u64::from(elapsed.subsec_nanos()) * TICKS_PER_SECOND / 1_000_000_000;
+            u128::from(elapsed.as_secs()) * u128::from(TICKS_PER_SECOND) + u128::from(fraction)
+        }
+        #[cfg(not(feature = "host"))]
+        {
+            self.elapsed_ns() * u128::from(TICKS_PER_SECOND) / 1_000_000_000
+        }
+    }
+
     fn elapsed_ns(&self) -> u128 {
         #[cfg(feature = "host")]
         {
@@ -95,9 +110,7 @@ impl Clock {
             all(feature = "web-frontend", target_arch = "wasm32")
         ))]
         if let Some(clock) = &mut self.realtime {
-            clock.ticks = clock
-                .ticks
-                .max((clock.elapsed_ns() * u128::from(TICKS_PER_SECOND) / 1_000_000_000) as u64);
+            clock.ticks = clock.ticks.max(clock.elapsed_ticks() as u64);
         }
     }
 
@@ -172,7 +185,7 @@ impl Clock {
         let Some(clock) = &self.realtime else {
             return Duration::from_millis(1);
         };
-        let now = clock.elapsed_ns() * u128::from(TICKS_PER_SECOND) / 1_000_000_000;
+        let now = clock.elapsed_ticks();
         let remaining = u128::from(deadline).saturating_sub(now);
         Duration::from_nanos(
             (remaining * 1_000_000_000 / u128::from(TICKS_PER_SECOND)).min(u128::from(u64::MAX))

@@ -59,8 +59,8 @@ const VM: u32 = 1 << 17;
 const FACTS: u32 = 0b1101 | 0b1101 << 8 | STACK_FACT;
 const PLANE: usize = 1 << TABLE_BITS;
 
-/// (EIP | facts << 32, backing).
-type Key = (u64, u64);
+/// Guest EIP, segment facts and the ARM host backing address.
+type Key = (u32, u32, u32);
 
 #[cfg(feature = "jit-arm32-pm16")]
 extern "C" fn vga_byte(frame: &Frame, linear: u32, value: u32, exchange: u32) -> u32 {
@@ -91,22 +91,22 @@ extern "C" fn vga_byte(frame: &Frame, linear: u32, value: u32, exchange: u32) ->
     0
 }
 
-/// Mixes the two key words; the default byte hasher is needlessly slow here.
+/// The entry key consists of three ARM words.
 #[derive(Default)]
-struct KeyHasher(u64);
+struct KeyHasher(u32);
 
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
+        u64::from(self.0)
     }
 
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(25) ^ value).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9);
     }
 
     fn write(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            self.write_u64(u64::from(byte));
+            self.write_u32(u32::from(byte));
         }
     }
 }
@@ -310,13 +310,34 @@ impl Engine {
     /// A non-global flush (CR3 reload with PGE) keeps global code, INVLPG
     /// removes only its range, and a single retired page only its own blocks;
     /// blocks never cross a page.
-    fn sync(&mut self, cpu: &mut Cpu, bus: &HostBus) {
+    fn sync(&mut self, cpu: &mut Cpu, bus: &HostBus, facts: u32) {
         let context = Context {
             global: cpu.jit_global_epoch(),
-            facts: Self::facts(cpu),
+            facts,
             cs_base: cpu.seg(SegmentReg::Cs).base,
         };
         let code = bus.jit_code_epoch();
+        let mapping = cpu.jit_mapping_epoch();
+        let invalidated = cpu.take_jit_invalidated_range();
+        if self.code == code
+            && self.mapping == mapping
+            && self.context == Some(context)
+            && invalidated.is_none()
+        {
+            return;
+        }
+        self.sync_changed(bus, context, code, mapping, invalidated);
+    }
+
+    #[cold]
+    fn sync_changed(
+        &mut self,
+        bus: &HostBus,
+        context: Context,
+        code: u64,
+        mapping: u64,
+        invalidated: Option<(u32, u32)>,
+    ) {
         if code != self.code {
             match bus.jit_single_retired_version(self.code) {
                 Some(version) => self.retire_table(|_, page| page == version),
@@ -324,8 +345,6 @@ impl Engine {
             }
             self.code = code;
         }
-        let mapping = cpu.jit_mapping_epoch();
-        let invalidated = cpu.take_jit_invalidated_range();
         if self.context != Some(context) {
             self.clear_table();
             self.context = Some(context);
@@ -341,30 +360,48 @@ impl Engine {
     }
 
     /// Classify the current EIP, admitting or compiling it when hot.
-    fn lookup(&mut self, cpu: &mut Cpu, bus: &mut HostBus) -> Result<Lookup, String> {
-        #[cfg(feature = "jit-arm32-pm16")]
-        if cpu.code_default16() {
-            let slot = usize::from(cpu.cpl() == 3) * PLANE + compile::table_slot(cpu.eip);
+    fn lookup(&mut self, cpu: &mut Cpu, bus: &mut HostBus, facts: u32) -> Result<Lookup, String> {
+        let slot = usize::from(cpu.cpl() == 3) * PLANE + compile::table_slot(cpu.eip);
+        let candidate = self.table[slot];
+        let row = if candidate[0] == cpu.eip && candidate[1] != self.miss {
+            // Native chaining may use any row. Process accumulated invalidations
+            // before consuming this row, then re-read it in case it was retired.
+            self.sync(cpu, bus, facts);
             let [ip, address] = self.table[slot];
-            if ip == cpu.eip && address != self.miss {
-                return Ok(if address == self.interpret {
-                    Lookup::Interpret
-                } else {
-                    Lookup::Native(Native {
-                        address: address as usize,
-                        instructions: (self.pages[slot].0 >> 1) & 63,
-                        version: self.pages[slot].1,
-                    })
-                });
-            }
+            (ip == cpu.eip && address != self.miss).then_some((address, self.pages[slot]))
+        } else {
+            None
+        };
+        #[cfg(feature = "jit-arm32-pm16")]
+        if cpu.code_default16()
+            && let Some((address, page)) = row
+        {
+            return Ok(if address == self.interpret {
+                Lookup::Interpret
+            } else {
+                Lookup::Native(Native {
+                    address: address as usize,
+                    instructions: (page.0 >> 1) & 63,
+                    version: page.1,
+                })
+            });
         }
         let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
-        // A miss stays an architectural fetch for the interpreter.
         let Some(hit) = cpu.fetch_cache_lookup(LinearAddr(linear)) else {
             return Ok(Lookup::Interpret);
         };
-        let facts = Self::facts(cpu);
-        let key = (u64::from(cpu.eip) | u64::from(facts) << 32, hit.backing.0);
+        // PM32 requires the current execute translation to name the backing
+        // page qualified by the dispatch table, including after fetch eviction.
+        if let Some((address, page)) = row
+            && bus.jit_matches_code_page(hit.backing, page.1)
+        {
+            return Ok(Lookup::Native(Native {
+                address: address as usize,
+                instructions: (page.0 >> 1) & 63,
+                version: page.1,
+            }));
+        }
+        let key = (cpu.eip, facts, hit.backing.0 as u32);
         if let Some(entry) = self.blocks.get_mut(&key) {
             // SAFETY: CodePages owns a stable cell until clear() discards all
             // entries; it changes only outside native invocations.
@@ -391,15 +428,18 @@ impl Engine {
                 #[cfg(all(feature = "jit-arm32-pm16", not(feature = "jit-profile")))]
                 if cpu.code_default16() {
                     let version = entry.version_ptr;
+                    self.sync(cpu, bus, facts);
                     self.remember(cpu, self.interpret, 0, version);
                 }
                 Lookup::Interpret
             } else {
-                Lookup::Native(Native {
+                let block = Native {
                     address: entry.address,
                     instructions: entry.instructions,
                     version: entry.version_ptr,
-                })
+                };
+                self.sync(cpu, bus, facts);
+                Lookup::Native(block)
             });
         }
         let heat = &mut self.heat
@@ -481,6 +521,7 @@ impl Engine {
                 opcode,
             },
         );
+        self.sync(cpu, bus, facts);
         Ok(Lookup::Native(Native {
             address,
             instructions: compiled.instructions,
@@ -673,8 +714,8 @@ impl Engine {
             let mut cold = false;
             let mut sample = false;
             if eligible {
-                self.sync(cpu, bus);
-                let native = match self.lookup(cpu, bus)? {
+                let facts = Self::facts(cpu);
+                let native = match self.lookup(cpu, bus, facts)? {
                     Lookup::Native(block) => {
                         let (limit, attention) = bus
                             .batch_attention_limit(start.wrapping_add(ran), budget - ran)

@@ -3139,6 +3139,14 @@ impl HostBus {
         (offset as u64, version, pages.version_ptr(offset >> 12))
     }
 
+    #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
+    pub(crate) fn jit_matches_code_page(&self, backing: BackingToken, version: *const u64) -> bool {
+        let offset = backing.0 as usize - self.ram.as_ptr() as usize;
+        self.jit_code_pages
+            .as_ref()
+            .is_some_and(|pages| pages.version_ptr(offset >> 12) == version)
+    }
+
     #[cfg(a64_jit)]
     pub(crate) fn jit_prepare_code_pages(&mut self) {
         // Allocate version cells before the first fetch witness is made.
@@ -6260,6 +6268,42 @@ mod host_bus_tests {
             exits > 1000 && invalidations > 100,
             "{exits} {invalidations}"
         );
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
+    #[test]
+    fn arm_pm32_entry_observes_a_new_execute_backing_for_the_same_eip() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        let mut bus = HostBus::new(0x8000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        write_ram_u32(&mut bus, 0x1000, 0x2003);
+        write_ram_u32(&mut bus, 0x2004, 0x3003);
+        bus.ram[0x3000..0x3003].copy_from_slice(&[0x40, 0xeb, 0xfd]); // INC EAX; loop
+        bus.ram[0x4000..0x4003].copy_from_slice(&[0x48, 0xeb, 0xfd]); // DEC EAX; loop
+        cpu.cr3 = 0x1000;
+        cpu.cr0 |= CR0_PG;
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        engine.run_batch(&mut cpu, &mut bus, 0, 2048).unwrap();
+        assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1024));
+        assert!(engine.stats.native_steps > 1000);
+
+        // A shared fetch TLB refill may see a different PTE after eviction.
+        // Keep the native slot live to exercise qualification at Rust entry.
+        write_ram_u32(&mut bus, 0x2004, 0x4023);
+        cpu.set_seg_cache(SegmentReg::Cs, cpu.seg(SegmentReg::Cs));
+        cpu.fill_fetch_cache_with_backing(
+            LinearAddr(0x1000),
+            PhysAddr(0x4000),
+            bus.cached_backing_token(PhysAddr(0x4000)),
+            false,
+        );
+        assert_eq!(
+            engine.run_batch(&mut cpu, &mut bus, 2048, 2).unwrap().ran,
+            2
+        );
+        assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1023));
     }
 
     /// A call target is remapped to other code. INVLPG and a non-global CR3
