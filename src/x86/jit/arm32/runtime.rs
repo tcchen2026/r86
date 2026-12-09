@@ -9,8 +9,9 @@
 //! often share pages in firmware and drivers. Blocks live until the arena or
 //! the bounded block map is reset.
 //!
-//! PM32 considers control-transfer targets and interpreter handoffs for
-//! admission after sixteen visits. With a 4 MiB arena, admission at three
+//! PM32 cold code runs in the interpreter up to a control or page boundary,
+//! machine event, or the native block length limit. The next entry is considered
+//! for admission after sixteen visits. With a 4 MiB arena, admission at three
 //! visits compiled each TinyCore boot block about eight times. For Win16, a
 //! cold or unsupported entry runs up to 128 interpreter steps or an earlier
 //! machine event. Three sampled visits qualify a Win16 entry for compilation.
@@ -653,9 +654,6 @@ impl Engine {
     ) -> Result<BatchResult, String> {
         bus.sync_ioram(cpu);
         let mut ran = 0;
-        // EIP of the last instruction interpreted as cold code. Its sequential
-        // successor is no block entry; interpretation continues to a transfer.
-        let mut cold = None::<u32>;
         while ran < budget {
             let shadowed = cpu.interrupt_shadow();
             let cs = cpu.seg(SegmentReg::Cs);
@@ -672,34 +670,29 @@ impl Engine {
                 && cpu.cr0 & CR0_PE != 0
                 && (pm16 || (!cpu.code_default16() && cs.limit == u32::MAX))
                 && cpu.eflags & (TF | VM) == 0;
-            let (limit, attention) = bus
-                .batch_attention_limit(start.wrapping_add(ran), budget - ran)
-                .unwrap_or((1, false));
-            let sequential = cold.is_some_and(|eip| cpu.eip.wrapping_sub(eip).wrapping_sub(1) < 15);
-            cold = None;
+            let mut cold = false;
             let mut sample = false;
-            if eligible && sequential {
-                cold = Some(cpu.eip);
-            } else if eligible {
+            if eligible {
                 self.sync(cpu, bus);
                 let native = match self.lookup(cpu, bus)? {
                     Lookup::Native(block) => {
+                        let (limit, attention) = bus
+                            .batch_attention_limit(start.wrapping_add(ran), budget - ran)
+                            .unwrap_or((1, false));
                         self.invoke(cpu, bus, block, start.wrapping_add(ran), limit, attention)
+                            .map(|(execution, exit)| (execution, exit, limit, attention))
                     }
                     Lookup::Interpret => {
                         sample = pm16;
                         None
                     }
                     Lookup::Cold => {
-                        if pm16 {
-                            sample = true;
-                        } else {
-                            cold = Some(cpu.eip);
-                        }
+                        cold = !pm16;
+                        sample = pm16;
                         None
                     }
                 };
-                if let Some((execution, exit)) = native {
+                if let Some((execution, exit, limit, attention)) = native {
                     let executed = execution.ran;
                     ran += executed;
                     if !matches!(execution.stop, BatchStop::Budget) {
@@ -743,7 +736,14 @@ impl Engine {
                     sample = pm16 && exit == compile::EXIT_UNSUPPORTED;
                 }
             }
-            let mut batch = if sample {
+            let batch = if cold {
+                Interpreter::run_cold(
+                    cpu,
+                    bus,
+                    start.wrapping_add(ran),
+                    (budget - ran).min(BLOCK_INSTRUCTIONS as u64),
+                )
+            } else if sample {
                 Interpreter::run_batch(
                     cpu,
                     bus,
@@ -755,13 +755,6 @@ impl Engine {
             } else {
                 Interpreter::run_batch(cpu, bus, start.wrapping_add(ran), budget - ran)
             };
-            if shadowed && limit > 1 && matches!(batch.stop, BatchStop::Budget) {
-                // The shadow expired; let the machine observe pending interrupts.
-                batch.stop = BatchStop::Attention {
-                    instruction_step: start.wrapping_add(ran),
-                    was_interruptible: false,
-                };
-            }
             ran += batch.ran;
             self.stats.interpreted_steps += batch.ran;
             if !matches!(batch.stop, BatchStop::Budget) {

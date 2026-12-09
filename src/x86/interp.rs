@@ -712,17 +712,26 @@ impl Interpreter {
         Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(cold))
     }
 
-    /// ARM64 cold execution stops at each decoder block boundary, including
-    /// untaken branches. A separate specialization keeps these observations
-    /// out of both ordinary batches and precise single-instruction handoffs.
-    #[cfg(a64_jit)]
+    /// Return cold code to the ARM JIT at a decoder block boundary, including
+    /// untaken branches. Ordinary interpreter batches specialize CONTROL away.
+    #[cfg(any(
+        a64_jit,
+        all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
+    ))]
     pub(crate) fn run_cold<B: Bus>(
         cpu: &mut Cpu,
         bus: &mut B,
         start_step: u64,
         budget: u64,
     ) -> BatchResult {
-        Self::run_counted_batch::<B, false, true>(cpu, bus, start_step, budget, None)
+        Self::run_counted_batch::<B, false, true>(
+            cpu,
+            bus,
+            start_step,
+            budget,
+            #[cfg(a64_jit)]
+            None,
+        )
     }
 
     /// At a successful CS or SS load the A64 engine may already have a body
@@ -738,7 +747,8 @@ impl Interpreter {
         Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(target))
     }
 
-    /// Precise JIT handoffs use a specialization without a loop backedge.
+    /// ARM11 shares the cold interpreter body for a precise one-step handoff.
+    /// Other JITs use their single-instruction specialization.
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
         all(feature = "jit", feature = "machine", target_arch = "arm"),
@@ -746,7 +756,8 @@ impl Interpreter {
     ))]
     pub(crate) fn run_one<B: Bus>(cpu: &mut Cpu, bus: &mut B, start_step: u64) -> BatchResult {
         let shadowed = cpu.interrupt_shadow();
-        let mut result = Self::run_counted_batch::<B, true, false>(
+        const ARM11: bool = cfg!(all(target_arch = "arm", not(feature = "jit-t32")));
+        let mut result = Self::run_counted_batch::<B, { !ARM11 }, ARM11>(
             cpu,
             bus,
             start_step,
@@ -987,7 +998,6 @@ impl Interpreter {
             let mut opcode = step_try!(fetch_u8(cpu, bus));
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             let mut dynamic_control = false;
-            #[cfg(a64_jit)]
             let mut cold_boundary = false;
 
             // Prefixes occupy entries in the same dispatch table as ordinary
@@ -2680,8 +2690,7 @@ impl Interpreter {
                         {
                             dynamic_control = matches!(op, 2..=5);
                         }
-                        #[cfg(a64_jit)]
-                        {
+                        if CONTROL {
                             cold_boundary = matches!(op, 2..=5);
                         }
                         let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
@@ -2829,8 +2838,7 @@ impl Interpreter {
                         {
                             dynamic_control = matches!(opcode2, 0x34 | 0x35);
                         }
-                        #[cfg(a64_jit)]
-                        {
+                        if CONTROL {
                             cold_boundary = matches!(
                                 opcode2,
                                 0x34 | 0x35 | 0x80..=0x8f | 0xa1 | 0xa9 | 0xb2 | 0xb4 | 0xb5
@@ -2915,7 +2923,6 @@ impl Interpreter {
             if bus_attention {
                 stop!(BatchStepStop::Attention);
             }
-            #[cfg(a64_jit)]
             if CONTROL
                 && (cold_boundary
                     || matches!(opcode,

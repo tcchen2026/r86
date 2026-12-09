@@ -37,6 +37,42 @@ impl Bus for Bytes {
 const ALL_FACTS: u32 = 0b1101 | 0b1101 << 8 | STACK_FACT;
 const STATUS: u32 = 0x8d5;
 
+#[test]
+fn arm_cold_pm32_returns_at_fallthrough_and_page_boundaries() {
+    for (start, bytes, expected_steps, expected_eip) in [
+        // XOR EAX,EAX; INC; DEC; JNZ (untaken); INC.
+        (
+            0x100,
+            &[0x31, 0xc0, 0x40, 0x48, 0x75, 2, 0x40][..],
+            4,
+            0x106,
+        ),
+        (0xffe, &[0x40, 0x40, 0x40][..], 2, 0x1000),
+    ] {
+        let mut bus = Bytes(alloc::vec![0; 0x2000]);
+        bus.0[start..start + bytes.len()].copy_from_slice(bytes);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(start as u32, 0);
+        let mut reference = cpu.clone();
+        let batch = Interpreter::run_cold(&mut cpu, &mut bus, 0, 16);
+        assert_eq!(
+            (batch.ran, batch.stop, cpu.eip),
+            (expected_steps, BatchStop::Budget, expected_eip)
+        );
+        for step in 0..expected_steps {
+            assert_eq!(Interpreter::run_one(&mut reference, &mut bus, step).ran, 1);
+        }
+        assert_eq!(
+            (cpu.regs, cpu.effective_eflags(), cpu.tsc()),
+            (
+                reference.regs,
+                reference.effective_eflags(),
+                reference.tsc()
+            )
+        );
+    }
+}
+
 fn initial(seed: u32) -> Cpu {
     let mut cpu = Cpu::new();
     cpu.enter_protected_flat(0x100, 0);
