@@ -34,6 +34,11 @@ impl Arena {
         self.used = keep;
     }
 
+    #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
+    pub(super) fn capacity_mib(&self) -> usize {
+        self.words * 4 >> 20
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.used * 4
     }

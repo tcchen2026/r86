@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub(super) struct VmProgress {
     at: Instant,
     step: u64,
+    cache_shown: bool,
 }
 
 impl VmProgress {
@@ -17,10 +18,17 @@ impl VmProgress {
         Self {
             at: Instant::now(),
             step,
+            cache_shown: false,
         }
     }
 
     pub(super) fn update(&mut self, machine: &r86::machine::Machine) {
+        if !self.cache_shown {
+            if let Some(mib) = machine.jit_cache_mib() {
+                println!("\x1b[19;1HJIT cache {mib} MiB\x1b[K");
+            }
+            self.cache_shown = true;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.at);
         if elapsed < Duration::from_secs(2) {
@@ -266,7 +274,7 @@ pub fn edit_text(initial: &str, max: usize) -> Option<String> {
     )
 }
 
-/// Adopt the standalone launcher's frozen disk on the first library startup.
+/// Adopt the standalone launcher's disk on the first library startup.
 pub fn import_micro95(data: &Path) -> Result<(), String> {
     let library = data.join("VMs");
     let disk = data.join("micro95.img");
@@ -276,7 +284,6 @@ pub fn import_micro95(data: &Path) -> Result<(), String> {
     let mut vm = vm_store::Vm::new(&library, "Micro95".into(), guest_os::by_name("Windows 95"));
     vm.disk_mib = std::fs::metadata(&disk).map_err(|e| e.to_string())?.len() >> 20;
     vm.disk = disk;
-    vm.frozen = true;
     vm.memory = 16;
     vm.network = false;
     vm.create_existing()

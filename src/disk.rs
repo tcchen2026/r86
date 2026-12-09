@@ -1,6 +1,8 @@
 //! Sector storage used directly by the IDE controller. Memory disks also work
 //! in no_std builds; host files are never loaded wholesale into guest RAM.
-use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
+#[cfg(not(target_os = "horizon"))]
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::fmt;
 
 #[cfg(feature = "host")]
@@ -65,11 +67,25 @@ pub struct Disk {
     storage: Storage,
     sectors: u64,
     writable: bool,
+    #[cfg(not(target_os = "horizon"))]
     frozen: bool,
+    #[cfg(not(target_os = "horizon"))]
     changes: BTreeMap<u64, Box<[u8; SECTOR_SIZE]>>,
 }
 
 impl Disk {
+    fn from_storage(storage: Storage, sectors: u64, writable: bool) -> Self {
+        Self {
+            storage,
+            sectors,
+            writable,
+            #[cfg(not(target_os = "horizon"))]
+            frozen: false,
+            #[cfg(not(target_os = "horizon"))]
+            changes: BTreeMap::new(),
+        }
+    }
+
     /// The platform owns this drive's sectors for the lifetime of the disk.
     /// `r86_disk_io` is synchronous: operation 0 fills `len` bytes, 1 reads
     /// them without modifying the buffer, and 2 flushes (null buffer, len 0).
@@ -79,13 +95,11 @@ impl Disk {
         if sectors == 0 || sectors > MAX_SECTORS {
             return Err(DiskError::OutOfRange);
         }
-        Ok(Self {
-            storage: Storage::Platform(drive),
+        Ok(Self::from_storage(
+            Storage::Platform(drive),
             sectors,
             writable,
-            frozen: false,
-            changes: BTreeMap::new(),
-        })
+        ))
     }
 
     /// The JS host validates the backing descriptor before attaching it;
@@ -95,23 +109,16 @@ impl Disk {
         if sectors == 0 || sectors > MAX_SECTORS {
             return Err(DiskError::OutOfRange);
         }
-        Ok(Self {
-            storage: Storage::Browser(drive),
+        Ok(Self::from_storage(
+            Storage::Browser(drive),
             sectors,
             writable,
-            frozen: false,
-            changes: BTreeMap::new(),
-        })
+        ))
     }
 
     pub fn memory(image: Vec<u8>, writable: bool) -> Self {
-        Self {
-            sectors: (image.len() / SECTOR_SIZE) as u64,
-            storage: Storage::Memory(image),
-            writable,
-            frozen: false,
-            changes: BTreeMap::new(),
-        }
+        let sectors = (image.len() / SECTOR_SIZE) as u64;
+        Self::from_storage(Storage::Memory(image), sectors, writable)
     }
 
     /// Open a raw image or dynamic VHD. Writable opens take an exclusive file
@@ -119,19 +126,14 @@ impl Disk {
     #[cfg(feature = "host")]
     pub fn open(path: impl AsRef<std::path::Path>, writable: bool) -> Result<Self, DiskError> {
         let (file, sectors) = file::FileDisk::open(path.as_ref(), writable)?;
-        Ok(Self {
-            storage: Storage::File(file),
-            sectors,
-            writable,
-            frozen: false,
-            changes: BTreeMap::new(),
-        })
+        Ok(Self::from_storage(Storage::File(file), sectors, writable))
     }
 
     /// Make a read-only base writable through an in-memory sector overlay.
     /// Changes live with this Disk, including across guest resets, and vanish
     /// when it is dropped. There is no size cap beyond the disk's capacity.
     /// File callers must use `Disk::open(path, false)` to retain a shared lock.
+    #[cfg(not(target_os = "horizon"))]
     pub fn frozen(mut self) -> Self {
         assert!(!self.writable, "frozen disks require a read-only base");
         self.frozen = true;
@@ -183,6 +185,7 @@ impl Disk {
                 platform_io(*drive, 0, sector as u32, data.as_mut_ptr(), data.len())?
             }
         }
+        #[cfg(not(target_os = "horizon"))]
         if !self.changes.is_empty() {
             let end = sector + (data.len() / SECTOR_SIZE) as u64;
             for (&lba, bytes) in self.changes.range(sector..end) {
@@ -200,6 +203,7 @@ impl Disk {
         if !self.writable {
             return Err(DiskError::ReadOnly);
         }
+        #[cfg(not(target_os = "horizon"))]
         if self.frozen {
             for (index, bytes) in data.chunks_exact(SECTOR_SIZE).enumerate() {
                 self.changes
@@ -237,6 +241,7 @@ impl Disk {
     /// Frozen disks instead succeed without flushing the base: their writes
     /// are never durable and remain in memory only until this Disk is dropped.
     pub fn flush(&mut self) -> Result<(), DiskError> {
+        #[cfg(not(target_os = "horizon"))]
         if self.frozen {
             return Ok(());
         }
@@ -278,7 +283,7 @@ fn platform_io(
     }
 }
 
-#[cfg(feature = "host")]
+#[cfg(all(feature = "host", not(target_os = "horizon")))]
 impl Drop for Disk {
     fn drop(&mut self) {
         if self.frozen {
@@ -299,6 +304,7 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    #[cfg(not(target_os = "horizon"))]
     fn frozen_readback_preserves_base_and_range_checks() {
         let base: Vec<_> = (0..4).flat_map(|i| [i; SECTOR_SIZE]).collect();
         let mut disk = Disk::memory(base.clone(), false).frozen();
@@ -343,6 +349,7 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
+    #[cfg(not(target_os = "horizon"))]
     fn frozen_files_share_base_with_independent_changes_and_exclude_writers() {
         use std::fs;
         let dir = std::env::temp_dir().join(format!("r86-frozen-{}", std::process::id()));

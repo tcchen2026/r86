@@ -153,7 +153,9 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(path) = &args.hdd {
         let disk = Disk::open(path, args.hdd_writable)
             .map_err(|error| format!("failed to open HDD {path}: {error}"))?;
-        machine.attach_disk(if args.hdd_frozen { disk.frozen() } else { disk });
+        #[cfg(not(target_os = "horizon"))]
+        let disk = if args.hdd_frozen { disk.frozen() } else { disk };
+        machine.attach_disk(disk);
     }
     let result = run_machine(args, &mut machine);
     let flushed = machine.flush_disks();
@@ -1171,6 +1173,10 @@ impl Args {
         let firmware_boot = matches!(boot, BootMode::Firmware);
         // A safety switch: it overrides --cpu-engine from the CLI or TOML.
         let jit = jit && !no_jit;
+        #[cfg(target_os = "horizon")]
+        if hdd_frozen {
+            return Err("--hdd-frozen is unavailable on Nintendo 3DS".into());
+        }
         if hdd_frozen && hdd_writable {
             return Err("--hdd-frozen cannot be combined with --hdd-writable".into());
         }

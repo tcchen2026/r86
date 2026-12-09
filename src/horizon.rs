@@ -12,6 +12,13 @@ unsafe extern "C" {
     fn linearMemAlign(size: usize, alignment: usize) -> *mut u8;
     fn linearFree(ptr: *mut u8);
     fn linearSpaceFree() -> u32;
+    #[cfg(feature = "3ds-frontend")]
+    fn r86_3ds_jit_cache_mib() -> usize;
+}
+
+#[cfg(feature = "3ds-frontend")]
+pub(crate) fn launch_jit_mib() -> usize {
+    unsafe { r86_3ds_jit_cache_mib() }
 }
 
 /// Leave linear space for the two LCDs and audio buffers across mode changes.

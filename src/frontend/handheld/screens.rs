@@ -754,10 +754,6 @@ impl Wizard {
             }
             Source::Disk => {
                 vm.disk = self.media.clone().unwrap();
-                #[cfg(target_os = "horizon")]
-                {
-                    vm.frozen = vm.disk == Path::new("/3ds/r86/micro95.img");
-                }
                 vm.disk_mib = fs::metadata(&vm.disk).map_or(0, |m| m.len() >> 20).max(1);
                 if let Err(err) = vm.create_existing() {
                     return message("Cannot create the VM", err);

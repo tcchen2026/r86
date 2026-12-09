@@ -29,6 +29,7 @@ pub struct Vm {
     pub os: String,
     pub memory: u32,
     pub disk: PathBuf,
+    #[cfg(not(target_os = "horizon"))]
     /// Guest writes to a frozen base live in RAM for one session.
     pub frozen: bool,
     pub disk_mib: u64,
@@ -170,6 +171,7 @@ impl Vm {
         let directory = root.join(&name);
         Self {
             disk: directory.join(format!("{name}.vhd")),
+            #[cfg(not(target_os = "horizon"))]
             frozen: false,
             directory,
             name,
@@ -288,6 +290,7 @@ impl Vm {
                 .map_err(|_| "Memory value is too large")?,
             disk_mib: number("disk-mib")?,
             disk: path("disk")?.ok_or("Missing disk path")?,
+            #[cfg(not(target_os = "horizon"))]
             frozen: match table.get("hdd-frozen") {
                 None => false,
                 Some(Value::Boolean(value)) => *value,
@@ -365,6 +368,7 @@ impl Vm {
         ] {
             table.insert(key.into(), Value::Integer(value as i64));
         }
+        #[cfg(not(target_os = "horizon"))]
         if self.frozen {
             table.insert("hdd-frozen".into(), Value::Boolean(true));
         }
@@ -572,11 +576,15 @@ impl Vm {
             0x000c_0000,
             &read(self.vga_bios.as_deref().unwrap_or(&firmware.join(vga_bios)))?,
         )?;
-        let clock_test = cfg!(all(target_os = "horizon", feature = "3ds-w2k-clock-test"));
-        let frozen = self.frozen || clock_test;
-        let disk = Disk::open(&self.disk, !frozen)
+        #[cfg(target_os = "horizon")]
+        let writable = true;
+        #[cfg(not(target_os = "horizon"))]
+        let writable = !self.frozen;
+        let disk = Disk::open(&self.disk, writable)
             .map_err(|err| format!("Cannot open disk {}: {err}", self.disk.display()))?;
-        machine.attach_disk(if frozen { disk.frozen() } else { disk });
+        #[cfg(not(target_os = "horizon"))]
+        let disk = if self.frozen { disk.frozen() } else { disk };
+        machine.attach_disk(disk);
         if self.cdrom {
             match &self.iso {
                 Some(iso) => {
@@ -590,9 +598,7 @@ impl Vm {
             }
         }
         machine.set_jit_enabled(self.jit_enabled())?;
-        if !clock_test {
-            machine.use_realtime_clock()?;
-        }
+        machine.use_realtime_clock()?;
         machine.reset_bios();
         Ok(machine)
     }
@@ -642,6 +648,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "horizon"))]
     #[test]
     fn names_disks_settings_and_locks_survive_reopen_without_overwriting() {
         let root = std::env::temp_dir().join(format!("r86-vm-store-{}", std::process::id()));

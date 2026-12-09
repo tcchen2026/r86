@@ -49,8 +49,6 @@ pub(crate) const HOT: u8 = 16;
 // A cold Win16 entry is sampled after a shared interpreter slice. Several
 // such visits already represent substantially more execution than single steps.
 const PM16_COLD_STEPS: u64 = 128;
-const W2K_CLOCK_TEST: bool = cfg!(all(target_os = "horizon", feature = "3ds-w2k-clock-test"));
-const BLOCKS: usize = if W2K_CLOCK_TEST { 65_536 } else { 16_384 };
 const BLOCK_INSTRUCTIONS: usize = 32;
 const WINDOW: usize = 480;
 const TF: u32 = 1 << 8;
@@ -203,9 +201,16 @@ type Invoke = unsafe extern "C" fn(*mut Frame, usize);
 
 impl Engine {
     pub fn new() -> Result<Self, String> {
-        // The 3DS has little memory; this is the whole translation cache.
-        let mib = if W2K_CLOCK_TEST { 32 } else { 4 };
-        Self::with_capacity(mib * 1024 * 1024)
+        #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
+        let mib = crate::horizon::launch_jit_mib();
+        #[cfg(not(all(target_os = "horizon", feature = "3ds-frontend")))]
+        let mib = 4;
+        Self::with_capacity(mib << 20)
+    }
+
+    #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
+    pub(crate) fn capacity_mib(&self) -> usize {
+        self.arena.capacity_mib()
     }
 
     pub(crate) fn with_capacity(bytes: usize) -> Result<Self, String> {
@@ -458,7 +463,11 @@ impl Engine {
             return Ok(Lookup::Cold);
         }
         *heat = (0, 0);
-        if self.blocks.len() >= BLOCKS {
+        #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
+        let limit = if self.capacity_mib() == 16 { 32_768 } else { 16_384 };
+        #[cfg(not(all(target_os = "horizon", feature = "3ds-frontend")))]
+        let limit = 16_384;
+        if self.blocks.len() >= limit {
             self.clear(bus)?;
         }
         #[cfg(all(feature = "jit-profile", target_os = "linux"))]

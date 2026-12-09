@@ -35,25 +35,20 @@ set to its executable. The native title requests
 The default **Auto** CPU setting and the explicit **JIT** setting both accelerate
 eligible Win16 and 32-bit protected-mode code. **Interpreter** selects software interpretation.
 
-Build the Windows 2000 boot test with `ports/3ds/build.sh --cia --w2k-clock-test`.
-Its `r86-w2k-clock.cia` installs in the 32 MiB test slot. It advances device
-timers with guest instructions, uses a 32 MiB JIT arena and discards guest
-disk writes at exit. The regular build uses realtime device timers.
-
 VM definitions and managed disks live under `VMs/`, disk imports under
 `vhd/`, and CD images under `iso/`, all inside that SD folder. On the first
-library startup, an existing `micro95.img` becomes a 16 MiB Micro95 VM with a
-frozen disk. New VM disks persist guest writes.
+library startup, an existing `micro95.img` becomes a 16 MiB Micro95 VM. All VM disks persist guest writes.
 
 New VMs default to **64 MiB** when it fits. Guest RAM occupies one contiguous
 allocation in the linear heap. Its limit is measured at runtime with room for
 display and audio buffers. The bottom screen shows the guest RAM limit at startup.
 During a VM session it shows the CPU engine, guest steps per second in thousands,
 CS:EIP, disk traffic and the percentage of each two-second sample spent in disk I/O.
-The 32 MiB application heap holds VGA, emulator state, A32 JIT metadata and
-the 4 MiB executable code arena.
-Closing a VM releases its guest RAM and JIT allocations. The picker offers
-120 MiB on launches with sufficient linear memory. JIT requires Luma3DS and
+The lower screen shows the launch-selected JIT cache. The New 3DS extended
+memory grant uses 16 MiB and 32,768 block records, with 136 MiB of linear
+space for guest RAM, display and audio. Other launches use 4 MiB and
+16,384 records. Closing a VM releases its RAM and JIT allocations.
+JIT requires Luma3DS and
 can be selected per VM in Settings.
 
 The top screen uses 800×240 2D mode on supported models. The original 2DS

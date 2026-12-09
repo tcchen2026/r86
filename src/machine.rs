@@ -1246,6 +1246,15 @@ impl Machine {
         "[Interpreter (slow!)]"
     }
 
+    #[cfg(all(
+        target_os = "horizon",
+        feature = "3ds-frontend",
+        not(feature = "jit-t32")
+    ))]
+    pub fn jit_cache_mib(&self) -> Option<usize> {
+        self.jit.as_ref().map(|engine| engine.capacity_mib())
+    }
+
     /// Whether this Machine has a JIT enabled, independently of its display label.
     #[cfg(debug_assertions)]
     pub fn jit_enabled(&self) -> bool {

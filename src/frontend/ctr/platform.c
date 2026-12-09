@@ -9,10 +9,33 @@
 
 // newlib owns the stack, emulator, JIT code and metadata. libctru assigns the
 // remaining process commit to the separately addressed linear heap for guest RAM.
-#ifndef R86_APP_HEAP_MIB
-#define R86_APP_HEAP_MIB 32
-#endif
-u32 __ctru_heap_size = R86_APP_HEAP_MIB << 20;
+u32 __ctru_heap_size;
+extern u32 __ctru_linear_heap_size;
+static u32 launch_jit_mib = 4;
+
+void __real___system_allocateHeaps(void);
+
+void __wrap___system_allocateHeaps(void) {
+    Handle resource;
+    ResourceLimitType commit = RESLIMIT_COMMIT;
+    s64 grant;
+    if (R_SUCCEEDED(svcGetResourceLimit(&resource, CUR_PROCESS_HANDLE))) {
+        if (R_SUCCEEDED(svcGetResourceLimitLimitValues(&grant, resource, &commit, 1))) {
+            // Of the application modes, only the New 3DS 178 MiB grant exceeds 124 MiB.
+            if (grant > (124LL << 20)) {
+                launch_jit_mib = 16;
+                __ctru_linear_heap_size = 136 << 20; // 128 MiB guest plus display/audio
+            } else if (grant >= (64LL << 20)) {
+                __ctru_heap_size = 32 << 20;
+            }
+        }
+        svcCloseHandle(resource);
+    }
+    __real___system_allocateHeaps();
+}
+
+u32 r86_3ds_jit_cache_mib(void) { return launch_jit_mib; }
+
 u32 __stacksize__ = 2 << 20;
 static void *sockets;
 static void shutdown_console(void);
