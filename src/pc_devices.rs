@@ -963,6 +963,29 @@ impl IdeBus {
         Some(self.data_channel_for_port_mut(port)?.read_data_u32())
     }
 
+    /// A contiguous HDD data write ends at the current sector's DRQ boundary.
+    pub(crate) fn write_from_slice(&mut self, port: u16, width: u8, src: &[u8]) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        let Some(channel) = self.data_channel_for_port_mut(port) else {
+            return 0;
+        };
+        if channel.transfer_kind != IdeTransferKind::HddWrite
+            || channel.status & ATA_STATUS_DRQ == 0
+            || channel.selected != channel.hdd_drive
+        {
+            return 0;
+        }
+        let width = usize::from(width);
+        let units = (512 - channel.write_buf.len()).min(src.len()) / width;
+        if units != 0 {
+            channel.write_buf.extend_from_slice(&src[..units * width]);
+            channel.commit_hdd_write_if_ready();
+        }
+        units as u32
+    }
+
     pub fn read_to_slice_supported(&self, port: u16, len: usize) -> bool {
         if !self.enabled || len == 0 {
             return false;

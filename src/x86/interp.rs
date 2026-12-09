@@ -6099,31 +6099,47 @@ fn outs_string<B: Bus>(
         return Ok(());
     }
 
-    let mut units = 0_u32;
+    let forward = repeat && !cpu.flag(EFLAGS_DF) && !io_permission_checks_active(cpu);
+    let port = read_reg16(cpu, Reg32::Edx as u8);
+    let mut units = 0;
     loop {
-        let port = read_reg16(cpu, Reg32::Edx as u8);
         check_io_permission(cpu, bus, port, width, eip)?;
         let esi = string_index(cpu, Reg32::Esi, address16);
         let src = source_string_mem(cpu, esi);
-        match width {
-            1 => {
-                let linear = mem_linear_checked(cpu, src, 1, false, eip)?;
-                let value = mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?;
-                bus.io_write_u8(port, value)?;
+        let bytes = u32::from(width);
+        let linear = mem_linear_checked(cpu, src, bytes, false, eip)?;
+        let mut done = 0;
+        if forward {
+            let mut available = 4096 - (linear.0 & 4095);
+            if address16 {
+                available = available.min(0x10000 - esi);
             }
-            2 => {
-                let linear = mem_linear_checked(cpu, src, 2, false, eip)?;
-                let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
-                bus.io_write_u16(port, value)?;
+            let chunk = string_count(cpu, address16)
+                .min(MAX_STRING_REPEAT_UNITS_PER_STEP - units)
+                .min(available / bytes);
+            if chunk >= 2 && data_segment_range_contains(cpu.seg(src.seg), esi, chunk * bytes) {
+                done = mmu::write_port_from_cached_ram(cpu, bus, port, width, linear, chunk);
             }
-            4 => {
-                let linear = mem_linear_checked(cpu, src, 4, false, eip)?;
-                let value = read_linear_u32_data(cpu, bus, linear)?;
-                bus.io_write_u32(port, value)?;
-            }
-            _ => unreachable!(),
         }
-        // A decoder write can change the source of the next REP element.
+        if done == 0 {
+            match width {
+                1 => {
+                    let value = mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?;
+                    bus.io_write_u8(port, value)?;
+                }
+                2 => {
+                    let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
+                    bus.io_write_u16(port, value)?;
+                }
+                4 => {
+                    let value = read_linear_u32_data(cpu, bus, linear)?;
+                    bus.io_write_u32(port, value)?;
+                }
+                _ => unreachable!(),
+            }
+            done = 1;
+        }
+        // A scalar decoder write can change the source of the very next element.
         if bus.take_physical_mapping_change() {
             cpu.invalidate_translation_context();
         }
@@ -6132,21 +6148,17 @@ fn outs_string<B: Bus>(
             cpu,
             Reg32::Esi,
             address16,
-            esi.wrapping_add(string_delta(cpu, width)),
+            esi.wrapping_add(string_delta(cpu, width).wrapping_mul(done)),
         );
-        units = units.wrapping_add(1);
-
-        if repeat {
-            let count = string_count(cpu, address16).wrapping_sub(1);
-            set_string_count(cpu, address16, count);
-            if count != 0 {
-                if string_repeat_chunk_exhausted(cpu, eip, units) {
-                    break;
-                }
-                continue;
-            }
+        units += done;
+        if !repeat {
+            break;
         }
-        break;
+        let left = string_count(cpu, address16) - done;
+        set_string_count(cpu, address16, left);
+        if left == 0 || string_repeat_chunk_exhausted(cpu, eip, units) {
+            break;
+        }
     }
     Ok(())
 }
