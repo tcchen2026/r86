@@ -758,18 +758,6 @@ pub trait Bus {
         Ok(lo | (hi << 16))
     }
 
-    /// Copy whole OUTS elements from a page-bounded readable RAM token.
-    /// Return the number consumed. A declined cycle has no device effects.
-    fn io_write_from_backing(
-        &mut self,
-        _port: u16,
-        _width: u8,
-        _src: BackingToken,
-        _units: u32,
-    ) -> u32 {
-        0
-    }
-
     fn io_read_to_ram_supported(&self, port: u16, width: u8, dst: PhysAddr, units: u32) -> bool {
         let _ = (port, width, dst, units);
         false

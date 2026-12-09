@@ -946,21 +946,6 @@ fn write_probed_cached_ram_u32<B: Bus>(
     Ok(())
 }
 
-pub(crate) fn write_port_from_cached_ram<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    port: u16,
-    width: u8,
-    src: LinearAddr,
-    units: u32,
-) -> u32 {
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    let Some(token) = cached_read_backing(cpu, bus, src, AccessKind::Read, priv_) else {
-        return 0;
-    };
-    bus.io_write_from_backing(port, width, token, units)
-}
-
 pub(crate) fn try_cached_copy<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,

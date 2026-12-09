@@ -4418,40 +4418,6 @@ impl Bus for HostBus {
         Ok(())
     }
 
-    fn io_write_from_backing(
-        &mut self,
-        port: u16,
-        width: u8,
-        src: BackingToken,
-        units: u32,
-    ) -> u32 {
-        if !matches!(width, 1 | 2 | 4)
-            || self.physical_mapping_changed
-            || !self.pci.ide_port_enabled(port)
-            || self.pci.usb_port(port, width).is_some()
-            || self.pci.net_port(port).is_some()
-        {
-            return 0;
-        }
-        let Some(index) = src
-            .0
-            .checked_sub(self.ram.as_ptr() as u64)
-            .and_then(|v| usize::try_from(v).ok())
-        else {
-            return 0;
-        };
-        let len = units as usize * usize::from(width);
-        let Some(bytes) = self.ram.get(index..).and_then(|rest| rest.get(..len)) else {
-            return 0;
-        };
-        let written = self.ide.write_from_slice(port, width, bytes);
-        if written != 0 {
-            self.sync_ide_irqs();
-            self.set_attention();
-        }
-        written
-    }
-
     fn io_read_to_ram_supported(&self, port: u16, width: u8, dst: PhysAddr, units: u32) -> bool {
         let Some(len) = Self::repeat_write_len(width, units) else {
             return false;
@@ -15883,58 +15849,6 @@ mod host_bus_tests {
         assert_eq!(bus.serial, b"Z");
         assert_eq!(pending_external_irq(&cpu, &bus), Some(4));
         assert_eq!(bus.io_read_u8(0x3f8 + 2).unwrap(), 0x02);
-    }
-
-    #[test]
-    fn rep_outsw_restarts_after_a_source_page_fault_with_sector_data_intact() {
-        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
-        bus.attach_hdd(vec![0; 512], true);
-        let mut cpu = Cpu::new();
-        cpu.enter_protected_flat(0x1000, 0);
-        cpu.cr3 = 0x2000;
-        cpu.cr0 |= CR0_PG;
-        write_ram_u32(&mut bus, 0x2000, 0x3000 | 3);
-        write_ram_u32(&mut bus, 0x3004, 0x4000 | 3);
-        write_ram_u32(&mut bus, 0x3020, 0x5000 | 3);
-        bus.ram[0x4000..0x4003].copy_from_slice(&[0xf3, 0x66, 0x6f]);
-        let data: Vec<u8> = (0..512).map(|i| (i ^ (i >> 8)) as u8).collect();
-        bus.ram[0x5f00..0x6000].copy_from_slice(&data[..256]);
-        bus.ram[0x7000..0x7100].copy_from_slice(&data[256..]);
-        cpu.set_reg(Reg32::Edx, 0x1f0);
-        cpu.set_reg(Reg32::Esi, 0x8f00);
-        cpu.set_reg(Reg32::Ecx, 256);
-        for (port, value) in [(0x1f6, 0xe0), (0x1f2, 1), (0x1f3, 0), (0x1f7, 0x30)] {
-            bus.io_write_u8(port, value).unwrap();
-        }
-        assert!(matches!(
-            Interpreter::step(&mut cpu, &mut bus),
-            Err(StepError::PageFault { .. })
-        ));
-        assert_eq!(cpu.cr2, 0x9000);
-        assert_eq!(cpu.reg(Reg32::Esi), 0x9000);
-        assert_eq!(cpu.reg(Reg32::Ecx), 128);
-        assert_eq!(bus.ide.next_event_step(), u64::MAX);
-
-        write_ram_u32(&mut bus, 0x3024, 0x7000 | 3);
-        cpu.eip = 0x1000;
-        Interpreter::step(&mut cpu, &mut bus).unwrap();
-        assert_eq!(
-            (cpu.eip, cpu.reg(Reg32::Esi), cpu.reg(Reg32::Ecx)),
-            (0x1003, 0x9100, 0)
-        );
-        let due = bus.ide.next_event_step();
-        assert_ne!(due, u64::MAX);
-        bus.begin_io_instruction(due, 0x3f6);
-        assert!(bus.ide.irq_asserted(IdeIrq::Primary));
-        for (port, value) in [(0x1f2, 1), (0x1f3, 0), (0x1f7, 0x20)] {
-            bus.io_write_u8(port, value).unwrap();
-        }
-        let expected: Vec<u16> = data
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        let actual: Vec<u16> = (0..256).map(|_| bus.io_read_u16(0x1f0).unwrap()).collect();
-        assert_eq!(actual, expected);
     }
 
     #[test]
