@@ -185,6 +185,8 @@ pub struct Engine {
 struct Native {
     address: usize,
     instructions: u32,
+    /// CodePages version cell of its page.
+    version: *const u64,
 }
 
 enum Lookup {
@@ -380,6 +382,7 @@ impl Engine {
                 Lookup::Native(Native {
                     address: address as usize,
                     instructions: (page.0 >> 1) & 63,
+                    version: page.1,
                 })
             });
         }
@@ -392,13 +395,10 @@ impl Engine {
         if let Some((address, page)) = row
             && bus.jit_matches_code_page(hit.backing, page.1)
         {
-            // A fresh fetch grant for the same backing may change G. Keep its
-            // retirement policy current without rebuilding the qualified row.
-            let global = cpu.fetch_translation_is_global(LinearAddr(linear));
-            self.pages[slot].0 = (page.0 & !1) | u32::from(global);
             return Ok(Lookup::Native(Native {
                 address: address as usize,
                 instructions: (page.0 >> 1) & 63,
+                version: page.1,
             }));
         }
         let key = (cpu.eip, facts, hit.backing.0 as u32);
@@ -436,10 +436,9 @@ impl Engine {
                 let block = Native {
                     address: entry.address,
                     instructions: entry.instructions,
+                    version: entry.version_ptr,
                 };
-                let version = entry.version_ptr;
                 self.sync(cpu, bus, facts);
-                self.remember(cpu, block.address as u32, block.instructions, version);
                 Lookup::Native(block)
             });
         }
@@ -523,10 +522,10 @@ impl Engine {
             },
         );
         self.sync(cpu, bus, facts);
-        self.remember(cpu, address as u32, compiled.instructions, version_ptr);
         Ok(Lookup::Native(Native {
             address,
             instructions: compiled.instructions,
+            version: version_ptr,
         }))
     }
 
@@ -557,7 +556,6 @@ impl Engine {
         cpu: &mut Cpu,
         bus: &mut HostBus,
         block: Native,
-        frame: &mut Frame,
         start: u64,
         limit: u64,
         attention: bool,
@@ -565,20 +563,26 @@ impl Engine {
         let Native {
             address,
             instructions,
+            version,
         } = block;
         if u64::from(instructions) > limit {
             return None;
         }
+        self.remember(cpu, address as u32, instructions, version);
         let plane = usize::from(cpu.cpl() == 3) * PLANE;
         cpu.begin_instruction();
         cpu.segment_override = None;
         let budget = limit.min(u64::from(u32::MAX)) as u32;
-        frame.regs = cpu.regs;
-        frame.eip = cpu.eip;
-        frame.remaining = budget;
-        frame.table = self.table[plane..].as_ptr() as usize as u32;
-        frame.popf_mask = crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0);
-        frame.interrupts_quiet = u32::from(bus.batch_interrupts_quiet());
+        let mut frame = Frame {
+            regs: cpu.regs,
+            eip: cpu.eip,
+            remaining: budget,
+            table: self.table[plane..].as_ptr() as usize as u32,
+            dispatch: self.dispatch as u32,
+            popf_mask: crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0),
+            interrupts_quiet: u32::from(bus.batch_interrupts_quiet()),
+            ..Frame::default()
+        };
         frame.set_eflags(cpu.effective_eflags());
         let (tlb, state) = cpu.translation_cache.jit_view();
         frame.tlb = tlb as usize as u32;
@@ -595,6 +599,7 @@ impl Engine {
             #[cfg(feature = "jit-arm32-pm16")]
             {
                 frame.pm16_segments = cpu.arm_pm16_segments.as_ptr() as usize as u32;
+                frame.vga_byte = vga_byte as *const () as usize as u32;
                 frame.cpu = core::ptr::from_ref(&*cpu) as usize as u32;
                 frame.bus = core::ptr::from_mut(&mut *bus) as usize as u32;
             }
@@ -603,7 +608,7 @@ impl Engine {
             // continuation after an interpreted instruction.
             unsafe {
                 let entry: Invoke = core::mem::transmute(self.entry);
-                entry(frame, entry_address);
+                entry(&mut frame, entry_address);
             }
             let ran = u64::from(budget - frame.remaining);
             let native = ran - accounted;
@@ -689,14 +694,6 @@ impl Engine {
         budget: u64,
     ) -> Result<BatchResult, String> {
         bus.sync_ioram(cpu);
-        // Generated code writes its exit and resume fields before reading
-        // them. Keep the common entry points for the life of this batch.
-        let mut frame = Frame {
-            dispatch: self.dispatch as u32,
-            #[cfg(feature = "jit-arm32-pm16")]
-            vga_byte: vga_byte as *const () as usize as u32,
-            ..Frame::default()
-        };
         let mut ran = 0;
         while ran < budget {
             let shadowed = cpu.interrupt_shadow();
@@ -723,16 +720,8 @@ impl Engine {
                         let (limit, attention) = bus
                             .batch_attention_limit(start.wrapping_add(ran), budget - ran)
                             .unwrap_or((1, false));
-                        self.invoke(
-                            cpu,
-                            bus,
-                            block,
-                            &mut frame,
-                            start.wrapping_add(ran),
-                            limit,
-                            attention,
-                        )
-                        .map(|(execution, exit)| (execution, exit, limit, attention))
+                        self.invoke(cpu, bus, block, start.wrapping_add(ran), limit, attention)
+                            .map(|(execution, exit)| (execution, exit, limit, attention))
                     }
                     Lookup::Interpret => {
                         sample = pm16;

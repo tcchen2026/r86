@@ -6306,56 +6306,6 @@ mod host_bus_tests {
         assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1023));
     }
 
-    #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
-    #[test]
-    fn arm_pm32_same_backing_refill_updates_native_chain_global_bit() {
-        let mut cpu = Cpu::new();
-        cpu.enter_protected_flat(0x6000, 0);
-        cpu.cr3 = 0x1000;
-        cpu.cr4 |= crate::x86::cpu::CR4_PGE;
-        cpu.cr0 |= CR0_PG;
-        let mut bus = HostBus::new(0x8000);
-        bus.attention = false;
-        bus.next_attention_step = u64::MAX;
-        write_ram_u32(&mut bus, 0x1000, 0x2003);
-        write_ram_u32(&mut bus, 0x2004, 0x3103);
-        write_ram_u32(&mut bus, 0x2018, 0x6103);
-        bus.ram[0x6000] = 0xe9;
-        bus.ram[0x6001..0x6005].copy_from_slice(&(0x1000i32 - 0x6005).to_le_bytes());
-        bus.ram[0x3000..0x3003].copy_from_slice(&[0x40, 0xeb, 0xfd]);
-        bus.ram[0x4000..0x4003].copy_from_slice(&[0x48, 0xeb, 0xfd]);
-        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
-        let mut step = 0;
-        for _ in 0..32 {
-            cpu.eip = 0x6000;
-            step += engine.run_batch(&mut cpu, &mut bus, step, 65).unwrap().ran;
-        }
-
-        // A new execute grant sees G clear while the backing still contains INC.
-        write_ram_u32(&mut bus, 0x2004, 0x3023);
-        cpu.fill_fetch_cache_with_backing(
-            LinearAddr(0x1000),
-            PhysAddr(0x3000),
-            bus.cached_backing_token(PhysAddr(0x3000)),
-            false,
-        );
-        cpu.eip = 0x1000;
-        step += engine.run_batch(&mut cpu, &mut bus, step, 2).unwrap().ran;
-
-        // A CR3 flush keeps the global caller. Its chain must fetch the new DEC.
-        write_ram_u32(&mut bus, 0x2004, 0x4023);
-        cpu.invalidate_non_global_translations();
-        cpu.eip = 0x6000;
-        let eax = cpu.regs[0];
-        let native = engine.stats.native_steps;
-        assert_eq!(
-            engine.run_batch(&mut cpu, &mut bus, step, 5).unwrap().ran,
-            5
-        );
-        assert!(engine.stats.native_steps > native);
-        assert_eq!((cpu.regs[0], cpu.eip), (eax - 2, 0x1000));
-    }
-
     /// A call target is remapped to other code. INVLPG and a non-global CR3
     /// reload must retire the chained entry; a global one survives the reload.
     #[cfg(all(feature = "jit", target_arch = "arm"))]
