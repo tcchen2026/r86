@@ -52,6 +52,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"], opti
 fatfs = { version = "=0.3.6", path = "vendor/fatfs", default-features = false, features = ["std", "alloc", "chrono"], optional = true }
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"], optional = true }
 font8x8 = { version = "0.3.1", default-features = false, optional = true }
+libm = "0.2.16"
 toml = { version = "1.1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
 sdl2 = { version = "0.37", optional = true }
 

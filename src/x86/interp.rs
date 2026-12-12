@@ -1,4 +1,5 @@
 mod sse;
+mod x87;
 
 use crate::x86::addr::{LinearAddr, PhysAddr};
 use crate::x86::cpu::{
@@ -13082,7 +13083,7 @@ fn write_fpu_bcd<B: Bus>(
 }
 
 fn f64_to_fpu_bcd(value: f64, control: u16, image: &mut [u8]) {
-    let rounded = fpu_round(value, (control >> 10) & 3);
+    let rounded = x87::round_integer(value, (control >> 10) & 3);
     if !rounded.is_finite()
         || !(-1_000_000_000_000_000_000.0..1_000_000_000_000_000_000.0).contains(&rounded)
     {
@@ -13170,10 +13171,7 @@ fn fpu_d9_group4(
     fpu_clear_c1(cpu);
     match index {
         0 => cpu.fpu.set(0, -cpu.fpu.get(0)),
-        1 => {
-            let value = cpu.fpu.get(0);
-            cpu.fpu.set(0, if value < 0.0 { -value } else { value });
-        }
+        1 => cpu.fpu.set(0, cpu.fpu.get(0).abs()),
         4 => fpu_compare(cpu, cpu.fpu.get(0), 0.0),
         5 => fpu_fxam(cpu),
         _ => return Err(StepError::InvalidOpcode { eip }),
@@ -13213,29 +13211,24 @@ fn fpu_d9_group6(
     fpu_clear_c1(cpu);
     match index {
         0 => {
-            let value = fpu_exp2(cpu.fpu.get(0)) - 1.0;
+            let value = libm::expm1(cpu.fpu.get(0) * core::f64::consts::LN_2);
             cpu.fpu.set(0, value);
         }
         1 => {
             let st0 = cpu.fpu.get(0);
             let st1 = cpu.fpu.get(1);
-            cpu.fpu.set(1, st1 * fpu_log2(st0));
+            cpu.fpu.set(1, st1 * libm::log2(st0));
             cpu.fpu.pop();
         }
-        2 => {
-            let (sin, cos) = fpu_sin_cos(cpu.fpu.get(0));
-            cpu.fpu.set(0, sin / cos);
-            cpu.fpu.push(1.0);
-            fpu_clear_c2(cpu);
-        }
+        2 => x87::trig(&mut cpu.fpu, x87::Trig::Tan),
         3 => {
             let st0 = cpu.fpu.get(0);
             let st1 = cpu.fpu.get(1);
-            cpu.fpu.set(1, fpu_atan2(st1, st0));
+            cpu.fpu.set(1, libm::atan2(st1, st0));
             cpu.fpu.pop();
         }
         4 => fpu_fxtract(cpu),
-        5 => fpu_remainder(cpu, true),
+        5 => x87::remainder(&mut cpu.fpu, true),
         6 => {
             cpu.fpu.top = cpu.fpu.top.wrapping_sub(1) & 7;
         }
@@ -13256,44 +13249,25 @@ fn fpu_d9_group7(
 ) -> Result<(), StepError> {
     fpu_clear_c1(cpu);
     match index {
-        0 => fpu_remainder(cpu, false),
+        0 => x87::remainder(&mut cpu.fpu, false),
         1 => {
             let st0 = cpu.fpu.get(0);
             let st1 = cpu.fpu.get(1);
-            cpu.fpu.set(1, st1 * fpu_log2(1.0 + st0));
+            cpu.fpu
+                .set(1, st1 * (libm::log1p(st0) * core::f64::consts::LOG2_E));
             cpu.fpu.pop();
         }
-        2 => {
-            let value = fpu_sqrt(cpu.fpu.get(0));
-            cpu.fpu.set(0, value);
-        }
-        3 => {
-            let (sin, cos) = fpu_sin_cos(cpu.fpu.get(0));
-            cpu.fpu.set(0, sin);
-            cpu.fpu.push(cos);
-            fpu_clear_c2(cpu);
-        }
+        2 => cpu.fpu.set(0, x87::sqrt(cpu.fpu.get(0), cpu.fpu.control)),
+        3 => x87::trig(&mut cpu.fpu, x87::Trig::SinCos),
         4 => {
-            let value = fpu_round(cpu.fpu.get(0), (cpu.fpu.control >> 10) & 3);
-            cpu.fpu.set(0, value);
-        }
-        5 => {
-            let scale = fpu_trunc_to_i32(cpu.fpu.get(1));
-            let value = cpu.fpu.get(0);
-            if value != 0.0 {
-                cpu.fpu.set(0, value * fpu_pow2_i32(scale));
+            if cpu.fpu.integer_image(0).is_none() {
+                let value = x87::round_integer(cpu.fpu.get(0), (cpu.fpu.control >> 10) & 3);
+                cpu.fpu.set(0, value);
             }
         }
-        6 => {
-            let (sin, _) = fpu_sin_cos(cpu.fpu.get(0));
-            cpu.fpu.set(0, sin);
-            fpu_clear_c2(cpu);
-        }
-        7 => {
-            let (_, cos) = fpu_sin_cos(cpu.fpu.get(0));
-            cpu.fpu.set(0, cos);
-            fpu_clear_c2(cpu);
-        }
+        5 => cpu.fpu.set(0, x87::scale(cpu.fpu.get(0), cpu.fpu.get(1))),
+        6 => x87::trig(&mut cpu.fpu, x87::Trig::Sin),
+        7 => x87::trig(&mut cpu.fpu, x87::Trig::Cos),
         _ => return Err(StepError::UnsupportedModRm { eip, opcode, modrm }),
     }
     Ok(())
@@ -13304,46 +13278,6 @@ fn fpu_fxtract(cpu: &mut Cpu) {
     let (significand, exponent) = fpu_extract(value);
     cpu.fpu.set(0, exponent);
     cpu.fpu.push(significand);
-}
-
-fn fpu_remainder(cpu: &mut Cpu, ieee_nearest: bool) {
-    let dividend = cpu.fpu.get(0);
-    let divisor = cpu.fpu.get(1);
-    if !dividend.is_finite() || !divisor.is_finite() || divisor == 0.0 {
-        cpu.fpu.set(0, f64::from_bits(0x7ff8_0000_0000_0000));
-        fpu_set_remainder_condition(cpu, 0);
-        return;
-    }
-
-    let quotient_value = dividend / divisor;
-    let quotient = if ieee_nearest {
-        fpu_round(quotient_value, 0)
-    } else {
-        fpu_trunc(quotient_value)
-    };
-    let quotient_i = fpu_clamp_i64(quotient);
-    cpu.fpu.set(0, dividend - divisor * (quotient_i as f64));
-    fpu_set_remainder_condition(cpu, quotient_i);
-}
-
-fn fpu_set_remainder_condition(cpu: &mut Cpu, quotient: i64) {
-    const C0: u16 = 0x0100;
-    const C1: u16 = 0x0200;
-    const C2: u16 = 0x0400;
-    const C3: u16 = 0x4000;
-
-    let q = quotient as u64;
-    let mut condition = 0;
-    if (q & 1) != 0 {
-        condition |= C1;
-    }
-    if (q & 2) != 0 {
-        condition |= C3;
-    }
-    if (q & 4) != 0 {
-        condition |= C0;
-    }
-    cpu.fpu.status = (cpu.fpu.status & !(C0 | C1 | C2 | C3)) | condition;
 }
 
 fn fpu_extract(value: f64) -> (f64, f64) {
@@ -13361,7 +13295,7 @@ fn fpu_extract(value: f64) -> (f64, f64) {
 
     if exp == 0 {
         let abs = if value < 0.0 { -value } else { value };
-        let normalized = abs * fpu_pow2_i32(64);
+        let normalized = libm::scalbn(abs, 64);
         let (mantissa, exponent) = fpu_extract(normalized);
         return (
             if sign != 0 { -mantissa } else { mantissa },
@@ -13374,257 +13308,26 @@ fn fpu_extract(value: f64) -> (f64, f64) {
     (f64::from_bits(mantissa_bits), exponent as f64)
 }
 
-fn fpu_sqrt(value: f64) -> f64 {
-    if value.is_nan() || value < 0.0 {
-        return f64::from_bits(0x7ff8_0000_0000_0000);
-    }
-    if value == 0.0 || !value.is_finite() {
-        return value;
-    }
-
-    let bits = value.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let mut guess = if exp == 0 {
-        1.0
-    } else {
-        let guess_exp = ((exp - 1023) >> 1) + 1023;
-        f64::from_bits((guess_exp as u64) << 52)
-    };
-    let mut iteration = 0;
-    while iteration < 12 {
-        guess = 0.5 * (guess + value / guess);
-        iteration += 1;
-    }
-    guess
-}
-
-fn fpu_sin_cos(value: f64) -> (f64, f64) {
-    const PI: f64 = core::f64::consts::PI;
-    const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
-    const TAU: f64 = core::f64::consts::TAU;
-
-    if !value.is_finite() {
-        let nan = f64::from_bits(0x7ff8_0000_0000_0000);
-        return (nan, nan);
-    }
-
-    let mut x = value - fpu_round(value / TAU, 0) * TAU;
-    if x > PI {
-        x -= TAU;
-    } else if x < -PI {
-        x += TAU;
-    }
-
-    let mut sign_cos = 1.0;
-    if x > FRAC_PI_2 {
-        x = PI - x;
-        sign_cos = -1.0;
-    } else if x < -FRAC_PI_2 {
-        x = -PI - x;
-        sign_cos = -1.0;
-    }
-
-    let x2 = x * x;
-    let sin_poly = -1.0 / 39_916_800.0 + x2 * (1.0 / 6_227_020_800.0);
-    let sin_poly = 1.0 / 362_880.0 + x2 * sin_poly;
-    let sin_poly = -1.0 / 5040.0 + x2 * sin_poly;
-    let sin_poly = 1.0 / 120.0 + x2 * sin_poly;
-    let sin_poly = -1.0 / 6.0 + x2 * sin_poly;
-    let sin = x * (1.0 + x2 * sin_poly);
-
-    let cos_poly = -1.0 / 3_628_800.0 + x2 * (1.0 / 479_001_600.0);
-    let cos_poly = 1.0 / 40_320.0 + x2 * cos_poly;
-    let cos_poly = -1.0 / 720.0 + x2 * cos_poly;
-    let cos_poly = 1.0 / 24.0 + x2 * cos_poly;
-    let cos_poly = -1.0 / 2.0 + x2 * cos_poly;
-    let cos = 1.0 + x2 * cos_poly;
-
-    (sin, sign_cos * cos)
-}
-
-fn fpu_atan2(y: f64, x: f64) -> f64 {
-    const PI: f64 = core::f64::consts::PI;
-    const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
-
-    if y.is_nan() || x.is_nan() {
-        return f64::from_bits(0x7ff8_0000_0000_0000);
-    }
-    if x == 0.0 {
-        if y > 0.0 {
-            return FRAC_PI_2;
-        }
-        if y < 0.0 {
-            return -FRAC_PI_2;
-        }
-        return 0.0;
-    }
-
-    let abs_y = if y < 0.0 { -y } else { y };
-    let abs_x = if x < 0.0 { -x } else { x };
-    let base = if abs_y <= abs_x {
-        fpu_atan_unit(abs_y / abs_x)
-    } else {
-        FRAC_PI_2 - fpu_atan_unit(abs_x / abs_y)
-    };
-
-    if x > 0.0 {
-        if y < 0.0 { -base } else { base }
-    } else if y < 0.0 {
-        base - PI
-    } else {
-        PI - base
-    }
-}
-
-fn fpu_atan_unit(value: f64) -> f64 {
-    if value > 0.5 {
-        return core::f64::consts::FRAC_PI_4 + fpu_atan_unit((value - 1.0) / (value + 1.0));
-    }
-
-    let x2 = value * value;
-    let poly = 1.0 / 17.0 + x2 * (-1.0 / 19.0);
-    let poly = -1.0 / 15.0 + x2 * poly;
-    let poly = 1.0 / 13.0 + x2 * poly;
-    let poly = -1.0 / 11.0 + x2 * poly;
-    let poly = 1.0 / 9.0 + x2 * poly;
-    let poly = -1.0 / 7.0 + x2 * poly;
-    let poly = 1.0 / 5.0 + x2 * poly;
-    let poly = -1.0 / 3.0 + x2 * poly;
-    value * (1.0 + x2 * poly)
-}
-
-fn fpu_log2(value: f64) -> f64 {
-    if value.is_nan() || value < 0.0 {
-        return f64::from_bits(0x7ff8_0000_0000_0000);
-    }
-    if value == 0.0 {
-        return f64::from_bits(0xfff0_0000_0000_0000);
-    }
-    if !value.is_finite() {
-        return value;
-    }
-
-    let bits = value.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & 0x000f_ffff_ffff_ffff;
-    if exp == 0 {
-        return fpu_log2(value * fpu_pow2_i32(64)) - 64.0;
-    }
-
-    let exponent = exp - 1023;
-    let mantissa = f64::from_bits((0x3ff_u64 << 52) | fraction);
-    exponent as f64 + fpu_ln_mantissa(mantissa) * core::f64::consts::LOG2_E
-}
-
-fn fpu_ln_mantissa(value: f64) -> f64 {
-    let z = (value - 1.0) / (value + 1.0);
-    let z2 = z * z;
-    let mut term = z;
-    let mut sum = 0.0;
-    let mut denom = 1.0;
-    let mut iteration = 0;
-    while iteration < 12 {
-        sum += term / denom;
-        term *= z2;
-        denom += 2.0;
-        iteration += 1;
-    }
-    2.0 * sum
-}
-
-fn fpu_exp2(value: f64) -> f64 {
-    if value.is_nan() {
-        return value;
-    }
-    if value > 1023.0 {
-        return f64::from_bits(0x7ff0_0000_0000_0000);
-    }
-    if value < -1074.0 {
-        return 0.0;
-    }
-
-    let int_part = fpu_floor(value);
-    let frac = value - int_part;
-    let scaled = frac * core::f64::consts::LN_2;
-    fpu_pow2_i32(fpu_trunc_to_i32(int_part)) * fpu_exp_series(scaled)
-}
-
-fn fpu_exp_series(value: f64) -> f64 {
-    let mut term = 1.0;
-    let mut sum = 1.0;
-    let mut n = 1.0;
-    while n <= 14.0 {
-        term *= value / n;
-        sum += term;
-        n += 1.0;
-    }
-    sum
-}
-
-fn fpu_pow2_i32(exp: i32) -> f64 {
-    if exp > 1023 {
-        return f64::from_bits(0x7ff0_0000_0000_0000);
-    }
-    if exp >= -1022 {
-        return f64::from_bits(((exp + 1023) as u64) << 52);
-    }
-    if exp < -1074 {
-        return 0.0;
-    }
-    f64::from_bits(1_u64 << ((exp + 1074) as u32))
-}
-
-fn fpu_floor(value: f64) -> f64 {
-    let trunc = fpu_trunc(value);
-    if value < trunc { trunc - 1.0 } else { trunc }
-}
-
-fn fpu_trunc(value: f64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    if value >= 9_223_372_036_854_776_000.0 || value <= -9_223_372_036_854_776_000.0 {
-        return value;
-    }
-    (value as i64) as f64
-}
-
-fn fpu_trunc_to_i32(value: f64) -> i32 {
-    if value >= i32::MAX as f64 {
-        i32::MAX
-    } else if value <= i32::MIN as f64 {
-        i32::MIN
-    } else {
-        value as i32
-    }
-}
-
-fn fpu_clamp_i64(value: f64) -> i64 {
-    if value >= i64::MAX as f64 {
-        i64::MAX
-    } else if value <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        value as i64
-    }
-}
-
 fn fpu_arith(cpu: &mut Cpu, group: u8, dst_index: u8, a: f64, b: f64) {
     fpu_clear_c1(cpu);
-    match group {
-        0 => cpu.fpu.set(dst_index, a + b),
-        1 => cpu.fpu.set(dst_index, a * b),
-        2 => fpu_compare(cpu, a, b),
-        3 => {
+    let control = cpu.fpu.control;
+    let result = match group {
+        0 => x87::add(a, b, control),
+        1 => x87::mul(a, b, control),
+        2 | 3 => {
             fpu_compare(cpu, a, b);
-            cpu.fpu.pop();
+            if group == 3 {
+                cpu.fpu.pop();
+            }
+            return;
         }
-        4 => cpu.fpu.set(dst_index, a - b),
-        5 => cpu.fpu.set(dst_index, b - a),
-        6 => cpu.fpu.set(dst_index, a / b),
-        7 => cpu.fpu.set(dst_index, b / a),
-        _ => {}
-    }
+        4 => x87::add(a, -b, control),
+        5 => x87::add(b, -a, control),
+        6 => x87::div(a, b, control),
+        7 => x87::div(b, a, control),
+        _ => return,
+    };
+    cpu.fpu.set(dst_index, result);
 }
 
 fn fpu_compare(cpu: &mut Cpu, a: f64, b: f64) {
@@ -13695,10 +13398,6 @@ fn fpu_clear_c1(cpu: &mut Cpu) {
     cpu.fpu.status &= !0x0200;
 }
 
-fn fpu_clear_c2(cpu: &mut Cpu) {
-    cpu.fpu.status &= !0x0400;
-}
-
 fn normalize_fpu_control_word(value: u16) -> u16 {
     (value & !0xe0c0) | 0x0040
 }
@@ -13708,7 +13407,7 @@ fn fpu_round_i16_indefinite(value: f64, control: u16) -> u16 {
         return 0x8000;
     }
 
-    let rounded = fpu_round(value, (control >> 10) & 3);
+    let rounded = x87::round_integer(value, (control >> 10) & 3);
     if !(-32_768.0..32_768.0).contains(&rounded) {
         return 0x8000;
     }
@@ -13720,7 +13419,7 @@ fn fpu_round_i32_indefinite(value: f64, control: u16) -> u32 {
         return 0x8000_0000;
     }
 
-    let rounded = fpu_round(value, (control >> 10) & 3);
+    let rounded = x87::round_integer(value, (control >> 10) & 3);
     if !(-2_147_483_648.0..2_147_483_648.0).contains(&rounded) {
         return 0x8000_0000;
     }
@@ -13734,46 +13433,11 @@ fn fpu_round_i64_indefinite(value: f64, control: u16) -> u64 {
         return 0x8000_0000_0000_0000;
     }
 
-    let rounded = fpu_round(value, (control >> 10) & 3);
+    let rounded = x87::round_integer(value, (control >> 10) & 3);
     if !(-9_223_372_036_854_776_000.0..9_223_372_036_854_776_000.0).contains(&rounded) {
         return 0x8000_0000_0000_0000;
     }
     (rounded as i64) as u64
-}
-
-fn fpu_round(value: f64, mode: u16) -> f64 {
-    let trunc_i = value as i64;
-    let trunc = trunc_i as f64;
-    match mode {
-        1 => {
-            if value < trunc {
-                trunc - 1.0
-            } else {
-                trunc
-            }
-        }
-        2 => {
-            if value > trunc {
-                trunc + 1.0
-            } else {
-                trunc
-            }
-        }
-        3 => trunc,
-        _ => {
-            let frac = value - trunc;
-            let abs_frac = if frac < 0.0 { -frac } else { frac };
-            if abs_frac < 0.5 {
-                trunc
-            } else if abs_frac > 0.5 {
-                trunc + if value < 0.0 { -1.0 } else { 1.0 }
-            } else if (trunc_i & 1) == 0 {
-                trunc
-            } else {
-                trunc + if value < 0.0 { -1.0 } else { 1.0 }
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -14104,6 +13768,7 @@ mod tests {
 
     mod sse;
     mod sse_float;
+    mod x87_numeric;
     use crate::x86::addr::PhysAddr;
     use crate::x86::cpu::{
         CR0_EM, CR0_MP, CR0_WP, CR4_MCE, CR4_OSFXSR, CR4_PAE, CR4_PCE, CR4_PGE, CR4_PSE, CR4_PVI,
@@ -25824,7 +25489,7 @@ mod tests {
         for turns in [-4096.0, 0.0, 4096.0] {
             for quarter in [-3.0, -1.0, 1.0, 3.0] {
                 let angle = turns * TAU + quarter * FRAC_PI_4;
-                let (sin, cos) = fpu_sin_cos(angle);
+                let (sin, cos) = x87::sin_cos(angle, None).unwrap();
                 let (expected_sin, expected_cos) = angle.sin_cos();
                 assert_close(sin, expected_sin, 1e-9);
                 assert_close(cos, expected_cos, 1e-9);

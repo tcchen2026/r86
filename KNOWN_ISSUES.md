@@ -33,13 +33,12 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
   (cost per repaint from a profile before these JIT changes). That
   profile also put 34 ms of the Explorer switch in JIT lookup, dispatch
   and admission.
-- cpu: x87 registers are `f64` (`FpuState`, src/x86/cpu.rs). Integers
-  loaded by FILD m64 or an integral 80-bit load stay exact only through
-  moves, saves and integer or 80-bit stores; arithmetic, FCHS/FABS,
-  compares and FBLD/FBSTP round them to 53 bits. Precision control and
-  arithmetic rounding control are ignored, the tag word and deferred
-  exceptions are not modelled, transcendental functions are
-  approximated. [?]
+- **cpu** The x87 stack uses `f64` ([FpuState](src/x86/cpu.rs)). Basic
+  arithmetic and square root support 24-bit significands. Double and
+  extended precision share 53 bits and the binary64 exponent range.
+  Moves and saves preserve exact 64-bit integer images, but arithmetic,
+  comparisons and sign changes can lose precision. Transcendental results
+  are approximate. Tag words and exception handling remain incomplete.
 - cpu: TF single-step traps and DR0-DR3 breakpoints are not delivered. [?]
 
 ## P2: specific guests or drivers; smaller or unmeasured cost; bad input
