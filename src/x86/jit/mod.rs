@@ -2,8 +2,8 @@
 //! keep details beside the code that enforces them, rather than in a second plan.
 //!
 //! The optional machine engine prioritizes 32-bit Windows hot paths. It executes
-//! guarded integer/memory blocks and MMX calls into shared semantic helpers;
-//! other instructions use shared interpretation.
+//! guarded integer and memory blocks, calls shared helpers for MMX and selected
+//! byte I/O, and leaves other instructions to the shared interpreter.
 //! Boot success alone does not establish translation correctness, native support
 //! for the full ISA, or performance of sustained Windows XP applications.
 //!

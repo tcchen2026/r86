@@ -69,14 +69,12 @@ pub struct Frame {
     /// Kind 5 requests attention; kind 6 also requires the adapter to install
     /// STI's interrupt shadow before handing control back to the machine.
     /// Kind 7 retries a block fetch or near target against the live CS limit.
-    /// Kind 8 interprets a split Jcc from its original EIP.
+    /// Kind 8 interprets a declined single-instruction entry at its own EIP.
     pub exit_kind: u32,
     /// No deliverable PIC request or bus attention at entry, independent of IF.
-    /// Constant for this invocation: generated code accesses only RAM or plain
-    /// framebuffer backing, never device registers. `refill_data_translation`
-    /// reads resident RAM page tables and updates derived translations;
-    /// `load_cached_segment` reads only RAM descriptors (other backing exits);
-    /// `execute_mmx` touches only CPU/FPU state. None advances devices or time.
+    /// Byte I/O checks this condition again after the access and exits for
+    /// attention if it no longer holds. The other native helpers cannot
+    /// advance devices or time.
     /// The native budget cannot cross the next device-service boundary. Masked
     /// PIC requests need I/O or another machine boundary to become deliverable.
     /// Thus IF may rise without leaving; STI may link only with budget for its

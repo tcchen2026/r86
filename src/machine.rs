@@ -3122,6 +3122,15 @@ impl HostBus {
         (start, start + self.ram.len() as u32)
     }
 
+    /// Native IN and PIC OUT must preserve all mapping and code proofs.
+    /// PS/2 can change A20. An overlapping USB BAR can advance DMA into RAM.
+    #[cfg(a64_jit)]
+    pub(crate) fn jit_byte_io_allowed(&self, port: u16) -> bool {
+        !self.physical_mapping_changed
+            && !matches!(port, 0x60 | 0x64)
+            && self.pci.usb_port(port, 1).is_none()
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn jit_rechecks_enabled(&self) -> bool {
         // PCI framebuffer decode may overlay ordinary RAM. Decline comparison
@@ -8194,6 +8203,60 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
+    fn jit_byte_io_keeps_the_guest_step_and_stops_on_pic_unmask() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        cpu.regs[0] = 0x1234_5600;
+        cpu.regs[2] = 0xaabb_0021;
+        cpu.replace_eflags(0x203);
+        let mut bus = HostBus::new(0x10000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        bus.pic.write(0x21, 0xff);
+        // IN AL,DX; OUT 21h,AL; INC EBX; JMP back.
+        bus.ram[0x1000..0x1006].copy_from_slice(&[0xec, 0xe6, 0x21, 0x43, 0xeb, 0xfa]);
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        for step in 0..4 * (u64::from(crate::x86::jit::runtime::HOT) + 3) {
+            engine.run_batch(&mut cpu, &mut bus, step, 1).unwrap();
+        }
+        assert_eq!(cpu.eip, 0x1000);
+        let before = engine.stats.native_steps;
+        let ebx = cpu.regs[3];
+        cpu.set_tsc(u64::MAX - 9);
+        let start = (1u64 << 32) + 17;
+        let batch = engine.run_batch(&mut cpu, &mut bus, start, 64).unwrap();
+        assert_eq!(batch.ran, 64);
+        assert_eq!(engine.stats.native_steps - before, 64);
+        assert_eq!(cpu.regs[0], 0x1234_56ff);
+        assert_eq!(cpu.regs[3], ebx + 16);
+        assert_eq!(cpu.effective_eflags() & 1, 1);
+        assert_eq!(cpu.tsc(), 54);
+        assert_eq!(bus.current_step, start + 61);
+
+        // The deadline on IN must consume one UART byte and stop before OUT.
+        bus.next_attention_step = start + 64;
+        bus.serial_rx.extend([2, 0x7f]);
+        cpu.regs[2] = 0x3f8;
+        let batch = engine.run_batch(&mut cpu, &mut bus, start + 64, 4).unwrap();
+        assert_eq!(batch.ran, 1);
+        assert!(matches!(batch.stop, BatchStop::Attention { .. }));
+        assert_eq!(cpu.regs[0], 0x1234_5602);
+        assert_eq!(bus.serial_rx, [0x7f]);
+        assert_eq!(bus.pic.mask(false), 0xff);
+        bus.next_attention_step = u64::MAX;
+        bus.pic.pulse(0);
+        assert_eq!(bus.pic.pending_irq(), None);
+        let batch = engine.run_batch(&mut cpu, &mut bus, start + 65, 4).unwrap();
+        assert_eq!(batch.ran, 1);
+        assert!(matches!(batch.stop, BatchStop::Attention { .. }));
+        assert_eq!(cpu.eip, 0x1003);
+        assert_eq!(bus.current_step, start + 65);
+        assert_eq!(bus.pic.pending_irq(), Some(0));
+        assert_eq!(cpu.regs[3], ebx + 16);
+    }
+
+    #[cfg(a64_jit)]
+    #[test]
     fn jit_scalar_io_preserves_width_permissions_faults_and_attention() {
         for opcode in [0xe4u8, 0xe5, 0xe6, 0xe7, 0xec, 0xed, 0xee, 0xef] {
             for operand16 in [false, true] {
@@ -8221,6 +8284,8 @@ mod host_bus_tests {
                         bus.ram[0x6066..0x6068].copy_from_slice(&0x80u16.to_le_bytes());
                         let port = if mode == 5 {
                             0x56
+                        } else if opcode == 0xe6 && matches!(mode, 3 | 4) {
+                            0x21
                         } else if opcode & 8 == 0 {
                             0x87
                         } else {
@@ -8240,7 +8305,11 @@ mod host_bus_tests {
                             let denied = port + width - 1;
                             bus.ram[0x6080 + (denied >> 3) as usize] |= 1 << (denied & 7);
                         }
-                        let mut code = vec![0x43, 0x64]; // INC EBX; FS prefix.
+                        let mut code = vec![0x43]; // INC EBX commits before I/O.
+                        // Exercise the exact native encodings for bitmap denial and #PF.
+                        if !matches!(mode, 3 | 4) || !matches!(opcode, 0xec | 0xe6) || operand16 {
+                            code.push(0x64);
+                        }
                         if operand16 {
                             code.push(0x66);
                         }

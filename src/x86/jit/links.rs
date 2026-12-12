@@ -15,11 +15,12 @@
 //!
 //! A data-segment load refreshes the native view and ends its decoded block.
 //! It exits the invocation if compiled segment qualifications changed, before
-//! any old specialized link can run. No chain changes control state, watched
-//! code or device configuration. Page-table stores may leave cached translations
-//! valid until
-//! architectural invalidation. Cold guards revalidate or refill derived entries;
-//! failed guards commit exact progress and return before the next instruction.
+//! any old specialized link can run. Native chains preserve control state,
+//! watched code and device mappings. Byte I/O can change IRQ state and ends
+//! the chain if attention is due. Page-table stores may leave translations
+//! valid until architectural invalidation. Cold guards revalidate or refill
+//! derived entries. Failed guards commit exact progress and return before
+//! the next instruction.
 //! A chain shares one memory view and frame until the next event deadline.
 //!
 //! Reclamation clears links before executable storage or version storage can

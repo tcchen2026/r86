@@ -1360,41 +1360,64 @@ pub fn entry() -> Result<CompiledEntry, EmitError> {
 #[cfg(a64_jit)]
 pub(super) const ONE_INSTRUCTION_ENTRY: u32 = 0xf100_077b;
 
-/// An untaken Jcc does not depend on the displacement, but its fetch must
-/// succeed. If only the displacement crosses the page, dispatch to the next
-/// instruction proves execute access to the rest of the Jcc as well. No byte
-/// on the second page is captured in the first page's compiled code.
+/// One-instruction entries at boundaries of the shared decoder. A failed
+/// guard returns at the original EIP before any architectural effect.
 #[cfg(a64_jit)]
-pub(super) fn split_jcc(
+pub(super) fn single_entry(
     bytes: &[u8],
     eip: u32,
     facts: u32,
+    page: super::links::Page,
 ) -> Result<Option<CompiledBlock>, EmitError> {
+    enum Single {
+        SplitJcc(u8),
+        ByteIo(Option<u8>),
+    }
     if facts & (soft::CODE16 | soft::LIMITED_CS) != 0 {
         return Ok(None);
     }
-    let (condition, len) = match bytes {
-        [op @ 0x70..=0x7f] => (op & 15, 2),
-        [0x0f, op @ 0x80..=0x8f, ..] if bytes.len() < 6 => (op & 15, 6),
+    let (op, len) = match bytes {
+        [op @ 0x70..=0x7f] => (Single::SplitJcc(op & 15), 2),
+        [0x0f, op @ 0x80..=0x8f, ..] if bytes.len() < 6 => (Single::SplitJcc(op & 15), 6),
+        [0xec, ..] => (Single::ByteIo(None), 1),
+        [0xe6, port @ (0x20 | 0x21 | 0xa0 | 0xa1), ..] => (Single::ByteIo(Some(*port)), 2),
         _ => return Ok(None),
     };
     let Some(next) = eip.checked_add(len) else {
         return Ok(None);
     };
     let mut a = Assembler::new();
+    let mut edges = Vec::new();
     let budget = a.label();
     let miss = a.label();
     let refund = a.label();
+    let record = a.label();
+    let done = a.label();
     a.add_sub_imm(BUDGET, BUDGET, 1, true, true, true);
     a.b_cond(Cond::Cc, budget);
-    condition_value(&mut a, condition);
-    a.cbz(TMP, false, condition & 1 == 0, miss);
-    a.mov_imm(PC, next.into(), false);
-    super::links::emit_dispatch(&mut a, miss);
-
-    // A taken branch needs the live displacement. On any miss the
-    // interpreter fetches the whole instruction in architectural order.
-    let cold_word = a.offset() / 4;
+    let cold_word = match op {
+        Single::SplitJcc(condition) => {
+            // An untaken Jcc needs no displacement value. Dispatch to the next
+            // instruction proves execute access to its tail on the next page.
+            condition_value(&mut a, condition);
+            a.cbz(TMP, false, condition & 1 == 0, miss);
+            a.mov_imm(PC, next.into(), false);
+            super::links::emit_dispatch(&mut a, miss);
+            a.offset() / 4
+        }
+        Single::ByteIo(out) => {
+            let attention = a.label();
+            soft::byte_io(&mut a, eip, out, miss, attention);
+            emit_edge(&mut a, Some(page), Some(next), false, done, &mut edges);
+            let cold = a.offset() / 4;
+            a.flush_tails();
+            a.bind(attention);
+            a.mov_imm(PC, next.into(), false);
+            a.mov_imm(LHS, 5, false);
+            a.b(record);
+            cold
+        }
+    };
     a.bind(miss);
     a.mov_imm(LHS, 8, false);
     a.b(refund);
@@ -1403,7 +1426,9 @@ pub(super) fn split_jcc(
     a.bind(refund);
     a.add_sub_imm(BUDGET, BUDGET, 1, true, false, false);
     a.mov_imm(PC, eip.into(), false);
+    a.bind(record);
     a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
+    a.bind(done);
     a.load_store(true, LHS, FRAME, offset_of!(Frame, return_entry) as u32, 3);
     a.br(LHS);
     let (words, relocations) = a.finish_split(cold_word)?;
@@ -1411,7 +1436,7 @@ pub(super) fn split_jcc(
         words,
         cold_word,
         relocations,
-        edges: Vec::new(),
+        edges,
     }))
 }
 

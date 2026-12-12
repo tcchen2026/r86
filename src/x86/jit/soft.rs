@@ -61,6 +61,10 @@ pub struct View {
     pub refill: usize,
     pub load_segment: usize,
     pub mmx: usize,
+    #[cfg(a64_jit)]
+    pub byte_io: usize,
+    #[cfg(a64_jit)]
+    pub last_step: u64,
     // Native code reads this scalar array through an explicit pointer, never
     // Cpu/FpuState offsets. Only the MMX helper mutates FPU state during a call.
     mmx_registers: *const u64,
@@ -175,6 +179,10 @@ impl View {
             refill: 0,
             load_segment: 0,
             mmx: 0,
+            #[cfg(a64_jit)]
+            byte_io: 0,
+            #[cfg(a64_jit)]
+            last_step: 0,
             mmx_registers: core::ptr::addr_of_mut!(cpu.fpu.mm).cast(),
             mmx_disabled: cpu.cr0 & (crate::x86::cpu::CR0_EM | crate::x86::cpu::CR0_TS),
             refill_bias: 0,
@@ -325,14 +333,18 @@ pub fn read_mmx(a: &mut Assembler, dst: Reg, index: u8) {
     a.load_store(true, dst, Reg::new(5), u32::from(index) * 8, 3);
 }
 
-/// All faultable operands have completed. The helper touches only FPU state;
-/// guest GPRs/time stay resident. No access-range proof crosses this call.
-pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg) {
+fn save_call(a: &mut Assembler) {
     a.add_sub_imm(SP, SP, 64, true, true, false);
     a.pair(false, FLAGS, PARITY, SP, 0, true);
     a.pair(false, TABLE, STATE, SP, 16, true);
     a.pair(false, AUXILIARY, PERMISSIONS, SP, 32, true);
     a.load_store(false, RETURN_TOP, SP, 48, 3);
+}
+
+/// All faultable operands have completed. The helper touches only FPU state;
+/// guest GPRs/time stay resident. No access-range proof crosses this call.
+pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg) {
+    save_call(a);
     a.mov(Reg::new(2), value, true);
     a.mov_imm(
         Reg::new(1),
@@ -344,11 +356,44 @@ pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg) {
     a.blr(Reg::new(5));
     #[cfg(test)]
     super::frame::poison_helper_return(a, false);
+    restore_call(a);
+}
+
+fn restore_call(a: &mut Assembler) {
     a.pair(true, FLAGS, PARITY, SP, 0, true);
     a.pair(true, TABLE, STATE, SP, 16, true);
     a.pair(true, AUXILIARY, PERMISSIONS, SP, 32, true);
     a.load_store(true, RETURN_TOP, SP, 48, 3);
     a.add_sub_imm(SP, SP, 64, true, false, false);
+}
+
+/// IN AL,DX or OUT imm8,AL. The host sees explicit operands and the
+/// remaining budget. A declined access has no effect. An attention exit
+/// follows the committed access, including the new AL for IN.
+#[cfg(a64_jit)]
+pub(super) fn byte_io(a: &mut Assembler, eip: u32, out: Option<u8>, miss: Label, stop: Label) {
+    use super::frame::{BUDGET, guest_reg};
+    save_call(a);
+    a.mov(Reg::new(1), BUDGET, true);
+    a.mov_imm(Reg::new(2), eip.into(), false);
+    if let Some(port) = out {
+        a.mov_imm(Reg::new(3), port.into(), false);
+        a.mov(Reg::new(4), guest_reg(0), false);
+    } else {
+        a.mov(Reg::new(3), ZR, false);
+        a.mov(Reg::new(4), guest_reg(2), false);
+    }
+    view_load(a, Reg::new(5), offset_of!(View, byte_io) as u32, 3);
+    a.mov(Reg::new(0), VIEW, true);
+    a.blr(Reg::new(5));
+    #[cfg(test)]
+    super::frame::poison_helper_return(a, true);
+    restore_call(a);
+    a.tbz(Reg::new(0), 31, true, miss);
+    if out.is_none() {
+        a.bfi32(guest_reg(0), Reg::new(0), 0, 8);
+    }
+    a.tbz(Reg::new(0), 8, true, stop);
 }
 
 /// Compile-time facts valid only along one block's fallthrough path. A failed

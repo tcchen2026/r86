@@ -292,6 +292,40 @@ unsafe extern "C" fn refill_data_translation(view: *mut View, page_tag: u32, wri
     bias
 }
 
+/// Only ring zero always bypasses the I/O bitmap. Decline other rings and
+/// ports with possible mapping or DMA effects before starting the access.
+/// The return word carries AL, bit 8 for attention, or bit 31 for a miss.
+unsafe extern "C" fn byte_io(
+    view: *mut View,
+    remaining: u64,
+    eip: u32,
+    pic_port: u32,
+    operand: u32,
+) -> u32 {
+    // SAFETY: the invocation exclusively owns the view, HostBus and CPU.
+    // Only CS is read from CPU state. All live operands come from the caller.
+    let view = unsafe { &*view };
+    let cpu = unsafe { &*view.cpu };
+    let bus = unsafe { &mut *view.bus.cast::<HostBus>() };
+    let port = if pic_port == 0 { operand } else { pic_port } as u16;
+    if cpu.cpl() != 0 || !bus.jit_byte_io_allowed(port) {
+        return 1 << 31;
+    }
+    let step = view.last_step.wrapping_sub(remaining);
+    bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(eip));
+    bus.begin_io_instruction(step, port);
+    let value = if pic_port == 0 {
+        bus.io_read_u8(port).expect("infallible HostBus byte read")
+    } else {
+        bus.io_write_u8(port, operand as u8)
+            .expect("infallible HostBus PIC write");
+        0
+    };
+    let stop =
+        remaining == 0 || bus.instruction_attention_due(step) || !bus.batch_interrupts_quiet();
+    u32::from(value) | (u32::from(stop) << 8)
+}
+
 /// Change a data segment without reading resident GPRs/flags/time or performing
 /// a faultable access. Refresh its explicit native view; changed compiled
 /// qualifications force exit before another block can run.
@@ -1261,17 +1295,13 @@ impl Engine {
             decode::block_extended(bytes, cpu.eip, count)
         };
         let facts = (self.context >> 32) as u32;
+        let page = links::Page {
+            eip_start: key.0 as u32,
+        };
         let code = if decoded.instructions.is_empty() {
-            compile::split_jcc(bytes, cpu.eip, facts)
+            compile::single_entry(bytes, cpu.eip, facts, page)
         } else {
-            compile::block(
-                &decoded,
-                Some(links::Page {
-                    eip_start: key.0 as u32,
-                }),
-                facts,
-            )
-            .map(Some)
+            compile::block(&decoded, Some(page), facts).map(Some)
         }
         .map_err(|error| format!("JIT compiler at {:#x}: {error:?}", cpu.eip))?;
         let (native, edges) = if let Some(mut code) = code {
@@ -1326,7 +1356,7 @@ impl Engine {
         page.version = version;
         {
             let content = &mut page.content;
-            // A negative entry or split Jcc depends only on the first
+            // A negative or single-instruction entry depends only on the first
             // instruction's bytes in this page.
             let used = if decoded.instructions.is_empty() {
                 window.min(15)
@@ -1493,6 +1523,8 @@ impl Engine {
                     memory.refill = refill_data_translation as *const () as usize;
                     memory.load_segment = load_cached_segment::<HostBus> as *const () as usize;
                     memory.mmx = execute_mmx as *const () as usize;
+                    memory.byte_io = byte_io as *const () as usize;
+                    memory.last_step = start.wrapping_add(ran).wrapping_add(native_limit - 1);
                     frame.memory = (&mut memory as *mut View).cast();
                     // SAFETY: entry was emitted from these validated bytes;
                     // the exclusive frame and memory view outlive execution.
@@ -1500,7 +1532,8 @@ impl Engine {
                     // guards establish segment, paging and backing permission.
                     // The refill helper borrows this same owner to update only
                     // translations while GPRs/flags stay native.
-                    // Device reconfiguration and code publication require exit.
+                    // Only byte I/O can advance a device. DMA, mapping changes
+                    // and code publication require exit.
                     unsafe { self.arena.invoke(self.entry.handle, &mut frame) }
                         .map_err(|error| format!("JIT execution: {error:?}"))?;
                     assert!(
