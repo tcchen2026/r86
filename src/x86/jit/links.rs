@@ -34,8 +34,12 @@ use core::mem::{offset_of, size_of};
 pub const SLOTS: usize = 1024;
 pub const PAGE_BYTES: usize = 4096;
 pub const INTERPRET: u32 = 1;
-// Reserved non-native entries; admission heat lives outside the dispatch table.
-pub const COLD: u32 = 3;
+
+// Both mappings place all code before the entry tables within i32 reach.
+// Only negative displacements name code. Zero is unseen, one is interpreted.
+pub const fn is_native(entry: u32) -> bool {
+    (entry as i32) < 0
+}
 
 pub const fn slot(linear: u32) -> usize {
     (linear as usize >> 12) & (SLOTS - 1)
@@ -46,8 +50,7 @@ pub const fn slot(linear: u32) -> usize {
 pub struct Link {
     // Bits 63..32: mapping epoch; 31..12: linear page; 11..0: context id.
     pub tag: u64,
-    // Signed byte displacements from this table. The adapter keeps code and
-    // tables within i32 reach; native entries never overlap 0..=COLD sentinels.
+    // Signed byte displacements from this table, or nonnegative sentinels.
     pub entries: *const u32,
 }
 
@@ -204,6 +207,7 @@ pub fn emit_dispatch(a: &mut Assembler, miss: Label) {
     let tag = Reg::new(2);
     let value = Reg::new(3);
     let entries = Reg::new(4);
+    let page = Reg::new(5);
     a.load_store(true, slot, FRAME, offset_of!(Frame, links) as u32, 3);
     // The full adapter supplies CS in X16's high half. Only bits 0..31 of
     // this sum reach the page tag, slot, offset or execute walk below, so an
@@ -212,10 +216,11 @@ pub fn emit_dispatch(a: &mut Assembler, miss: Label) {
     a.bitfield(value, pc, 12, 21, true, false);
     a.add_shifted(slot, slot, value, 4, true);
     a.load_store(true, tag, FRAME, offset_of!(Frame, link_context) as u32, 3);
-    a.and_high_bits(value, pc, 12, false);
-    a.logical(1, tag, tag, value, true);
     assert_eq!(offset_of!(Link, entries), 8);
     a.pair(true, value, entries, slot, 0, true);
+    // Form the expected tag while the link loads.
+    a.and_high_bits(page, pc, 12, false);
+    a.logical(1, tag, tag, page, true);
     a.add_sub(ZR, tag, value, true, true, true);
     let recheck = a.label();
     let matched = a.label();
@@ -225,8 +230,7 @@ pub fn emit_dispatch(a: &mut Assembler, miss: Label) {
     // therefore certifies a live, unchanged dense entry table for this chain.
     a.bitfield(pc, pc, 0, 11, true, false);
     a.load_i32_indexed(value, entries, pc);
-    a.add_sub_imm(ZR, value, COLD as u16, false, true, true);
-    a.b_cond(Cond::Ls, miss); // Uncompiled, cold, or a known interpreter boundary.
+    a.tbz(value, 31, false, miss); // Same sign test as is_native.
     a.add_sub(value, entries, value, true, false, false);
     a.br(value);
     a.bind(recheck);
@@ -272,7 +276,7 @@ mod tests {
     use crate::x86::jit::{code::CodeArena, compile, decode, soft::View};
 
     #[test]
-    fn dispatch_rejects_all_cold_counts_and_accepts_a_native_offset() {
+    fn dispatch_rejects_nonnegative_entries_and_accepts_a_native_offset() {
         let mut arena = CodeArena::with_limits(64 * 1024, 1).unwrap();
         let stubs = compile::entry().unwrap();
         let entry = arena.publish(&stubs.words).unwrap();
@@ -288,8 +292,8 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.enter_protected_flat(0x100, 0);
         let mut view = View::new(&mut cpu, false);
-        for count in 0..=COLD {
-            arena.entries_mut(table)[0x100] = count;
+        for sentinel in [0, INTERPRET, 2, 3, i32::MAX as u32] {
+            arena.entries_mut(table)[0x100] = sentinel;
             let mut frame = Frame::from_cpu(&cpu, 1);
             frame.memory = core::ptr::from_mut(&mut view).cast();
             frame.native_entry = dispatch;

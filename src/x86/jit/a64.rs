@@ -178,10 +178,19 @@ impl Assembler {
         self.branch(0x9400_0000, label, 26, 0);
     }
 
-    /// All emitted labels and PCs are word aligned, so ADR's low two immediate
-    /// bits are zero and its high field uses the ordinary word-relative fixup.
     pub fn adr(&mut self, dst: Reg, label: Label) {
-        self.branch(0x1000_0000 | dst.bits(), label, 19, 5);
+        self.adr_tagged(dst, label, false);
+    }
+
+    /// Labels and PCs are word aligned. ADR's immlo carries bit zero of
+    /// the result independently of the word-relative immhi fixup.
+    pub(super) fn adr_tagged(&mut self, dst: Reg, label: Label, tag: bool) {
+        self.branch(
+            0x1000_0000 | (u32::from(tag) << 29) | dst.bits(),
+            label,
+            19,
+            5,
+        );
     }
 
     pub fn b_cond(&mut self, cond: Cond, label: Label) {

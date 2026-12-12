@@ -101,6 +101,19 @@ fn encodings_match_external_assembler() {
 }
 
 #[test]
+fn adr_preserves_the_tag_in_both_directions() {
+    let mut a = Assembler::new();
+    let before = a.label();
+    let after = a.label();
+    a.bind(before);
+    a.adr_tagged(LR, after, true);
+    a.bind(after);
+    a.adr_tagged(LR, before, true);
+    // ADR X30, #5 and ADR X30, #-3.
+    assert_eq!(a.finish().unwrap(), [0x3000_003e, 0x30ff_fffe]);
+}
+
+#[test]
 fn branch_retargeting_preserves_operands_and_rejects_out_of_range_targets() {
     assert_eq!(retarget_branch(0x9400_0000, 4), Some(0x9400_0001));
     assert_eq!(retarget_branch(0x1400_0000, -4), Some(0x17ff_ffff));

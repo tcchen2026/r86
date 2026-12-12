@@ -14569,10 +14569,11 @@ mod host_bus_tests {
                         };
                         let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
                         let mut cpu = make_cpu();
+                        // Keep a real poll deadline through translation warmup.
+                        // The timer cases below start at the programmed PIT edge.
+                        bus.poll_if_due(0, false);
                         for _ in 0..crate::x86::jit::runtime::HOT * 4 {
                             cpu = make_cpu();
-                            bus.attention = false;
-                            bus.next_attention_step = u64::MAX;
                             Interpreter::run_one(&mut cpu, &mut bus, 0);
                             cpu.eip = 0x1000;
                             let mut ran = 0;
@@ -14600,6 +14601,7 @@ mod host_bus_tests {
                             bus.io_write_u8(0x40, 3).unwrap();
                             bus.poll_if_due(0, false);
                             assert!(bus.batch_interrupts_quiet());
+                            assert_ne!(bus.next_attention_step, u64::MAX);
                             bus.next_attention_step - u64::from(timing == 2)
                         };
                         cpu.set_tsc(start);

@@ -26,8 +26,7 @@
 //! edges skip its materialization; budget/memory exits name their own exact PC.
 //! Frame.remaining and Frame.tsc
 //! retain the invocation's starting values until exit: completed steps are the
-//! initial budget minus the refunded X27. FaultSite.steps_adjust describes that
-//! refund for each native access. Each exit uses its guest PC,
+//! initial budget minus the refunded X27. Each exit uses its guest PC,
 //! since CALL may already have its target in W14. Deferred updates never change
 //! a machine event deadline.
 //!
@@ -128,6 +127,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[inline]
     pub fn from_cpu(cpu: &Cpu, budget: u64) -> Self {
         Self {
             regs: cpu.regs,

@@ -49,7 +49,7 @@ use super::validity::{AliasSlot, CodeContent};
 use super::{
     compile, decode,
     frame::Frame,
-    links::{self, COLD, INTERPRET, Link, PAGE_BYTES, SLOTS},
+    links::{self, INTERPRET, Link, PAGE_BYTES, SLOTS},
     soft::View,
 };
 use crate::machine::HostBus;
@@ -195,24 +195,17 @@ struct CompiledPage {
     restart: u64,
     content: Box<CodeContent>,
     // Once promoted, live links address a stable arena table for every x86 byte.
-    // Zero is unseen, one is interpreted, 2..=COLD are reserved; larger
-    // values are signed byte offsets from the table's RX address. Code precedes
-    // metadata in the same bounded mapping, so native displacements are negative
-    // and cannot collide with sentinels. Cold entries use ordinary semantics.
     entries: PageEntries,
-    // Native-PC metadata retains its associated emitted body address.
-    #[cfg(target_os = "linux")]
-    faults: Vec<(usize, Box<[super::memory::FaultSite]>)>,
     pending_edges: Vec<(usize, u16)>, // RX branch site and target byte offset.
     #[cfg(feature = "jit-profile")]
     opcodes: Box<[u16]>,
 }
 
 impl CompiledPage {
-    fn new(version: u64, version_ptr: *const u64, arena: &mut CodeArena) -> Self {
-        // Full pools (large hosts) keep a table per visited page, so pages
-        // without native code still dispatch through links.
-        let entries = if arena.table_capacity() < ENTRY_TABLES {
+    fn new(version: u64, version_ptr: *const u64, arena: &mut CodeArena, native: bool) -> Self {
+        // Only a negative first entry on a small host needs a bitmap.
+        // Native publication would immediately expand an empty one.
+        let entries = if !native && arena.table_capacity() < ENTRY_TABLES {
             PageEntries::Cold(Box::new([0; PAGE_BYTES / 64]))
         } else {
             PageEntries::Native(arena.allocate_entries())
@@ -223,8 +216,6 @@ impl CompiledPage {
             restart: 0,
             content: CodeContent::new(),
             entries,
-            #[cfg(target_os = "linux")]
-            faults: Vec::new(),
             pending_edges: Vec::new(),
             #[cfg(feature = "jit-profile")]
             opcodes: vec![0; PAGE_BYTES].into_boxed_slice(),
@@ -234,8 +225,6 @@ impl CompiledPage {
     fn invalidate(&mut self, version: u64, arena: &mut CodeArena) {
         self.version = version;
         self.entries.clear(arena);
-        #[cfg(target_os = "linux")]
-        self.faults.clear();
         self.pending_edges.clear();
         self.content.clear();
         self.restart = self
@@ -797,6 +786,7 @@ impl Engine {
         result
     }
 
+    #[inline(never)]
     fn intern_context(&mut self, context: u64) -> u16 {
         if let Some(&id) = self.contexts.get(&context) {
             return id;
@@ -868,6 +858,7 @@ impl Engine {
         }
     }
 
+    #[inline]
     fn sync_mapping(&mut self, cpu: &mut Cpu) {
         // Execute rechecks certify mappings, not compiled assumptions. Keep
         // both in the tag so returning to an old context can reuse its links.
@@ -888,25 +879,34 @@ impl Engine {
             self.stats.invlpg_ranges += u64::from(invalidated.is_some());
         }
         if let Some((base, mask)) = invalidated {
-            if mask == 0xffff_f000 {
-                let slot = links::slot(base);
-                for slot in [slot, slot + SLOTS] {
-                    let link = &mut self.links[slot];
-                    if link.tag as u32 & mask == base {
-                        *link = Link::EMPTY;
-                    }
+            self.invalidate_links(base, mask);
+        }
+        if self.mapping_epoch != Some(epoch) {
+            self.change_mapping_epoch(cpu, epoch);
+        }
+    }
+
+    #[inline(never)]
+    fn invalidate_links(&mut self, base: u32, mask: u32) {
+        if mask == 0xffff_f000 {
+            let slot = links::slot(base);
+            for slot in [slot, slot + SLOTS] {
+                let link = &mut self.links[slot];
+                if link.tag as u32 & mask == base {
+                    *link = Link::EMPTY;
                 }
-            } else {
-                for link in self.links.iter_mut() {
-                    if link.tag as u32 & mask == base {
-                        *link = Link::EMPTY;
-                    }
+            }
+        } else {
+            for link in self.links.iter_mut() {
+                if link.tag as u32 & mask == base {
+                    *link = Link::EMPTY;
                 }
             }
         }
-        if self.mapping_epoch == Some(epoch) {
-            return;
-        }
+    }
+
+    #[inline(never)]
+    fn change_mapping_epoch(&mut self, cpu: &Cpu, epoch: u64) {
         self.mapping_epoch = Some(epoch);
         #[cfg(feature = "jit-profile")]
         {
@@ -979,11 +979,8 @@ impl Engine {
             | (u64::from(global) << (slot & 63));
     }
 
-    fn sync_code(&mut self, bus: &HostBus) {
-        let epoch = bus.jit_code_epoch();
-        if self.code_epoch == epoch {
-            return;
-        }
+    #[inline(never)]
+    fn retire_changed_code(&mut self, bus: &HostBus, epoch: u64) {
         let single = bus.jit_single_retired_page(self.code_epoch);
         self.code_epoch = epoch;
         if let Some((ram_page, version_ptr)) = single {
@@ -1065,18 +1062,23 @@ impl Engine {
         cpu.fill_fetch_cursor_after(cpu.eip, backing, 1, window as u32);
     }
 
+    // A hit needs only the current context, invalidations and one table probe.
+    // Keep the decoder and compiler's stack frame off this path.
+    #[inline]
     fn lookup(&mut self, cpu: &mut Cpu, bus: &mut HostBus, admit: bool) -> Result<Lookup, String> {
         self.sync_mapping(cpu);
-        self.sync_code(bus);
+        let epoch = bus.jit_code_epoch();
+        if self.code_epoch != epoch {
+            self.retire_changed_code(bus, epoch);
+        }
         let linear = LinearAddr(cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip));
         let offset = (linear.0 & 4095) as usize;
         let link = self.links[usize::from(self.user_links) * SLOTS + links::slot(linear.0)];
         if link.tag == self.link_context() | u64::from(linear.0 & !4095) {
-            // SAFETY: matching page tag owns a PAGE_BYTES-entry allocation;
-            // sync_code retired any changed contents before this lookup.
-            // clear drops the allocation only after invalidating all links.
+            // SAFETY: the tag owns a live PAGE_BYTES-entry table. We retired
+            // changed contents above. Reclamation clears links before reuse.
             let entry = unsafe { *link.entries.add(offset) };
-            if entry > COLD {
+            if links::is_native(entry) {
                 return Ok(Lookup::Native(NativeBlock {
                     body: relative_entry(link.entries, entry),
                 }));
@@ -1087,6 +1089,18 @@ impl Engine {
                 return Ok(Lookup::Interpret);
             }
         }
+        self.lookup_miss(cpu, bus, linear, admit)
+    }
+
+    #[inline(never)]
+    fn lookup_miss(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut HostBus,
+        linear: LinearAddr,
+        admit: bool,
+    ) -> Result<Lookup, String> {
+        let offset = (linear.0 & 4095) as usize;
         bus.instruction_address(linear.0);
         // Reuse the shared resident-page proof for this instruction's fetch.
         // It neither fills a future page nor performs A-bit/device/fault work;
@@ -1097,10 +1111,6 @@ impl Engine {
         else {
             return Ok(Lookup::Interpret);
         };
-        let global = cpu.fetch_translation_is_global(linear);
-        let recheck = cpu.fetch_recheck(linear);
-        let window = (PAGE_BYTES - offset).min(480);
-        let window = window.min((u32::MAX - cpu.eip) as usize + 1);
         let backing = bus.jit_ram_offset(hit.backing);
         // Preserve the full EIP origin and segment qualifications in one word.
         // Lookup hashes and compares two u64s instead of three scalar fields;
@@ -1110,7 +1120,9 @@ impl Engine {
             backing - offset as u64,
         );
         let mut restart = 0;
-        if let Some(page) = self.pages.get_mut(&key) {
+        let existing = self.pages.get_mut(&key);
+        let new_page = existing.is_none();
+        if let Some(page) = existing {
             // SAFETY: the CodePages owner outlives all page records; cache
             // reclamation drops records before releasing its stable cells.
             let observed = unsafe { *page.version_ptr };
@@ -1131,7 +1143,7 @@ impl Engine {
             }
             restart = page.restart;
             let entry = page.entries.get(&self.arena, offset);
-            if entry == INTERPRET || entry > COLD {
+            if entry == INTERPRET || links::is_native(entry) {
                 // Only reuse/publication renews the watch. An even version is
                 // compared again on a later count-only lookup: ordinary writes
                 // to an unwatched page do not change that version cell.
@@ -1149,11 +1161,11 @@ impl Engine {
                         version,
                         version_ptr,
                         entries,
-                        global,
-                        recheck,
+                        cpu.fetch_translation_is_global(linear),
+                        cpu.fetch_recheck(linear),
                         hit,
                     );
-                    if entry > COLD {
+                    if links::is_native(entry) {
                         return Ok(Lookup::Native(NativeBlock {
                             body: relative_entry(entries, entry),
                         }));
@@ -1184,7 +1196,6 @@ impl Engine {
         let (_, mut version, mut version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
         // Counted-only pages consume no entry table or CompiledPage. Bound the
         // admitted page metadata as before, outside any active native stack.
-        let new_page = !self.pages.contains_key(&key);
         if new_page
             && (self.pages.len() >= ENTRY_TABLES
                 || (self.arena.table_capacity() == ENTRY_TABLES
@@ -1204,6 +1215,8 @@ impl Engine {
             )?;
             (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
         }
+        let window = (PAGE_BYTES - offset).min(480);
+        let window = window.min((u32::MAX - cpu.eip) as usize + 1);
         #[cfg(all(feature = "jit-profile", target_os = "linux"))]
         let compilation_start = std::time::Instant::now();
         #[cfg(feature = "jit-profile")]
@@ -1247,8 +1260,8 @@ impl Engine {
         } else {
             decode::block_extended(bytes, cpu.eip, count)
         };
-        let (native, _faults, edges) = if decoded.instructions.is_empty() {
-            (None, Vec::new(), Vec::new())
+        let (native, edges) = if decoded.instructions.is_empty() {
+            (None, Vec::new())
         } else {
             let mut code = compile::block(
                 &decoded,
@@ -1295,14 +1308,14 @@ impl Engine {
                 .arena
                 .address(entry, 0)
                 .map_err(|error| format!("JIT linked entry: {error:?}"))?;
-            (Some(NativeBlock { body }), code.faults, code.edges)
+            (Some(NativeBlock { body }), code.edges)
         };
         let page = self.pages.entry(key).or_insert_with(|| {
             #[cfg(debug_assertions)]
             {
                 self.stats.recorded_pages += 1;
             }
-            CompiledPage::new(version, version_ptr, &mut self.arena)
+            CompiledPage::new(version, version_ptr, &mut self.arena, native.is_some())
         });
         page.version = version;
         {
@@ -1323,9 +1336,8 @@ impl Engine {
             let entries = self.arena.entries_pointer(table);
             let entry = i32::try_from(block.body as isize - entries as isize)
                 .expect("bounded relative native entry") as u32;
+            debug_assert!(links::is_native(entry));
             self.arena.entries_mut(table)[offset] = entry;
-            #[cfg(target_os = "linux")]
-            page.faults.push((block.body, _faults.into_boxed_slice()));
             page.pending_edges.extend(
                 edges
                     .into_iter()
@@ -1342,7 +1354,7 @@ impl Engine {
             for index in (0..page.pending_edges.len()).rev() {
                 let (source, offset) = page.pending_edges[index];
                 let target = self.arena.entries(table)[usize::from(offset)];
-                if target > COLD {
+                if links::is_native(target) {
                     let patched = self
                         .arena
                         .patch_branch(source, relative_entry(entries, target));
@@ -1373,8 +1385,8 @@ impl Engine {
                 version,
                 version_ptr,
                 entries,
-                global,
-                recheck,
+                cpu.fetch_translation_is_global(linear),
+                cpu.fetch_recheck(linear),
                 hit,
             );
         }
@@ -2171,7 +2183,7 @@ mod tests {
     #[test]
     fn compact_page_promotion_preserves_negative_entries() {
         let mut arena = CodeArena::with_limits(64 * 1024, 1).unwrap();
-        let mut page = CompiledPage::new(1, core::ptr::null(), &mut arena);
+        let mut page = CompiledPage::new(1, core::ptr::null(), &mut arena, false);
         for offset in 0..PAGE_BYTES {
             page.entries.set(&mut arena, offset, offset as u32 & 1);
         }
@@ -2189,7 +2201,7 @@ mod tests {
         page.invalidate(2, &mut arena);
         assert!(arena.entries(table).iter().all(|&entry| entry == 0));
         assert_eq!(arena.tables_used(), 1);
-        let mut cold = CompiledPage::new(1, core::ptr::null(), &mut arena);
+        let mut cold = CompiledPage::new(1, core::ptr::null(), &mut arena, false);
         cold.entries.set(&mut arena, 4095, INTERPRET);
         cold.invalidate(2, &mut arena);
         assert_eq!(cold.entries.get(&arena, 4095), 0);

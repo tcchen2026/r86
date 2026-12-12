@@ -424,12 +424,12 @@ pub fn stack_range(a: &mut Assembler, bytes: u8, write: bool, guard: Guard<'_>) 
     }
 }
 
-pub fn stack_load(a: &mut Assembler, value: Reg, bits: u8) -> u32 {
+pub fn stack_load(a: &mut Assembler, value: Reg, bits: u8) {
     Access {
         linear: super::frame::guest_reg(4),
         log2_bytes: (bits / 8).trailing_zeros() as u8,
     }
-    .access(a, value, false)
+    .access(a, value, false);
 }
 
 /// Materialize the base of an already qualified read window. POPA/POPAD use
@@ -444,21 +444,17 @@ pub fn stack_read_pointer(a: &mut Assembler, dst: Reg, based: bool) {
 
 /// X11 names the minimum address of the dominating PUSH interval. The compiler
 /// tracks each member's offset; mixed 16/32-bit pushes need unscaled addressing.
-pub fn stack_store(a: &mut Assembler, value: Reg, bits: u8, displacement: u8) -> u32 {
-    let offset = a.offset() as u32;
+pub fn stack_store(a: &mut Assembler, value: Reg, bits: u8, displacement: u8) {
     a.store_unscaled(
         value,
         ENTRY,
         displacement.into(),
         (bits / 8).trailing_zeros() as u8,
     );
-    offset
 }
 
-/// Returns the offset of the actual LDR, not the preceding guards, for the
-/// shared native-PC -> guest-instruction map.
-pub fn load(a: &mut Assembler, dst: Reg, address: Address, bits: u8, guard: Guard<'_>) -> u32 {
-    prepare(a, address, bits, false, guard).access(a, dst, false)
+pub fn load(a: &mut Assembler, dst: Reg, address: Address, bits: u8, guard: Guard<'_>) {
+    prepare(a, address, bits, false, guard).access(a, dst, false);
 }
 
 /// Checked RAM address bias in X11. The 32-bit linear address remains in its
@@ -470,10 +466,8 @@ pub struct Access {
 }
 
 impl Access {
-    pub fn access(&self, a: &mut Assembler, value: Reg, write: bool) -> u32 {
-        let offset = a.offset() as u32;
+    pub fn access(&self, a: &mut Assembler, value: Reg, write: bool) {
         a.load_store_offset(!write, value, ENTRY, self.linear, self.log2_bytes);
-        offset
     }
 
     pub fn pointer(&self, a: &mut Assembler, dst: Reg) {
@@ -661,6 +655,7 @@ fn prepare_access(
     assert_eq!(offset_of!(LinearTranslationCacheEntry, tag), 8);
     assert_eq!(offset_of!(LinearTranslationCacheEntry, write_tag), 12);
     a.pair(true, ENTRY, VIEW, ENTRY, 0, true);
+    debug_assert!((1..=4096).contains(&bytes));
     // Index by the first byte, but compare the page of the final byte. A split
     // spans adjacent pages, which have different direct-cache indices, so the
     // first byte's slot cannot contain a valid matching final-page tag. This
@@ -686,7 +681,7 @@ fn prepare_access(
         entry: recheck,
         matched,
         miss: reasons[2],
-        linear,
+        linear: (bytes > 1).then_some(linear),
         write,
     });
     #[cfg(feature = "jit-profile")]
@@ -741,7 +736,7 @@ pub(super) fn emit_recheck_tail(
     recheck: Label,
     matched: Label,
     miss: Label,
-    linear: Reg,
+    linear: Option<Reg>,
     write: bool,
 ) {
     a.bind(recheck);
@@ -760,18 +755,15 @@ pub(super) fn emit_recheck_tail(
             3,
         );
     }
-    // X12 names the final byte's page. The shared refill must never turn a
-    // split access into a one-page hit, including a 32-bit address wrap.
-    a.logical(2, VIEW, linear, TEMP, false);
-    a.and_high_bits(VIEW, VIEW, 12, false);
-    a.cbz(VIEW, false, true, miss);
-    let resume = a.label();
-    a.adr(LR, resume);
-    if write {
-        // Native continuations are four-byte aligned. Carry the access kind
-        // in bit zero and clear it in the shared stub before returning.
-        a.add_sub_imm(LR, LR, 1, true, false, false);
+    // A range spans at most two adjacent pages. Bit 12 differs on every
+    // crossing, even across 32-bit wrap. A single byte cannot cross.
+    if let Some(linear) = linear {
+        a.logical(2, VIEW, linear, TEMP, false);
+        a.tbz(VIEW, 12, true, miss);
     }
+    let resume = a.label();
+    // The shared refill clears the write bit before returning.
+    a.adr_tagged(LR, resume, write);
     a.load_store(
         true,
         VIEW,

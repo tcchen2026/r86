@@ -1,4 +1,4 @@
-//! Guest memory effects and native fault locations, independent of MMU lowering.
+//! Guest address formation and memory access analysis.
 //!
 //! The decoder names an x86 access; the lowering preserves segment checks,
 //! effective-address wrapping, access width/privilege, A/D effects and the
@@ -8,45 +8,7 @@
 //! Native guards admit complete permitted RAM ranges and explicitly qualified
 //! linear-framebuffer ranges. Code promotion revokes
 //! writable aliases; ordinary page-table RAM stores obey TLB lifetime rules.
-//!
-//! A fault site is immediately before an architecturally faultable ARM64 access.
-//! Pending x86 destination/flag updates are not committed before it. RMW and
-//! split writes need explicit probe/commit ordering, not retry of arbitrary code.
-//! Neither host pointers nor Rust enum representations appear in this record.
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(C)]
-pub struct FaultSite {
-    /// Byte offset in the emitted block; identifies the actual faulting access.
-    pub native_offset: u32,
-    pub guest_eip: u32,
-    /// Signed adjustment to Frame.remaining (initial budget) minus live X27.
-    /// The block has reserved all its steps: subtract its uncompleted suffix
-    /// to recover exact prior retirement, then apply the fault-attempt tick.
-    pub steps_adjust: i32,
-    /// Width in bits 0..7, required write permission in bit 8 (also set on an
-    /// RMW's load). Remaining bits must be zero. This names guest access intent,
-    /// not just the native LDR/STR opcode.
-    pub access: u32,
-}
-
-impl FaultSite {
-    pub fn new(
-        native_offset: u32,
-        guest_eip: u32,
-        steps_before: u32,
-        bytes: u8,
-        write: bool,
-    ) -> Self {
-        assert!(native_offset & 3 == 0 && matches!(bytes, 1 | 2 | 4 | 8));
-        Self {
-            native_offset,
-            guest_eip,
-            steps_adjust: steps_before as i32,
-            access: u32::from(bytes) | (u32::from(write) << 8),
-        }
-    }
-}
+//! Native guards exit before a failed access, with EIP and progress in Frame.
 
 use super::a64::{Assembler, Reg};
 use super::decode::{Address, Alu, Block, Op, Value};
@@ -184,7 +146,7 @@ pub(crate) fn range_effect(op: Op) -> Option<(Option<(Address, u8, bool)>, u8)> 
 /// Requiring that whole interval to fit one page can then reject every iteration
 /// of a hot loop even though each individual operand is wholly permitted.
 /// tiny386's translate32/load32 also qualify actual operands, not stack frames.
-/// Every actual load/store and its fault/commit record remain in guest order.
+/// Keep actual loads, stores and their commit boundaries in guest order.
 pub(crate) fn access_ranges(block: &Block, max_spills: u8) -> Vec<Option<AccessRange>> {
     let mut ranges = alloc::vec![None; block.instructions.len()];
     let mut start = 0;

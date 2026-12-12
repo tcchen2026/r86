@@ -276,8 +276,7 @@ impl CodeArena {
 
     /// Pack ordinary execution together and keep its exits at the other end of
     /// a 32 KiB region. Every TBZ remains in range, without extra hot branches.
-    /// Only current-block fixups cross the split; fault sites and linked edges
-    /// remain offsets in its contiguous hot body.
+    /// Only current-block fixups cross the split. Linked edges stay in the hot body.
     pub fn publish_block(
         &mut self,
         code: &mut super::compile::CompiledBlock,

@@ -14,7 +14,7 @@ pub(super) enum Path {
         entry: Label,
         matched: Label,
         miss: Label,
-        linear: Reg,
+        linear: Option<Reg>,
         write: bool,
     },
     ReturnStack {

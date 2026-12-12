@@ -210,19 +210,27 @@ fn compare(bytes: &[u8], seeds: u32) {
 }
 
 #[test]
-fn native_fault_records_reconstruct_retirement_before_the_access() {
+fn native_memory_misses_refund_unfinished_instructions() {
+    // INC EAX; MOV EAX,[EBX]; MOV [EDX],ECX. Split the load or store.
     let decoded = decode::block(&[0x40, 0x8b, 0x03, 0x89, 0x0a], 0x100, 64);
-    // INC EAX; MOV EAX,[EBX]; MOV [EDX],ECX. Both memory instructions
-    // must reconstruct only the earlier retired instructions at a native fault.
-    let code = block(&decoded, None, 0).unwrap();
-    assert_eq!(code.faults.len(), 2);
-    for (fault, eip, prior) in [(&code.faults[0], 0x101, 1), (&code.faults[1], 0x103, 2)] {
-        assert_eq!(fault.guest_eip, eip);
-        for initial in [10u64, 1 << 63, u64::MAX] {
-            let earlier = 7;
-            let live = initial - earlier - decoded.instructions.len() as u64;
-            let retired = (initial - live).wrapping_add_signed(i64::from(fault.steps_adjust));
-            assert_eq!(retired, earlier + prior);
+    let code = Fixture::new(&decoded);
+    for (ebx, eip, prior, eax) in [(0xfff, 0x101, 1, 42), (0x800, 0x103, 2, 99)] {
+        for budget in [10u64, 1 << 63, u64::MAX] {
+            let mut cpu = initial(7);
+            cpu.regs[0] = 41;
+            cpu.regs[2] = 0xfff;
+            cpu.regs[3] = ebx;
+            let mut memory = mmx::Memory(vec![0; 0x2000]);
+            memory.word(0x800, 99);
+            let tsc = cpu.tsc();
+            let frame = mmx::invoke(&code, &mut cpu, &mut memory, budget);
+            assert_eq!(frame.exit_kind, 1);
+            assert_eq!(frame.completed, prior);
+            assert_eq!(frame.remaining, budget - prior);
+            assert_eq!(cpu.tsc(), tsc.wrapping_add(prior));
+            assert_eq!(cpu.eip, eip);
+            assert_eq!(cpu.regs[0], eax);
+            assert_eq!(&memory.0[0xfff..0x1003], &[0; 4]);
         }
     }
 }

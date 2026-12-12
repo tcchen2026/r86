@@ -66,7 +66,7 @@ use super::decode::{
     Address, Alu, Block, BranchCondition, ExchangeOp, Op, Register, StringOp, Value,
 };
 use super::frame::{self, AUXILIARY, BUDGET, FLAGS, FRAME, Frame, PARITY, PC, guest_reg};
-use super::{memory::FaultSite, soft};
+use super::soft;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 
@@ -140,7 +140,6 @@ pub struct CompiledBlock {
     pub words: Vec<u32>,
     pub cold_word: usize,
     pub relocations: Vec<super::a64::Relocation>,
-    pub faults: Vec<FaultSite>,
     pub edges: Vec<super::links::Edge>,
 }
 
@@ -152,26 +151,13 @@ pub struct CompiledEntry {
     pub recheck_offset: usize,
 }
 
-fn read_value(
-    a: &mut Assembler,
-    dst: Reg,
-    value: Value,
-    site: Option<&InstructionExit>,
-    faults: &mut Vec<FaultSite>,
-) {
+fn read_value(a: &mut Assembler, dst: Reg, value: Value, site: Option<&InstructionExit>) {
     match value {
         Value::Register(src) => read_register(a, dst, src),
         Value::Immediate(value) => a.mov_imm(dst, value.into(), false),
         Value::Memory { address, bits } => {
             let site = site.expect("memory instruction has an exit");
-            let offset = soft::load(a, dst, address, bits, site.guard());
-            faults.push(FaultSite::new(
-                offset,
-                site.eip,
-                site.steps_before.into(),
-                bits / 8,
-                false,
-            ));
+            soft::load(a, dst, address, bits, site.guard());
         }
     }
 }
@@ -213,20 +199,14 @@ pub(super) fn flags_written(op: Op) -> u32 {
 
 /// Full guest GPRs are already resident. Narrow/high-byte values and faultable
 /// loads need extraction into a scratch register before arithmetic can use them.
-fn operand(
-    a: &mut Assembler,
-    scratch: Reg,
-    value: Value,
-    site: Option<&InstructionExit>,
-    faults: &mut Vec<FaultSite>,
-) -> Reg {
+fn operand(a: &mut Assembler, scratch: Reg, value: Value, site: Option<&InstructionExit>) -> Reg {
     if let Value::Register(Register {
         index, bits: 32, ..
     }) = value
     {
         guest_reg(index as usize)
     } else {
-        read_value(a, scratch, value, site, faults);
+        read_value(a, scratch, value, site);
         scratch
     }
 }
@@ -240,7 +220,6 @@ fn alu_operand(
     scratch: Reg,
     value: Value,
     site: Option<&InstructionExit>,
-    faults: &mut Vec<FaultSite>,
 ) -> Reg {
     if let Value::Register(Register {
         index, shift: 0, ..
@@ -248,7 +227,7 @@ fn alu_operand(
     {
         guest_reg(index as usize)
     } else {
-        operand(a, scratch, value, site, faults)
+        operand(a, scratch, value, site)
     }
 }
 
@@ -420,12 +399,11 @@ fn flags_from_value(
     bits: u8,
     mask: u32,
     site: Option<&InstructionExit>,
-    faults: &mut Vec<FaultSite>,
 ) {
     if mask == 0 && !value.is_memory() {
         return;
     }
-    let value = alu_operand(a, RESULT, value, site, faults);
+    let value = alu_operand(a, RESULT, value, site);
     if mask == 0 {
         return;
     }
@@ -838,23 +816,9 @@ fn alu(a: &mut Assembler, kind: Alu, bits: u8, mask: u32, registers: (Reg, Reg, 
     }
 }
 
-fn read_stack(
-    a: &mut Assembler,
-    dst: Reg,
-    bits: u8,
-    site: &InstructionExit,
-    faults: &mut Vec<FaultSite>,
-    cached: bool,
-) {
+fn read_stack(a: &mut Assembler, dst: Reg, bits: u8, site: &InstructionExit, cached: bool) {
     if cached {
-        let offset = soft::stack_load(a, dst, bits);
-        faults.push(FaultSite::new(
-            offset,
-            site.eip,
-            site.steps_before.into(),
-            bits / 8,
-            false,
-        ));
+        soft::stack_load(a, dst, bits);
     } else {
         soft::stack_guard(a, site.guard());
         read_value(
@@ -865,7 +829,6 @@ fn read_stack(
                 bits,
             },
             Some(site),
-            faults,
         );
     }
 }
@@ -876,25 +839,17 @@ fn push(
     bits: u8,
     stack_bytes: u16,
     site: &InstructionExit,
-    faults: &mut Vec<FaultSite>,
     stack_offset: Option<u8>,
 ) {
-    let offset = if let Some(displacement) = stack_offset {
-        soft::stack_store(a, value, bits, displacement)
+    if let Some(displacement) = stack_offset {
+        soft::stack_store(a, value, bits, displacement);
     } else {
         soft::stack_guard(a, site.guard());
         let mut address = soft::stack_address(site.guard());
         address.displacement = 0u32.wrapping_sub(u32::from(stack_bytes));
-        soft::prepare(a, address, bits, true, site.guard()).access(a, value, true)
-    };
-    faults.push(FaultSite::new(
-        offset,
-        site.eip,
-        site.steps_before.into(),
-        bits / 8,
-        true,
-    ));
-    // ESP remains architecturally old if the recorded store faults.
+        soft::prepare(a, address, bits, true, site.guard()).access(a, value, true);
+    }
+    // Commit ESP only after the guarded store.
     stack_adjust(
         a,
         guest_reg(4),
@@ -959,7 +914,6 @@ fn movs(
     bits: u8,
     segment: crate::x86::cpu::SegmentReg,
     site: &InstructionExit,
-    faults: &mut Vec<FaultSite>,
     next_eip: u32,
 ) {
     let bytes = bits / 8;
@@ -989,21 +943,7 @@ fn movs(
     )
     .pointer(a, destination);
     let shift = bytes.trailing_zeros() as u8;
-    faults.push(FaultSite::new(
-        a.offset() as u32,
-        site.eip,
-        site.steps_before.into(),
-        bytes,
-        false,
-    ));
     a.load_store(true, RESULT, source, 0, shift);
-    faults.push(FaultSite::new(
-        a.offset() as u32,
-        site.eip,
-        site.steps_before.into(),
-        bytes,
-        true,
-    ));
     a.load_store(false, RESULT, destination, 0, shift);
     for reg in [guest_reg(6), guest_reg(7)] {
         a.add_sub_imm(reg, reg, bytes.into(), false, false, false);
@@ -1096,13 +1036,7 @@ fn repeat_access_counts(_a: &mut Assembler, _control: u32) {
     }
 }
 
-fn repeat_string(
-    a: &mut Assembler,
-    control: u32,
-    site: &InstructionExit,
-    faults: &mut Vec<FaultSite>,
-    next_eip: u32,
-) {
+fn repeat_string(a: &mut Assembler, control: u32, site: &InstructionExit, next_eip: u32) {
     let kind = control & 255;
     let compare = kind >= 5;
     let stop_equal = matches!(kind, 4 | 6);
@@ -1209,37 +1143,16 @@ fn repeat_string(
     let compared = if kind >= 3 { a.label() } else { finished };
     a.mov(TMP2, page_units, false);
     a.bind(again);
-    faults.push(FaultSite::new(
-        a.offset() as u32,
-        site.eip,
-        site.steps_before.into(),
-        bytes,
-        kind == 1,
-    ));
     if kind == 1 {
         a.load_store(false, guest_reg(0), pointer, 0, shift);
     } else if compare {
         a.load_store(true, LHS, pointer, 0, shift);
-        faults.push(FaultSite::new(
-            a.offset() as u32,
-            site.eip,
-            site.steps_before.into(),
-            bytes,
-            false,
-        ));
         a.load_store(true, RHS, RESULT, 0, shift);
         a.add_sub_imm(RESULT, RESULT, bytes.into(), true, false, false);
         a.add_sub(ZR, LHS, RHS, false, true, true);
     } else {
         a.load_store(true, RHS, pointer, 0, shift);
         if kind == 0 {
-            faults.push(FaultSite::new(
-                a.offset() as u32,
-                site.eip,
-                site.steps_before.into(),
-                bytes,
-                true,
-            ));
             a.load_store(false, RHS, LHS, 0, shift);
             a.add_sub_imm(LHS, LHS, bytes.into(), true, false, false);
         } else {
@@ -1478,7 +1391,6 @@ pub fn block(
         .filter(|i| i.op.can_exit())
         .count();
     let mut a = Assembler::with_capacity(64 + usize::from(count) * 24, 8 + usize::from(count) * 4);
-    let mut faults = Vec::with_capacity(memory_count * 2);
     let mut edges = Vec::with_capacity(if page.is_some() { 3 } else { 0 });
     let mut exits = Vec::with_capacity(memory_count);
     let mut attention_exits = Vec::new();
@@ -1572,15 +1484,8 @@ pub fn block(
                     };
                     soft::read_mmx(&mut a, LHS, reg);
                     match rm {
-                        Value::Memory { bits, .. } => {
-                            let offset = access.unwrap().access(&mut a, LHS, true);
-                            faults.push(FaultSite::new(
-                                offset,
-                                site.eip,
-                                site.steps_before.into(),
-                                bits / 8,
-                                true,
-                            ));
+                        Value::Memory { .. } => {
+                            access.unwrap().access(&mut a, LHS, true);
                             soft::mmx(&mut a, opcode, reg, ZR);
                         }
                         Value::Register(dst) if opcode == 0x7e => {
@@ -1595,20 +1500,20 @@ pub fn block(
                         Value::Register(src) if src.bits == 64 => {
                             soft::read_mmx(&mut a, LHS, src.index)
                         }
-                        _ => read_value(&mut a, LHS, rm, Some(site), &mut faults),
+                        _ => read_value(&mut a, LHS, rm, Some(site)),
                     }
                     soft::mmx(&mut a, opcode, reg, LHS);
                 }
             }
             Op::LoadSegment { segment, src } => {
-                read_value(&mut a, LHS, src, site.as_ref(), &mut faults);
+                read_value(&mut a, LHS, src, site.as_ref());
                 soft::load_segment(&mut a, segment, site.as_ref().unwrap().miss);
             }
             Op::PopSegment { segment, bits } => {
                 let site = site.as_ref().unwrap();
                 // All operand sizes read a selector word. Descriptor validation
                 // and any accessed-bit write precede the ESP commit.
-                read_stack(&mut a, LHS, 16, site, &mut faults, false);
+                read_stack(&mut a, LHS, 16, site, false);
                 soft::load_segment(&mut a, segment, site.miss);
                 stack_adjust(&mut a, guest_reg(4), i32::from(bits / 8), code16);
             }
@@ -1627,7 +1532,6 @@ pub fn block(
                     16,
                     u16::from(bits / 8),
                     site.as_ref().unwrap(),
-                    &mut faults,
                     None,
                 );
             }
@@ -1656,14 +1560,7 @@ pub fn block(
                 match dst {
                     Value::Register(dst) => write_register(&mut a, dst, RESULT),
                     Value::Memory { .. } => {
-                        let offset = access.unwrap().access(&mut a, RESULT, true);
-                        faults.push(FaultSite::new(
-                            offset,
-                            instruction.eip,
-                            index as u32,
-                            2,
-                            true,
-                        ));
+                        access.unwrap().access(&mut a, RESULT, true);
                     }
                     Value::Immediate(_) => unreachable!(),
                 }
@@ -1725,7 +1622,7 @@ pub fn block(
                 condition,
             } => {
                 // Even a false condition reads the source and can fault.
-                read_value(&mut a, RESULT, src, site.as_ref(), &mut faults);
+                read_value(&mut a, RESULT, src, site.as_ref());
                 condition_value(&mut a, condition);
                 a.add_sub_imm(ZR, TMP, 0, false, true, true);
                 a.select32(
@@ -1765,7 +1662,6 @@ pub fn block(
                     bits,
                     u16::from(bits / 8),
                     site.as_ref().unwrap(),
-                    &mut faults,
                     push_offset,
                 );
             }
@@ -1780,7 +1676,6 @@ pub fn block(
                         bits,
                     },
                     Some(site),
-                    &mut faults,
                 );
                 // Debug stepping remains an interpreter boundary. This RAM
                 // read has no side effect, and ESP/flags have not committed.
@@ -1849,7 +1744,6 @@ pub fn block(
                 &mut a,
                 repeat_control(instruction.op).unwrap(),
                 site.as_ref().unwrap(),
-                &mut faults,
                 instruction.next_eip,
             ),
             Op::String {
@@ -1878,26 +1772,13 @@ pub fn block(
                     bits,
                 };
                 if kind == StringOp::Store {
-                    let offset = soft::prepare(&mut a, address, bits, true, site.guard()).access(
+                    soft::prepare(&mut a, address, bits, true, site.guard()).access(
                         &mut a,
                         guest_reg(0),
                         true,
                     );
-                    faults.push(FaultSite::new(
-                        offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        true,
-                    ));
                 } else {
-                    read_value(
-                        &mut a,
-                        RHS,
-                        Value::Memory { address, bits },
-                        Some(site),
-                        &mut faults,
-                    );
+                    read_value(&mut a, RHS, Value::Memory { address, bits }, Some(site));
                     if kind == StringOp::Compare {
                         a.mov(LHS, RHS, false);
                         read_value(
@@ -1912,7 +1793,6 @@ pub fn block(
                                 bits,
                             },
                             Some(site),
-                            &mut faults,
                         );
                         alu(&mut a, Alu::Cmp, bits, needed[index], (LHS, RHS, RESULT));
                     } else if kind == StringOp::Load {
@@ -1946,22 +1826,15 @@ pub fn block(
                 bits,
                 segment,
                 site.as_ref().unwrap(),
-                &mut faults,
                 instruction.next_eip,
             ),
             Op::Mov { dst, src } => {
                 if dst.bits == 32 {
                     // A guarded LDR commits only at the actual access, so its
                     // destination can be the resident guest register directly.
-                    read_value(
-                        &mut a,
-                        guest_reg(dst.index as usize),
-                        src,
-                        site.as_ref(),
-                        &mut faults,
-                    );
+                    read_value(&mut a, guest_reg(dst.index as usize), src, site.as_ref());
                 } else {
-                    read_value(&mut a, RESULT, src, site.as_ref(), &mut faults);
+                    read_value(&mut a, RESULT, src, site.as_ref());
                     write_register(&mut a, dst, RESULT);
                 }
             }
@@ -1976,17 +1849,10 @@ pub fn block(
                 {
                     guest_reg(index as usize)
                 } else {
-                    read_value(&mut a, RESULT, src, Some(site), &mut faults);
+                    read_value(&mut a, RESULT, src, Some(site));
                     RESULT
                 };
-                let offset = access.access(&mut a, source, true);
-                faults.push(FaultSite::new(
-                    offset,
-                    site.eip,
-                    site.steps_before.into(),
-                    bits / 8,
-                    true,
-                ));
+                access.access(&mut a, source, true);
             }
             Op::MemoryAlu {
                 kind,
@@ -1997,25 +1863,10 @@ pub fn block(
             } => {
                 let site = site.as_ref().unwrap();
                 let access = soft::prepare(&mut a, address, bits, true, site.guard());
-                let read_offset = access.access(&mut a, LHS, false);
-                // RMW needs write permission at its load. No guest state is changed.
-                faults.push(FaultSite::new(
-                    read_offset,
-                    site.eip,
-                    site.steps_before.into(),
-                    bits / 8,
-                    true,
-                ));
-                let rhs = alu_operand(&mut a, RHS, src, Some(site), &mut faults);
+                access.access(&mut a, LHS, false);
+                let rhs = alu_operand(&mut a, RHS, src, Some(site));
                 calculate(&mut a, kind, bits, needed[index], (LHS, rhs, RESULT));
-                let store_offset = access.access(&mut a, RESULT, true);
-                faults.push(FaultSite::new(
-                    store_offset,
-                    site.eip,
-                    site.steps_before.into(),
-                    bits / 8,
-                    true,
-                ));
+                access.access(&mut a, RESULT, true);
                 // STR preserves NZCV. Publish x86 flags only after its commit.
                 finish_alu_flags(&mut a, kind, needed[index], (LHS, rhs, RESULT));
             }
@@ -2060,7 +1911,6 @@ pub fn block(
                     dst.bits,
                     needed[index],
                     site.as_ref(),
-                    &mut faults,
                 );
             }
             Op::Alu {
@@ -2083,8 +1933,8 @@ pub fn block(
                 }
             }
             Op::Alu { kind, dst, src } => {
-                let lhs = alu_operand(&mut a, LHS, Value::Register(dst), None, &mut faults);
-                let rhs = alu_operand(&mut a, RHS, src, site.as_ref(), &mut faults);
+                let lhs = alu_operand(&mut a, LHS, Value::Register(dst), None);
+                let rhs = alu_operand(&mut a, RHS, src, site.as_ref());
                 let write = !matches!(kind, Alu::Cmp | Alu::Test);
                 let result = if write && dst.bits == 32 {
                     guest_reg(dst.index as usize)
@@ -2101,7 +1951,7 @@ pub fn block(
                     let target = guest_reg(dst.index as usize);
                     arithmetic_immediate(&mut a, target, 1, decrement, needed[index], target);
                 } else {
-                    let lhs = alu_operand(&mut a, LHS, Value::Register(dst), None, &mut faults);
+                    let lhs = alu_operand(&mut a, LHS, Value::Register(dst), None);
                     a.mov_imm(RHS, 1, false);
                     alu(
                         &mut a,
@@ -2115,8 +1965,8 @@ pub fn block(
             }
             Op::Imul { dst, lhs, rhs } => {
                 // Read both inputs before touching a destination alias or flags.
-                read_value(&mut a, LHS, lhs, site.as_ref(), &mut faults);
-                read_value(&mut a, RHS, rhs, site.as_ref(), &mut faults);
+                read_value(&mut a, LHS, lhs, site.as_ref());
+                read_value(&mut a, RHS, rhs, site.as_ref());
                 if dst.bits == 16 {
                     a.bitfield(LHS, LHS, 0, 15, false, true);
                     a.bitfield(RHS, RHS, 0, 15, false, true);
@@ -2132,7 +1982,7 @@ pub fn block(
             }
             Op::Divide { src, bits, signed } => {
                 let site = site.as_ref().unwrap();
-                read_value(&mut a, RHS, src, Some(site), &mut faults);
+                read_value(&mut a, RHS, src, Some(site));
                 a.cbz(RHS, false, false, site.miss);
                 if bits == 8 {
                     a.bitfield(LHS, guest_reg(0), 0, 15, true, signed);
@@ -2194,7 +2044,7 @@ pub fn block(
                 );
             }
             Op::BitScan { dst, src, reverse } => {
-                read_value(&mut a, RHS, src, site.as_ref(), &mut faults);
+                read_value(&mut a, RHS, src, site.as_ref());
                 let zero = a.label();
                 let complete = a.label();
                 a.cbz(RHS, false, false, zero);
@@ -2226,8 +2076,8 @@ pub fn block(
                     shift: 0,
                     bits,
                 };
-                let lhs = operand(&mut a, LHS, Value::Register(accumulator), None, &mut faults);
-                let rhs = operand(&mut a, RHS, src, site.as_ref(), &mut faults);
+                let lhs = operand(&mut a, LHS, Value::Register(accumulator), None);
+                let rhs = operand(&mut a, RHS, src, site.as_ref());
                 if signed && bits != 32 {
                     a.bitfield(lhs, lhs, 0, bits - 1, false, true);
                     a.bitfield(rhs, rhs, 0, bits - 1, false, true);
@@ -2261,7 +2111,7 @@ pub fn block(
                 write_register(&mut a, dst, RESULT);
             }
             Op::Negate { dst } => {
-                let rhs = alu_operand(&mut a, RHS, Value::Register(dst), None, &mut faults);
+                let rhs = alu_operand(&mut a, RHS, Value::Register(dst), None);
                 alu(&mut a, Alu::Sub, dst.bits, needed[index], (ZR, rhs, RESULT));
                 write_register(&mut a, dst, RESULT);
             }
@@ -2279,7 +2129,6 @@ pub fn block(
                         bits,
                     },
                     Some(site),
-                    &mut faults,
                 );
                 // Use the old frame pointer for ESP before replacing BP/EBP.
                 // A fault above leaves both registers and all flags untouched.
@@ -2311,34 +2160,20 @@ pub fn block(
                         if kind >= 5 {
                             carry_rotate_count(&mut a, bits, count);
                         } else {
-                            read_value(&mut a, RHS, count, Some(site), &mut faults);
+                            read_value(&mut a, RHS, count, Some(site));
                             a.bitfield(RHS, RHS, 0, 4, false, false);
                         }
                         a.cbz(RHS, false, false, site.miss);
                     }
                     let access = soft::prepare(&mut a, address, bits, true, site.guard());
-                    let read_offset = access.access(&mut a, LHS, false);
-                    faults.push(FaultSite::new(
-                        read_offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        true,
-                    ));
+                    access.access(&mut a, LHS, false);
                     if kind >= 5 {
                         carry_rotate_count(&mut a, bits, count);
                         calculate_carry_rotate(&mut a, bits, kind);
                     } else {
                         calculate_shift(&mut a, bits, kind, count, needed[index]);
                     }
-                    let store_offset = access.access(&mut a, RESULT, true);
-                    faults.push(FaultSite::new(
-                        store_offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        true,
-                    ));
+                    access.access(&mut a, RESULT, true);
                     // Preserve all old guest flags until the RMW store commits.
                     if kind >= 5 {
                         carry_rotate_flags(&mut a, bits, kind, needed[index]);
@@ -2362,14 +2197,7 @@ pub fn block(
                 // flags, but skips the failed writeback and sets ZF first.
                 let site = site.as_ref().unwrap();
                 let access = soft::prepare(&mut a, address, 64, true, site.guard());
-                let offset = access.access(&mut a, LHS, false);
-                faults.push(FaultSite::new(
-                    offset,
-                    site.eip,
-                    site.steps_before.into(),
-                    8,
-                    true,
-                ));
+                access.access(&mut a, LHS, false);
                 a.add_shifted(RHS, guest_reg(0), guest_reg(2), 32, true);
                 a.add_sub(ZR, LHS, RHS, true, true, true);
                 let unequal = a.label();
@@ -2381,14 +2209,7 @@ pub fn block(
                 a.bind(unequal);
                 a.mov(RESULT, LHS, true);
                 a.bind(store);
-                let offset = access.access(&mut a, RESULT, true);
-                faults.push(FaultSite::new(
-                    offset,
-                    site.eip,
-                    site.steps_before.into(),
-                    8,
-                    true,
-                ));
+                access.access(&mut a, RESULT, true);
                 if needed[index] & 0x40 != 0 {
                     a.cset(TMP, Cond::Eq);
                     a.bfi32(FLAGS, TMP, 30, 1);
@@ -2403,14 +2224,7 @@ pub fn block(
                 let access = if let Value::Memory { address, .. } = dst {
                     let site = site.as_ref().unwrap();
                     let access = soft::prepare(&mut a, address, bits, true, site.guard());
-                    let offset = access.access(&mut a, LHS, false);
-                    faults.push(FaultSite::new(
-                        offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        true,
-                    ));
+                    access.access(&mut a, LHS, false);
                     Some(access)
                 } else {
                     read_register(
@@ -2457,15 +2271,7 @@ pub fn block(
                     }
                 };
                 if let Some(access) = access {
-                    let offset = access.access(&mut a, stored, true);
-                    let site = site.as_ref().unwrap();
-                    faults.push(FaultSite::new(
-                        offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        true,
-                    ));
+                    access.access(&mut a, stored, true);
                 }
                 match kind {
                     ExchangeOp::Swap | ExchangeOp::Add => {
@@ -2511,7 +2317,7 @@ pub fn block(
                 } else {
                     RESULT
                 };
-                read_value(&mut a, target, src, site.as_ref(), &mut faults);
+                read_value(&mut a, target, src, site.as_ref());
                 if signed {
                     a.bitfield(target, target, 0, source_bits - 1, false, true);
                 }
@@ -2546,7 +2352,7 @@ pub fn block(
                 bits,
                 test,
             } if (test && lhs == rhs) || (!test && rhs == Value::Immediate(0)) => {
-                flags_from_value(&mut a, lhs, bits, needed[index], site.as_ref(), &mut faults);
+                flags_from_value(&mut a, lhs, bits, needed[index], site.as_ref());
             }
             Op::Compare {
                 lhs,
@@ -2554,8 +2360,8 @@ pub fn block(
                 bits,
                 test,
             } => {
-                let lhs = alu_operand(&mut a, LHS, lhs, site.as_ref(), &mut faults);
-                let rhs = alu_operand(&mut a, RHS, rhs, site.as_ref(), &mut faults);
+                let lhs = alu_operand(&mut a, LHS, lhs, site.as_ref());
+                let rhs = alu_operand(&mut a, RHS, rhs, site.as_ref());
                 alu(
                     &mut a,
                     if test { Alu::Test } else { Alu::Cmp },
@@ -2570,7 +2376,7 @@ pub fn block(
                 bits,
                 kind,
             } => {
-                read_value(&mut a, RHS, bit, None, &mut faults);
+                read_value(&mut a, RHS, bit, None);
                 let access = if let Value::Memory { address, .. } = src {
                     let site = site.as_ref().unwrap();
                     let access = if matches!(bit, Value::Register(_)) {
@@ -2601,17 +2407,10 @@ pub fn block(
                     } else {
                         soft::prepare(&mut a, address, bits, kind != 0, site.guard())
                     };
-                    let offset = access.access(&mut a, LHS, false);
-                    faults.push(FaultSite::new(
-                        offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        bits / 8,
-                        kind != 0,
-                    ));
+                    access.access(&mut a, LHS, false);
                     Some(access)
                 } else {
-                    read_value(&mut a, LHS, src, None, &mut faults);
+                    read_value(&mut a, LHS, src, None);
                     None
                 };
                 a.bitfield(RHS, RHS, 0, bits.trailing_zeros() as u8 - 1, false, false);
@@ -2624,15 +2423,7 @@ pub fn block(
                         a.logical(if kind == 1 { 1 } else { 2 }, RESULT, LHS, TMP, false);
                     }
                     if let Some(access) = access {
-                        let site = site.as_ref().unwrap();
-                        let offset = access.access(&mut a, RESULT, true);
-                        faults.push(FaultSite::new(
-                            offset,
-                            site.eip,
-                            site.steps_before.into(),
-                            bits / 8,
-                            true,
-                        ));
+                        access.access(&mut a, RESULT, true);
                     } else if let Value::Register(dst) = src {
                         write_register(&mut a, dst, RESULT);
                     }
@@ -2662,15 +2453,7 @@ pub fn block(
                 if let Value::Register(dst) = dst {
                     write_register(&mut a, dst, TMP);
                 } else {
-                    let offset = access.unwrap().access(&mut a, TMP, true);
-                    let site = site.as_ref().unwrap();
-                    faults.push(FaultSite::new(
-                        offset,
-                        site.eip,
-                        site.steps_before.into(),
-                        1,
-                        true,
-                    ));
+                    access.unwrap().access(&mut a, TMP, true);
                 }
             }
             Op::Pop { dst } => {
@@ -2684,7 +2467,6 @@ pub fn block(
                     target,
                     dst.bits,
                     site.as_ref().unwrap(),
-                    &mut faults,
                     stack_cached,
                 );
                 // POP ESP replaces the increment with its loaded value. For
@@ -2701,19 +2483,12 @@ pub fn block(
                 // until the last store also saves its original value in slot 3.
                 debug_assert!(stack_cached);
                 for register in 0..8 {
-                    let offset = soft::stack_store(
+                    soft::stack_store(
                         &mut a,
                         guest_reg(register),
                         bits,
                         (7 - register) as u8 * (bits / 8),
                     );
-                    faults.push(FaultSite::new(
-                        offset,
-                        instruction.eip,
-                        index as u32,
-                        bits / 8,
-                        true,
-                    ));
                 }
                 stack_adjust(&mut a, guest_reg(4), -i32::from(bits), code16);
             }
@@ -2733,7 +2508,6 @@ pub fn block(
                     } else {
                         RESULT
                     };
-                    let offset = a.offset() as u32;
                     a.load_store(
                         true,
                         dst,
@@ -2741,13 +2515,6 @@ pub fn block(
                         slot as u32 * u32::from(bits / 8),
                         (bits / 8).trailing_zeros() as u8,
                     );
-                    faults.push(FaultSite::new(
-                        offset,
-                        instruction.eip,
-                        index as u32,
-                        bits / 8,
-                        false,
-                    ));
                     if bits == 16 {
                         write_register(
                             &mut a,
@@ -2768,7 +2535,7 @@ pub fn block(
                         guest_reg(register.index as usize)
                     }
                     _ => {
-                        read_value(&mut a, RESULT, src, site.as_ref(), &mut faults);
+                        read_value(&mut a, RESULT, src, site.as_ref());
                         RESULT
                     }
                 };
@@ -2778,14 +2545,13 @@ pub fn block(
                     bits,
                     u16::from(bits / 8),
                     site.as_ref().unwrap(),
-                    &mut faults,
                     push_offset,
                 );
             }
             Op::Call { target, bits } => {
                 let target_reg = Reg::new(14);
                 if !matches!(target, Value::Immediate(_)) {
-                    read_value(&mut a, target_reg, target, site.as_ref(), &mut faults);
+                    read_value(&mut a, target_reg, target, site.as_ref());
                     if let Some(fail) = site.as_ref().unwrap().code_miss {
                         soft::code_limit(&mut a, target_reg, fail);
                     }
@@ -2797,7 +2563,6 @@ pub fn block(
                     bits,
                     u16::from(bits / 8),
                     site.as_ref().unwrap(),
-                    &mut faults,
                     push_offset,
                 );
                 if !matches!(target, Value::Immediate(_)) {
@@ -2805,14 +2570,7 @@ pub fn block(
                 }
             }
             Op::Return { bits, pop } => {
-                read_stack(
-                    &mut a,
-                    LHS,
-                    bits,
-                    site.as_ref().unwrap(),
-                    &mut faults,
-                    stack_cached,
-                );
+                read_stack(&mut a, LHS, bits, site.as_ref().unwrap(), stack_cached);
                 if let Some(fail) = site.as_ref().unwrap().code_miss {
                     soft::code_limit(&mut a, LHS, fail);
                 }
@@ -2820,7 +2578,7 @@ pub fn block(
                 stack_adjust(&mut a, guest_reg(4), adjust as i32, code16);
             }
             Op::IndirectJump { src } => {
-                read_value(&mut a, LHS, src, site.as_ref(), &mut faults);
+                read_value(&mut a, LHS, src, site.as_ref());
                 if check_target {
                     soft::code_limit(&mut a, LHS, site.as_ref().unwrap().code_miss.unwrap());
                 }
@@ -3005,35 +2763,24 @@ pub fn block(
         emit_edge(&mut a, page, Some(last.next_eip), false, done, &mut edges);
     }
     let cold_word = a.offset() / 4;
-    a.bind(budget_exit);
-    // SUBS may have wrapped for a short budget. Restore it before returning;
-    // no instruction in this block has been attempted.
-    a.add_sub_imm(BUDGET, BUDGET, count, true, false, false);
-    // Direct edges do not materialize an otherwise unused PC between blocks.
-    // Every precise exit names its own instruction, including a budget failure.
-    a.mov_imm(PC, block.instructions[0].eip.into(), false);
-    a.mov_imm(LHS, 2, false);
-    a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
-    a.b(done);
+    let record_exit = a.label();
     if let Some(fail) = code_exit {
         a.bind(fail);
         a.add_sub_imm(BUDGET, BUDGET, count, true, false, false);
         a.mov_imm(PC, block.instructions[0].eip.into(), false);
         a.mov_imm(LHS, 7, false);
-        a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
-        a.b(done);
+        a.b(record_exit);
     }
     for (label, next_eip, completed) in attention_exits {
         a.bind(label);
         a.mov_imm(PC, next_eip.into(), false);
         emit_progress(&mut a, block, completed);
         a.mov_imm(LHS, 5, false);
-        a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
-        a.b(done);
+        a.b(record_exit);
     }
     // Range members can reuse an earlier guard and have no exit of their own.
     // Refill tails also branch to instruction exits, so emit them before
-    // checking references. Native fault records above remain independent.
+    // checking references.
     a.flush_tails();
     for site in &exits {
         if let Some(fail) = site.code_miss {
@@ -3041,8 +2788,7 @@ pub fn block(
             a.mov_imm(PC, site.eip.into(), false);
             emit_progress(&mut a, block, site.steps_before);
             a.mov_imm(LHS, 7, false);
-            a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
-            a.b(done);
+            a.b(record_exit);
         }
         if !a.is_referenced(site.miss) {
             continue;
@@ -3090,21 +2836,26 @@ pub fn block(
             1
         };
         a.mov_imm(LHS, kind, false);
-        a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
-        a.b(done);
+        a.b(record_exit);
     }
+    a.bind(budget_exit);
+    // SUBS may have wrapped for a short budget. Restore it before returning;
+    // no instruction in this block has been attempted.
+    a.add_sub_imm(BUDGET, BUDGET, count, true, false, false);
+    // Direct edges do not materialize an otherwise unused PC between blocks.
+    // Every precise exit names its own instruction, including a budget failure.
+    a.mov_imm(PC, block.instructions[0].eip.into(), false);
+    a.mov_imm(LHS, 2, false);
+    a.bind(record_exit);
+    a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
     a.bind(done);
     a.load_store(true, LHS, FRAME, offset_of!(Frame, return_entry) as u32, 3);
     a.br(LHS);
     let (words, relocations) = a.finish_split(cold_word)?;
-    for fault in &mut faults {
-        fault.steps_adjust -= i32::from(count);
-    }
     Ok(CompiledBlock {
         words,
         cold_word,
         relocations,
-        faults,
         edges,
     })
 }
