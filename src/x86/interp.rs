@@ -13415,14 +13415,12 @@ fn fpu_sin_cos(value: f64) -> (f64, f64) {
         x += TAU;
     }
 
-    let mut sign_sin = 1.0;
     let mut sign_cos = 1.0;
     if x > FRAC_PI_2 {
         x = PI - x;
         sign_cos = -1.0;
     } else if x < -FRAC_PI_2 {
         x = -PI - x;
-        sign_sin = -1.0;
         sign_cos = -1.0;
     }
 
@@ -13441,7 +13439,7 @@ fn fpu_sin_cos(value: f64) -> (f64, f64) {
     let cos_poly = -1.0 / 2.0 + x2 * cos_poly;
     let cos = 1.0 + x2 * cos_poly;
 
-    (sign_sin * sin, sign_cos * cos)
+    (sin, sign_cos * cos)
 }
 
 fn fpu_atan2(y: f64, x: f64) -> f64 {
@@ -25818,6 +25816,20 @@ mod tests {
         assert_close(read_f64_mem(&ram, 0x310), 3.0, 0.000_000_001);
         assert_eq!(read_reg16(&cpu, Reg32::Eax as u8) & 0x3a00, 0x3000);
         assert_eq!(ram.read_u16(0x318) & 0x3a00, 0x3800);
+    }
+
+    #[test]
+    fn fpu_sin_cos_keeps_each_quadrant_after_range_reduction() {
+        use core::f64::consts::{FRAC_PI_4, TAU};
+        for turns in [-4096.0, 0.0, 4096.0] {
+            for quarter in [-3.0, -1.0, 1.0, 3.0] {
+                let angle = turns * TAU + quarter * FRAC_PI_4;
+                let (sin, cos) = fpu_sin_cos(angle);
+                let (expected_sin, expected_cos) = angle.sin_cos();
+                assert_close(sin, expected_sin, 1e-9);
+                assert_close(cos, expected_cos, 1e-9);
+            }
+        }
     }
 
     #[test]
