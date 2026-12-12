@@ -600,6 +600,11 @@ impl Session<'_> {
                 return;
             }
         }
+        #[cfg(not(target_os = "horizon"))]
+        if self.view != View::Integer && self.guest.blit_half_vbe(self.machine.vga(), info) {
+            self.set_frame_size(info);
+            return;
+        }
         self.guest.fill(BLACK);
         #[cfg(target_os = "horizon")]
         if info.width != 0 && info.height != 0 && info.mode != RenderMode::Blank {

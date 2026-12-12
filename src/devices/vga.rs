@@ -1704,7 +1704,8 @@ fn rgb555_to_rgba(value: u16) -> [u8; 4] {
     ]
 }
 
-fn rgb565_to_rgba(value: u16) -> [u8; 4] {
+#[inline]
+pub fn rgb565_to_rgba(value: u16) -> [u8; 4] {
     [
         scale5((value >> 11) & 0x1f),
         scale6((value >> 5) & 0x3f),

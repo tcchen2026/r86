@@ -1,6 +1,8 @@
 //! A small RGB565 canvas, bitmap text and list widgets for handheld screens
 //! (designed at 320x170, the CardputerZero LCD). No platform dependencies.
 use super::vgafont::{FONT8, FONT16};
+#[cfg(not(target_os = "horizon"))]
+use r86::devices::{PcVga, RenderMode, VgaModeInfo, vga::rgb565_to_rgba};
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
@@ -214,6 +216,12 @@ impl Canvas {
                 if dx < 0 || dx >= self.width {
                     continue;
                 }
+                if sharp {
+                    let offset = (y0 * stride + x0) * 4;
+                    let p = &rgba[offset..offset + 3];
+                    self.pixels[(dy * self.width + dx) as usize] = rgb(p[0], p[1], p[2]);
+                    continue;
+                }
                 let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
                 for sy in y0..y1 {
                     let row = &rgba[(sy * stride + x0) * 4..(sy * stride + x1) * 4];
@@ -228,6 +236,37 @@ impl Canvas {
                     rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
             }
         }
+    }
+
+    /// A full 2:1 VBE frame fits the canvas exactly. Filter pairs of scanlines
+    /// directly, avoiding a full-size RGBA image on the CardputerZero.
+    #[cfg(not(target_os = "horizon"))]
+    pub(super) fn blit_half_vbe(&mut self, vga: &PcVga, info: VgaModeInfo) -> bool {
+        if info.mode != RenderMode::Vbe
+            || !matches!(info.bpp, 16 | 32)
+            || i32::from(info.width) != self.columns() * 2
+            || i32::from(info.height) != self.height * 2
+        {
+            return false;
+        }
+        let rows = vga.graphics_rows().expect("VBE scanout");
+        // The last row bounds all earlier rows. Leave missing VRAM to render_rgba.
+        if rows.row(info.height - 1).len() != usize::from(info.width) * usize::from(info.bpp / 8) {
+            return false;
+        }
+        let width = self.columns() as usize;
+        for (y, out) in self.pixels.chunks_exact_mut(width).enumerate() {
+            let top = rows.row(2 * y as u16);
+            let bottom = rows.row(2 * y as u16 + 1);
+            if info.bpp == 16 {
+                half_row(out, top, bottom, |p: [u8; 2]| {
+                    rgb565_to_rgba(u16::from_le_bytes(p))
+                });
+            } else {
+                half_row(out, top, bottom, |[b, g, r, _]| [r, g, b, 255]);
+            }
+        }
+        true
     }
 
     #[cfg(not(target_os = "horizon"))]
@@ -251,23 +290,13 @@ impl Canvas {
             let sy = (from.y + 2 * (dy - to.y)) as usize;
             let top = (sy * stride + sx) * 4;
             let bottom = top + stride * 4;
-            let (upper, _) = rgba[top..top + width * 8].as_chunks::<8>();
-            let (lower, _) = rgba[bottom..bottom + width * 8].as_chunks::<8>();
             let dst = (dy * columns + left) as usize;
-            for ((pixel, a), b) in self.pixels[dst..dst + width]
-                .iter_mut()
-                .zip(upper)
-                .zip(lower)
-            {
-                let mean = |i: usize| {
-                    ((u32::from(a[i])
-                        + u32::from(a[i + 4])
-                        + u32::from(b[i])
-                        + u32::from(b[i + 4]))
-                        >> 2) as u8
-                };
-                *pixel = rgb(mean(0), mean(1), mean(2));
-            }
+            half_row(
+                &mut self.pixels[dst..dst + width],
+                &rgba[top..top + width * 8],
+                &rgba[bottom..bottom + width * 8],
+                |p| p,
+            );
         }
     }
 
@@ -288,6 +317,25 @@ impl Canvas {
             y += font.height() + 2;
         }
         y
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn half_row<const N: usize>(
+    out: &mut [u16],
+    top: &[u8],
+    bottom: &[u8],
+    unpack: impl Fn([u8; N]) -> [u8; 4],
+) {
+    let top = top.as_chunks::<N>().0.as_chunks::<2>().0;
+    let bottom = bottom.as_chunks::<N>().0.as_chunks::<2>().0;
+    for ((dst, &[a, b]), &[c, d]) in out.iter_mut().zip(top).zip(bottom) {
+        // Expand each channel before averaging to keep RGB565 rounding identical.
+        let [a, b, c, d] = [a, b, c, d].map(&unpack);
+        let mean = |i: usize| {
+            ((u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i])) >> 2) as u8
+        };
+        *dst = rgb(mean(0), mean(1), mean(2));
     }
 }
 
@@ -572,6 +620,64 @@ mod tests {
         }
         for (&pixel, pair) in normal.pixels.iter().zip(wide.pixels.chunks_exact(2)) {
             assert_eq!(pair, &[pixel, pixel]);
+        }
+    }
+
+    #[test]
+    fn sharp_scale_samples_span_centers_with_crop_and_pitch() {
+        let mut canvas = Canvas::new(3, 2);
+        let rgba: Vec<_> = (0..32).flat_map(|i| [i * 8, 0, 0, 255]).collect();
+        let from = Rect {
+            x: 1,
+            y: 1,
+            w: 5,
+            h: 3,
+        };
+        let to = Rect {
+            x: 0,
+            y: 0,
+            w: 3,
+            h: 2,
+        };
+        canvas.blit_rgba(to, &rgba, 8, from);
+        // Columns 1, 3, 5 of rows 1 and 3.
+        assert_eq!(canvas.pixels, [9u16, 11, 13, 25, 27, 29].map(|i| i << 11));
+    }
+
+    #[test]
+    fn half_vbe_matches_rgba_with_virtual_pitch_and_offsets() {
+        use r86::devices::vga::DEFAULT_LFB_BASE;
+
+        for bpp in [16, 32] {
+            let mut vga = PcVga::new();
+            let reg = |vga: &mut PcVga, index, value| {
+                vga.io_write_u16(0x1ce, index, 0);
+                vga.io_write_u16(0x1cf, value, 0);
+            };
+            for (index, value) in [(1, 8), (2, 4), (3, bpp), (4, 1), (6, 16), (8, 3), (9, 1)] {
+                reg(&mut vga, index, value);
+            }
+            let data: Vec<_> = (0..16 * 5 * 4).map(|i| (i * 73 + i / 7) as u8).collect();
+            assert!(vga.lfb_write_bytes(DEFAULT_LFB_BASE, DEFAULT_LFB_BASE, &data));
+            let mut rgba = [0; 8 * 4 * 4];
+            let info = vga.render_rgba(&mut rgba).unwrap();
+            let mut reference = Canvas::new(4, 2);
+            let from = Rect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 4,
+            };
+            reference.blit_rgba(reference.aspect_rect(from).unwrap(), &rgba, 8, from);
+            let mut canvas = Canvas::new(4, 2);
+            assert!(canvas.blit_half_vbe(&vga, info));
+            assert_eq!(canvas.pixels, reference.pixels, "{bpp} bpp");
+
+            // Move the window beyond VRAM. The caller must use the ordinary decoder.
+            reg(&mut vga, 6, 1920);
+            reg(&mut vga, 9, u16::MAX);
+            assert!(!canvas.blit_half_vbe(&vga, vga.mode_info()));
+            assert_eq!(canvas.pixels, reference.pixels);
         }
     }
 
