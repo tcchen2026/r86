@@ -6352,38 +6352,40 @@ mod host_bus_tests {
         assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1023));
     }
 
-    /// A call target is remapped to other code. INVLPG and a non-global CR3
-    /// reload must retire the chained entry; a global one survives the reload.
+    /// Replace a dispatch row with a mapping of the opposite global status,
+    /// then remap its code. Exercise the same native call site across the flush.
     #[cfg(all(feature = "jit", target_arch = "arm"))]
     #[test]
     fn arm_jit_chains_follow_remapped_code() {
-        for (global, invlpg) in [(false, true), (false, false), (true, false)] {
+        for (pge, global, invlpg) in [
+            (false, false, true),
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let g = if global { 0x100 } else { 0 };
-            let mut code = alloc::vec![0xbd, 0xe8, 0x03, 0x00, 0x00]; // mov ebp,1000
-            code.extend([0xe8, 0xf6, 0x1f, 0x00, 0x00, 0x4d, 0x75, 0xf8]); // call 0x3000; dec; jnz
-            code.extend([0xc7, 0x05, 0x0c, 0x10, 0x02, 0x00]); // mov [0x2100c], B
-            code.extend((0x5007u32 | g).to_le_bytes());
-            code.extend(if invlpg {
-                [0x0f, 0x01, 0x3d, 0x00, 0x30, 0x00, 0x00] // invlpg [0x3000]
+            let invalidate = [0x0f, 0x01, 0x3d, 0x00, 0x30, 0x00, 0x00]; // invlpg [3000h]
+            let mut remap = alloc::vec![0xc7, 0x05, 0x0c, 0x10, 0x02, 0x00]; // mov [PTE],imm32
+            remap.extend((0x5007u32 | g).to_le_bytes());
+            if invlpg {
+                remap.extend(invalidate);
             } else {
-                [0x0f, 0x20, 0xd9, 0x0f, 0x22, 0xd9, 0x90] // mov ecx,cr3; mov cr3,ecx
-            });
-            code.extend([0xbd, 0x32, 0x00, 0x00, 0x00]);
-            code.extend([0xe8, 0xd8, 0x1f, 0x00, 0x00, 0x4d, 0x75, 0xf8]);
-            code.extend([0x0f, 0x01, 0x3d, 0x00, 0x30, 0x00, 0x00]);
-            code.extend([0xbd, 0x32, 0x00, 0x00, 0x00]);
-            code.extend([0xe8, 0xc4, 0x1f, 0x00, 0x00, 0x4d, 0x75, 0xf8]);
-            code.extend([0xeb, 0xfe]);
+                remap.extend([0x0f, 0x20, 0xd9, 0x0f, 0x22, 0xd9]); // reload CR3
+            }
+            remap.extend([0xff, 0xe5]); // jmp ebp, back to the caller
             let make = |jit: bool| {
                 let mut cpu = Cpu::new();
                 cpu.enter_protected_flat(0x1000, 0);
                 cpu.cr0 |= CR0_PG;
                 cpu.cr3 = 0x20000;
-                if global {
+                if pge {
                     cpu.cr4 |= crate::x86::cpu::CR4_PGE;
                 }
                 cpu.regs[0] = 0;
+                cpu.regs[2] = 0x7004;
                 cpu.regs[4] = 0x9ff0;
+                cpu.regs[5] = 0x1000;
                 let mut bus = HostBus::new(0x40000);
                 bus.attention = false;
                 bus.next_attention_step = u64::MAX;
@@ -6391,22 +6393,41 @@ mod host_bus_tests {
                 for page in 0..64 {
                     write_ram_u32(&mut bus, 0x21000 + page * 4, (page as u32) << 12 | 7);
                 }
+                // 7004h and 3000h hash to the same ARM dispatch row.
+                write_ram_u32(&mut bus, 0x2101c, 0x7007 | (g ^ 0x100));
                 write_ram_u32(&mut bus, 0x2100c, 0x4007 | g);
-                bus.ram[0x1000..0x1000 + code.len()].copy_from_slice(&code);
-                bus.ram[0x4000..0x4004].copy_from_slice(&[0x83, 0xc0, 0x01, 0xc3]);
-                bus.ram[0x5000..0x5006].copy_from_slice(&[0x05, 0x00, 0x01, 0x00, 0x00, 0xc3]);
+                bus.ram[0x1000..0x1004].copy_from_slice(&[0xff, 0xd2, 0xeb, 0xfc]); // call edx; loop
+                bus.ram[0x1100..0x1100 + remap.len()].copy_from_slice(&remap);
+                bus.ram[0x1120..0x1127].copy_from_slice(&invalidate);
+                bus.ram[0x1127..0x1129].copy_from_slice(&[0xff, 0xe5]); // jmp ebp
+                bus.ram[0x7004..0x7006].copy_from_slice(&[0x43, 0xc3]); // inc ebx; ret
+                bus.ram[0x4000..0x4002].copy_from_slice(&[0x40, 0xc3]); // inc eax; ret
+                bus.ram[0x5000..0x5004].copy_from_slice(&[0x83, 0xc0, 2, 0xc3]); // add eax,2; ret
                 let mut m = Machine::from_parts(cpu, bus, TraceMode::Off, PerfMode::Disabled);
                 m.set_jit_enabled(jit).unwrap();
                 m
             };
             let mut expected = make(false);
             let mut native = make(true);
-            let label = format!("global {global} invlpg {invlpg}");
-            arm_compare_runs(&mut expected, &mut native, &[7, 100, 1000, 10_000], &label);
-            let middle = if global { 50 } else { 50 * 0x100 };
-            assert_eq!(native.cpu.regs[0], 1000 + middle + 50 * 0x100, "{label}");
-            let stats = &native.jit.as_ref().unwrap().stats;
-            assert!(stats.native_steps > 3000, "{label}: {stats:?}");
+            let label = format!("PGE {pge} global {global} INVLPG {invlpg}");
+            arm_compare_runs(&mut expected, &mut native, &[7, 1017], &label);
+            expected.cpu.regs[2] = 0x3000;
+            native.cpu.regs[2] = 0x3000;
+            arm_compare_runs(&mut expected, &mut native, &[1024], &label);
+            expected.cpu.eip = 0x1100;
+            native.cpu.eip = 0x1100;
+            let setup = if invlpg { 3 } else { 4 };
+            arm_compare_runs(&mut expected, &mut native, &[setup, 1024], &label);
+            let middle = if global && !invlpg { 256 } else { 512 };
+            assert_eq!(native.cpu.regs[0], 256 + middle, "{label}");
+            expected.cpu.eip = 0x1120;
+            native.cpu.eip = 0x1120;
+            arm_compare_runs(&mut expected, &mut native, &[2, 1024], &label);
+            assert_eq!(native.cpu.regs[0], 256 + middle + 512, "{label}");
+            assert!(
+                native.jit.as_ref().unwrap().stats.native_steps > 3000,
+                "{label}"
+            );
         }
     }
 

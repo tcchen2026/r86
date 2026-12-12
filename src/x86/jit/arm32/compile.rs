@@ -173,7 +173,7 @@ pub const EXIT_STI: u32 = 5;
 pub const EXIT_STI_SHADOW: u32 = 6;
 
 /// log2 of the dispatch table entries per privilege plane.
-pub const TABLE_BITS: u8 = 13;
+pub const TABLE_BITS: u8 = 14;
 
 /// Shared code: `entry(frame, block)` at offset 0, then the dispatcher at
 /// `Shared::dispatch`. A table entry is [eip, code]; empty entries name

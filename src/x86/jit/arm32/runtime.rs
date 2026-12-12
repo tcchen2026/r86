@@ -9,10 +9,9 @@
 //! often share pages in firmware and drivers. Blocks live until the arena or
 //! the bounded block map is reset.
 //!
-//! PM32 cold code runs in the interpreter up to a control or page boundary,
-//! machine event, or the native block length limit. The next entry is considered
-//! for admission after sixteen visits. With a 4 MiB arena, admission at three
-//! visits compiled each TinyCore boot block about eight times. For Win16, a
+//! Cold PM32 batches follow untaken Jcc within a page. Taken branches,
+//! other control transfers, page crossings, events and the block length
+//! limit return to dispatch. A PM32 entry qualifies at HOT visits. For Win16, a
 //! cold or unsupported entry runs up to 128 interpreter steps or an earlier
 //! machine event. Three sampled visits qualify a Win16 entry for compilation.
 //!
@@ -37,7 +36,9 @@ use crate::x86::cpu::SEGMENT_FLAG_DEFAULT_BIG;
 use crate::x86::cpu::{CR0_PE, SegmentReg};
 use crate::x86::jit::decode;
 use crate::x86::{BatchResult, BatchStop, Bus, Cpu, Interpreter, LinearAddr};
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+#[cfg(feature = "jit-profile")]
+use alloc::vec::Vec;
+use alloc::{boxed::Box, format, string::String};
 use core::hash::{BuildHasherDefault, Hasher};
 #[cfg(not(target_os = "linux"))]
 use hashbrown::HashMap;
@@ -150,6 +151,14 @@ struct Context {
     cs_base: u32,
 }
 
+/// Each bit describes one of 32 consecutive slots. A non-global flush
+/// can skip groups of global code without consulting individual pages.
+#[derive(Clone, Copy, Default)]
+struct DispatchRows {
+    occupied: u32,
+    non_global: u32,
+}
+
 pub struct Engine {
     #[cfg(feature = "jit-arm32-pm16")]
     pub(crate) pm16: bool,
@@ -166,9 +175,8 @@ pub struct Engine {
     heat: Box<[(u32, u8)]>,
     /// Two planes (supervisor, user) of [eip, code] pairs.
     table: Box<[[u32; 2]]>,
-    /// Table indices filled since the last clear.
-    filled: Vec<u16>,
-    /// Linear page, bit 0 for global, bits 1..6 for block length, and version cell.
+    rows: Box<[DispatchRows]>,
+    /// Linear page with the block length in its low six bits, and version cell.
     pages: Box<[(u32, *const u64)]>,
     context: Option<Context>,
     mapping: u64,
@@ -233,7 +241,7 @@ impl Engine {
             blocks: HashMap::default(),
             heat: alloc::vec![(0, 0); HEAT].into_boxed_slice(),
             table: alloc::vec![[0, miss]; 2 * PLANE].into_boxed_slice(),
-            filled: Vec::new(),
+            rows: alloc::vec![DispatchRows::default(); 2 * PLANE / 32].into_boxed_slice(),
             pages: alloc::vec![(0, core::ptr::null()); 2 * PLANE].into_boxed_slice(),
             context: None,
             mapping: 0,
@@ -246,7 +254,7 @@ impl Engine {
 
     pub(crate) fn clear(&mut self, bus: &mut HostBus) -> Result<(), String> {
         self.blocks.clear();
-        self.clear_table();
+        self.flush_table(false);
         self.arena.reset(self.shared_words);
         // No block can observe an old version after this point.
         bus.jit_release_code_pages();
@@ -254,16 +262,29 @@ impl Engine {
         Ok(())
     }
 
-    fn clear_table(&mut self) {
-        if self.filled.len() > PLANE / 8 {
-            self.table.fill([0, self.miss]);
-        } else {
-            for &index in &self.filled {
-                self.table[usize::from(index)] = [0, self.miss];
+    #[inline]
+    fn flush_table(&mut self, keep_global: bool) {
+        for (rows, table) in self.rows.iter_mut().zip(self.table.chunks_exact_mut(32)) {
+            let mut bits = if keep_global {
+                rows.non_global
+            } else {
+                rows.occupied
+            };
+            if bits == 0 {
+                continue;
+            }
+            rows.occupied &= !bits;
+            rows.non_global = 0;
+            while bits != 0 {
+                table[bits.trailing_zeros() as usize] = [0, self.miss];
+                bits &= bits - 1;
             }
         }
-        self.filled.clear();
-        self.stats.table_clears += 1;
+        if keep_global {
+            self.stats.table_retirements += 1;
+        } else {
+            self.stats.table_clears += 1;
+        }
     }
 
     pub fn report(&self) -> String {
@@ -301,15 +322,25 @@ impl Engine {
 
     /// Remove the table entries that `retire` selects by page and version.
     fn retire_table(&mut self, retire: impl Fn(u32, *const u64) -> bool) {
-        let (table, pages, miss) = (&mut self.table, &self.pages, self.miss);
-        self.filled.retain(|&slot| {
-            let slot = usize::from(slot);
-            let keep = !retire(pages[slot].0, pages[slot].1);
-            if !keep {
-                table[slot] = [0, miss];
+        for ((rows, table), pages) in self
+            .rows
+            .iter_mut()
+            .zip(self.table.chunks_exact_mut(32))
+            .zip(self.pages.chunks_exact(32))
+        {
+            let mut bits = rows.occupied;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                let (page, version) = pages[i];
+                if retire(page, version) {
+                    table[i] = [0, self.miss];
+                    let keep = !(1 << i);
+                    rows.occupied &= keep;
+                    rows.non_global &= keep;
+                }
+                bits &= bits - 1;
             }
-            keep
-        });
+        }
         self.stats.table_retirements += 1;
     }
 
@@ -348,16 +379,16 @@ impl Engine {
         if code != self.code {
             match bus.jit_single_retired_version(self.code) {
                 Some(version) => self.retire_table(|_, page| page == version),
-                None => self.clear_table(),
+                None => self.flush_table(false),
             }
             self.code = code;
         }
         if self.context != Some(context) {
-            self.clear_table();
+            self.flush_table(false);
             self.context = Some(context);
         } else {
             if self.mapping != mapping {
-                self.retire_table(|page, _| page & 1 == 0);
+                self.flush_table(true);
             }
             if let Some((base, mask)) = invalidated {
                 self.retire_table(|page, _| page & mask == base);
@@ -388,7 +419,7 @@ impl Engine {
             } else {
                 Lookup::Native(Native {
                     address: address as usize,
-                    instructions: (page.0 >> 1) & 63,
+                    instructions: page.0 & 63,
                     version: page.1,
                 })
             });
@@ -404,7 +435,7 @@ impl Engine {
         {
             return Ok(Lookup::Native(Native {
                 address: address as usize,
-                instructions: (page.0 >> 1) & 63,
+                instructions: page.0 & 63,
                 version: page.1,
             }));
         }
@@ -452,6 +483,12 @@ impl Engine {
         let heat = &mut self.heat
             [(cpu.eip ^ (cpu.eip >> 12) ^ (hit.backing.0 as u32 >> 7)) as usize & (HEAT - 1)];
         if heat.0 != cpu.eip {
+            // Retain part of a PM32 visit count across an isolated collision.
+            // Repeated collisions release the slot after at most four misses.
+            if heat.1 > 1 && !cpu.code_default16() {
+                heat.1 >>= 1;
+                return Ok(Lookup::Cold);
+            }
             *heat = (cpu.eip, 1);
             return Ok(Lookup::Cold);
         }
@@ -466,7 +503,11 @@ impl Engine {
         }
         *heat = (0, 0);
         #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
-        let limit = if self.capacity_mib() == 16 { 32_768 } else { 16_384 };
+        let limit = if self.capacity_mib() == 16 {
+            32_768
+        } else {
+            16_384
+        };
         #[cfg(not(all(target_os = "horizon", feature = "3ds-frontend")))]
         let limit = 16_384;
         if self.blocks.len() >= limit {
@@ -549,17 +590,19 @@ impl Engine {
         {
             return;
         }
-        if self.table[slot][1] == self.miss {
-            self.filled.push(slot as u16);
-        }
         self.table[slot] = [cpu.eip, address];
         let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
         // The fetch-cache entry found by lookup is still current.
         let global = cpu.fetch_translation_is_global(LinearAddr(linear));
-        self.pages[slot] = (
-            linear & !4095 | (instructions << 1) | u32::from(global),
-            version,
-        );
+        let rows = &mut self.rows[slot / 32];
+        let bit = 1 << (slot % 32);
+        rows.occupied |= bit;
+        if global {
+            rows.non_global &= !bit;
+        } else {
+            rows.non_global |= bit;
+        }
+        self.pages[slot] = (linear & !4095 | instructions, version);
     }
 
     fn invoke(

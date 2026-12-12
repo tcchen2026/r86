@@ -348,7 +348,6 @@ const COLD_OPCODE_BOUNDARY: [u8; 256] = {
             0x07
             | 0x17
             | 0x1f
-            | 0x70..=0x7f
             | 0x8e
             | 0x9a
             | 0xa4
@@ -358,6 +357,7 @@ const COLD_OPCODE_BOUNDARY: [u8; 256] = {
             | 0xe0..=0xe3
             | 0xe8..=0xeb
             | 0xfb => 2,
+            0x70..=0x7f if cfg!(a64_jit) => 2,
             0x6c..=0x6f | 0xa6 | 0xa7 | 0xaa..=0xaf => 1,
             _ => 0,
         };
@@ -741,8 +741,8 @@ impl Interpreter {
         Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(cold))
     }
 
-    /// Return cold code to the ARM JIT at a decoder block boundary, including
-    /// untaken branches. Ordinary interpreter batches specialize CONTROL away.
+    /// A64 samples both successors of a Jcc. ARM11 continues through an
+    /// untaken Jcc on the same page. Ordinary batches specialize CONTROL away.
     #[cfg(any(
         a64_jit,
         all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
@@ -1257,6 +1257,7 @@ impl Interpreter {
                     0x70..=0x7f => {
                         let rel = step_try!(fetch_u8(cpu, bus)) as i8;
                         if near_jcc_taken(cpu, opcode) {
+                            cold_boundary = true;
                             cpu.eip = step_try!(near_rel8_target(cpu, rel, operand16, start_eip));
                             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                             {
@@ -2868,10 +2869,9 @@ impl Interpreter {
                             dynamic_control = matches!(opcode2, 0x34 | 0x35);
                         }
                         if CONTROL {
-                            cold_boundary = matches!(
-                                opcode2,
-                                0x34 | 0x35 | 0x80..=0x8f | 0xa1 | 0xa9 | 0xb2 | 0xb4 | 0xb5
-                            );
+                            cold_boundary =
+                                matches!(opcode2, 0x34 | 0x35 | 0xa1 | 0xa9 | 0xb2 | 0xb4 | 0xb5)
+                                    || (cfg!(a64_jit) && matches!(opcode2, 0x80..=0x8f));
                         }
                         if lock_prefix && !lock_prefix_candidate_0f(opcode2) {
                             stop!(BatchStepStop::Error(StepError::InvalidOpcode {
@@ -2882,6 +2882,7 @@ impl Interpreter {
                             if operand16 {
                                 let rel = step_try!(fetch_u16(cpu, bus)) as i16;
                                 if near_jcc_taken(cpu, opcode2) {
+                                    cold_boundary = true;
                                     cpu.eip = step_try!(near_rel16_target(cpu, rel, start_eip));
                                     #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                                     {
@@ -2891,6 +2892,7 @@ impl Interpreter {
                             } else {
                                 let rel = step_try!(fetch_u32(cpu, bus)) as i32;
                                 if near_jcc_taken(cpu, opcode2) {
+                                    cold_boundary = true;
                                     cpu.eip = step_try!(near_rel32_target(cpu, rel, start_eip));
                                     #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                                     {

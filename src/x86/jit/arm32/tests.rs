@@ -38,23 +38,31 @@ const ALL_FACTS: u32 = 0b1101 | 0b1101 << 8 | STACK_FACT;
 const STATUS: u32 = 0x8d5;
 
 #[test]
-fn arm_cold_pm32_returns_at_fallthrough_and_page_boundaries() {
-    for (start, bytes, expected_steps, expected_eip) in [
-        // XOR EAX,EAX; INC; DEC; JNZ (untaken); INC.
+fn arm_cold_pm32_follows_untaken_jcc_until_a_transfer_page_or_budget_boundary() {
+    for (start, bytes, budget, expected_steps, expected_eip) in [
+        // XOR sets ZF. Skip the JNZ exit, execute INC, then take the next JNZ.
         (
             0x100,
-            &[0x31, 0xc0, 0x40, 0x48, 0x75, 2, 0x40][..],
+            &[0x31, 0xc0, 0x75, 2, 0x40, 0x75, 2][..],
+            16,
             4,
-            0x106,
+            0x109,
         ),
-        (0xffe, &[0x40, 0x40, 0x40][..], 2, 0x1000),
+        // Near JZ in both operand sizes, followed by a short JMP.
+        (0x100, &[0x0f, 0x84, 2, 0, 0, 0, 0xeb, 0][..], 16, 2, 0x108),
+        (0x100, &[0x66, 0x0f, 0x84, 2, 0, 0xeb, 0][..], 16, 2, 0x107),
+        (0x100, &[0x0f, 0x85, 2, 0, 0, 0][..], 16, 1, 0x108),
+        (0x100, &[0x66, 0x0f, 0x85, 2, 0][..], 16, 1, 0x107),
+        (0x100, &[0x74, 2, 0x40, 0x40][..], 2, 2, 0x103),
+        (0xffe, &[0x74, 2, 0x40][..], 16, 1, 0x1000),
+        (0xffe, &[0x40, 0x40, 0x40][..], 16, 2, 0x1000),
     ] {
         let mut bus = Bytes(alloc::vec![0; 0x2000]);
         bus.0[start..start + bytes.len()].copy_from_slice(bytes);
         let mut cpu = Cpu::new();
         cpu.enter_protected_flat(start as u32, 0);
         let mut reference = cpu.clone();
-        let batch = Interpreter::run_cold(&mut cpu, &mut bus, 0, 16);
+        let batch = Interpreter::run_cold(&mut cpu, &mut bus, 0, budget);
         assert_eq!(
             (batch.ran, batch.stop, cpu.eip),
             (expected_steps, BatchStop::Budget, expected_eip)
