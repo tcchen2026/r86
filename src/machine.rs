@@ -10732,6 +10732,92 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
+    fn jit_split_jcc_checks_the_second_fetch_and_uses_live_displacements() {
+        // Short JE, near JNE, and near JNE with half the displacement on each page.
+        for (head, tail, flags) in [
+            (&[0x74][..], 1, 2),
+            (&[0x0f, 0x85][..], 4, 0x42),
+            (&[0x0f, 0x85, 0, 0][..], 2, 0x42),
+        ] {
+            let start = 0x2000 - head.len() as u32;
+            let next = 0x2000 + tail;
+            let make = || {
+                let mut cpu = Cpu::new();
+                cpu.enter_protected_flat(start, 0);
+                cpu.cr0 |= CR0_PG;
+                cpu.cr3 = 0x4000;
+                cpu.replace_eflags(flags);
+                let mut bus = HostBus::new(0x10000);
+                bus.attention = false;
+                bus.next_attention_step = u64::MAX;
+                write_ram_u32(&mut bus, 0x4000, 0x5007);
+                write_ram_u32(&mut bus, 0x5004, 0x3007);
+                write_ram_u32(&mut bus, 0x5008, 0x6007);
+                bus.ram[0x4000 - head.len()..0x4000].copy_from_slice(head);
+                let at = 0x6000 + tail as usize;
+                bus.ram[at..at + 2].copy_from_slice(&[0xeb, start.wrapping_sub(next + 2) as u8]);
+                (cpu, bus)
+            };
+            let (mut expected, mut reference) = make();
+            let (mut actual, mut bus) = make();
+            let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+            let mut step = 0;
+            for (phase, budget) in [512, 1, 1, 1, 512, 1].into_iter().enumerate() {
+                for (cpu, mem) in [(&mut expected, &mut reference), (&mut actual, &mut bus)] {
+                    cpu.eip = start;
+                    if phase == 2 {
+                        // Take the branch after changing only the displacement.
+                        mem.write_phys_u8(PhysAddr(0x6000), 1).unwrap();
+                        cpu.replace_eflags(flags ^ 0x40);
+                    } else if phase == 3 {
+                        // Flip JE/JNE on the first page. Stale code would fall through.
+                        let i = usize::from(head[0] == 0x0f);
+                        let address = start + 0x2000 + i as u32;
+                        mem.write_phys_u8(PhysAddr(address as u64), head[i] ^ 1)
+                            .unwrap();
+                        cpu.replace_eflags(flags);
+                    } else if phase == 4 {
+                        // Recompile the changed branch in the untaken loop.
+                        cpu.replace_eflags(flags ^ 0x40);
+                    } else if phase == 5 {
+                        // Even an untaken branch must fault on its missing tail.
+                        write_ram_u32(mem, 0x5008, 0);
+                        cpu.invalidate_translation_page(LinearAddr(0x2000));
+                    }
+                }
+                let before = engine.stats.native_steps;
+                let want = Interpreter::run_batch(&mut expected, &mut reference, step, budget);
+                let got = engine
+                    .run_batch(&mut actual, &mut bus, step, budget)
+                    .unwrap();
+                assert_eq!(got, want);
+                assert_eq!(actual.eip, expected.eip);
+                assert_eq!(actual.effective_eflags(), expected.effective_eflags());
+                assert_eq!(actual.tsc(), expected.tsc());
+                assert_eq!(bus.ram, reference.ram);
+                if phase == 1 {
+                    assert_eq!(engine.stats.native_steps, before + 1);
+                    assert_eq!(actual.eip, next);
+                } else if phase == 2 || phase == 3 {
+                    assert_ne!(actual.eip, next);
+                } else if phase == 5 {
+                    assert!(matches!(
+                        got.stop,
+                        BatchStop::Step {
+                            instruction_eip,
+                            reason: BatchStepStop::Error(StepError::PageFault(_)),
+                            ..
+                        } if instruction_eip == start
+                    ));
+                    assert_eq!(actual.cr2, 0x2000);
+                }
+                step += got.ran;
+            }
+        }
+    }
+
+    #[cfg(a64_jit)]
+    #[test]
     fn jit_cross_page_targets_obey_code_changes_after_dispatch_collision() {
         let make = || {
             let mut cpu = Cpu::new();

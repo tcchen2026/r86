@@ -1360,6 +1360,61 @@ pub fn entry() -> Result<CompiledEntry, EmitError> {
 #[cfg(a64_jit)]
 pub(super) const ONE_INSTRUCTION_ENTRY: u32 = 0xf100_077b;
 
+/// An untaken Jcc does not depend on the displacement, but its fetch must
+/// succeed. If only the displacement crosses the page, dispatch to the next
+/// instruction proves execute access to the rest of the Jcc as well. No byte
+/// on the second page is captured in the first page's compiled code.
+#[cfg(a64_jit)]
+pub(super) fn split_jcc(
+    bytes: &[u8],
+    eip: u32,
+    facts: u32,
+) -> Result<Option<CompiledBlock>, EmitError> {
+    if facts & (soft::CODE16 | soft::LIMITED_CS) != 0 {
+        return Ok(None);
+    }
+    let (condition, len) = match bytes {
+        [op @ 0x70..=0x7f] => (op & 15, 2),
+        [0x0f, op @ 0x80..=0x8f, ..] if bytes.len() < 6 => (op & 15, 6),
+        _ => return Ok(None),
+    };
+    let Some(next) = eip.checked_add(len) else {
+        return Ok(None);
+    };
+    let mut a = Assembler::new();
+    let budget = a.label();
+    let miss = a.label();
+    let refund = a.label();
+    a.add_sub_imm(BUDGET, BUDGET, 1, true, true, true);
+    a.b_cond(Cond::Cc, budget);
+    condition_value(&mut a, condition);
+    a.cbz(TMP, false, condition & 1 == 0, miss);
+    a.mov_imm(PC, next.into(), false);
+    super::links::emit_dispatch(&mut a, miss);
+
+    // A taken branch needs the live displacement. On any miss the
+    // interpreter fetches the whole instruction in architectural order.
+    let cold_word = a.offset() / 4;
+    a.bind(miss);
+    a.mov_imm(LHS, 8, false);
+    a.b(refund);
+    a.bind(budget);
+    a.mov_imm(LHS, 2, false);
+    a.bind(refund);
+    a.add_sub_imm(BUDGET, BUDGET, 1, true, false, false);
+    a.mov_imm(PC, eip.into(), false);
+    a.load_store(false, LHS, FRAME, offset_of!(Frame, exit_kind) as u32, 2);
+    a.load_store(true, LHS, FRAME, offset_of!(Frame, return_entry) as u32, 3);
+    a.br(LHS);
+    let (words, relocations) = a.finish_split(cold_word)?;
+    Ok(Some(CompiledBlock {
+        words,
+        cold_word,
+        relocations,
+        edges: Vec::new(),
+    }))
+}
+
 /// The adapter proves `block_facts` on every entry, including linked edges.
 /// A segment load exits if these compiled qualifications change. Pass zero
 /// when the adapter supplies no specialization.

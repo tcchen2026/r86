@@ -1260,17 +1260,21 @@ impl Engine {
         } else {
             decode::block_extended(bytes, cpu.eip, count)
         };
-        let (native, edges) = if decoded.instructions.is_empty() {
-            (None, Vec::new())
+        let facts = (self.context >> 32) as u32;
+        let code = if decoded.instructions.is_empty() {
+            compile::split_jcc(bytes, cpu.eip, facts)
         } else {
-            let mut code = compile::block(
+            compile::block(
                 &decoded,
                 Some(links::Page {
                     eip_start: key.0 as u32,
                 }),
-                (self.context >> 32) as u32,
+                facts,
             )
-            .map_err(|error| format!("JIT compiler at {:#x}: {error:?}", cpu.eip))?;
+            .map(Some)
+        }
+        .map_err(|error| format!("JIT compiler at {:#x}: {error:?}", cpu.eip))?;
+        let (native, edges) = if let Some(mut code) = code {
             if self.arena.tables_used() == self.arena.table_capacity()
                 && self
                     .pages
@@ -1309,6 +1313,8 @@ impl Engine {
                 .address(entry, 0)
                 .map_err(|error| format!("JIT linked entry: {error:?}"))?;
             (Some(NativeBlock { body }), code.edges)
+        } else {
+            (None, Vec::new())
         };
         let page = self.pages.entry(key).or_insert_with(|| {
             #[cfg(debug_assertions)]
@@ -1320,14 +1326,12 @@ impl Engine {
         page.version = version;
         {
             let content = &mut page.content;
-            // A negative decision depends on at most one architectural
-            // instruction. Keeping its first 15 bytes unchanged cannot make an
-            // overlong or unsupported instruction eligible. A page/EIP boundary
-            // may shorten it.
-            let used = if native.is_some() {
-                decoded.byte_len
-            } else {
+            // A negative entry or split Jcc depends only on the first
+            // instruction's bytes in this page.
+            let used = if decoded.instructions.is_empty() {
                 window.min(15)
+            } else {
+                decoded.byte_len
             };
             content.record(offset, bus.jit_code_bytes(backing, used));
         }
@@ -1620,7 +1624,7 @@ impl Engine {
                         self.lookup(cpu, bus, true)?; // Opcode counts.
                     }
                     assert!(
-                        matches!(frame.exit_kind, 0..=4 | 7),
+                        matches!(frame.exit_kind, 0..=4 | 7 | 8),
                         "unknown JIT exit kind"
                     );
                     #[cfg(debug_assertions)]
