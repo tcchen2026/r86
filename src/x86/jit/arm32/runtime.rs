@@ -185,6 +185,8 @@ pub struct Engine {
     /// Interpreted entries by opcode; see `profile_key`.
     #[cfg(feature = "jit-profile")]
     unsupported: Box<[u64; 2048]>,
+    #[cfg(all(feature = "jit-capacity", target_os = "linux"))]
+    corpus: Option<std::fs::File>,
 }
 
 /// A valid native block.
@@ -249,6 +251,18 @@ impl Engine {
             stats: Stats::default(),
             #[cfg(feature = "jit-profile")]
             unsupported: Box::new([0; 2048]),
+            #[cfg(all(feature = "jit-capacity", target_os = "linux"))]
+            corpus: std::env::var_os("R86_JIT_CORPUS")
+                .map(|path| {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                })
+                .transpose()
+                .map_err(|err| format!("create R86_JIT_CORPUS: {err}"))?,
         })
     }
 
@@ -511,6 +525,8 @@ impl Engine {
         #[cfg(not(all(target_os = "horizon", feature = "3ds-frontend")))]
         let limit = 16_384;
         if self.blocks.len() >= limit {
+            #[cfg(feature = "jit-capacity")]
+            self.log_capacity("records");
             self.clear(bus)?;
         }
         #[cfg(all(feature = "jit-profile", target_os = "linux"))]
@@ -549,6 +565,8 @@ impl Engine {
             Some(address) => address,
             None => {
                 // No native code is active; every entry and watch is retired.
+                #[cfg(feature = "jit-capacity")]
+                self.log_capacity("code");
                 self.clear(bus)?;
                 (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
                 self.arena
@@ -560,6 +578,23 @@ impl Engine {
         #[cfg(all(feature = "jit-profile", target_os = "linux"))]
         {
             self.stats.compile_nanoseconds += compilation_start.elapsed().as_nanos();
+        }
+        // Only guest source is saved. All emitters can use the same flat
+        // segment proofs. The backing offset is relative to guest RAM.
+        #[cfg(all(feature = "jit-capacity", target_os = "linux"))]
+        if facts == FACTS
+            && cpu.seg(SegmentReg::Cs).base == 0
+            && let Some(file) = &mut self.corpus
+        {
+            use core::fmt::Write as _;
+            use std::io::Write as _;
+            let mut line = format!("{:08x} {offset:08x} {} ", cpu.eip, compiled.words.len() * 4);
+            for b in bus.jit_code_bytes(offset, compiled.bytes) {
+                write!(line, "{b:02x}").unwrap();
+            }
+            line.push('\n');
+            file.write_all(line.as_bytes())
+                .map_err(|err| format!("write R86_JIT_CORPUS: {err}"))?;
         }
         self.blocks.insert(
             key,
@@ -579,6 +614,16 @@ impl Engine {
             instructions: compiled.instructions,
             version: version_ptr,
         }))
+    }
+
+    #[cfg(feature = "jit-capacity")]
+    fn log_capacity(&self, cause: &str) {
+        eprintln!(
+            "jit-capacity a32 {cause} bytes={} records={} compiled_total={}",
+            self.arena.used_bytes(),
+            self.blocks.len(),
+            self.stats.compiled_blocks
+        );
     }
 
     fn remember(&mut self, cpu: &Cpu, address: u32, instructions: u32, version: *const u64) {

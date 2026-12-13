@@ -727,6 +727,17 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "jit-capacity")]
+    fn log_capacity(&self, cause: &str) {
+        eprintln!(
+            "jit-capacity a64 {cause} bytes={} pages={} tables={} compiled_total={}",
+            self.arena.used_bytes(),
+            self.pages.len(),
+            self.arena.tables_used(),
+            self.stats.compiled_blocks
+        );
+    }
+
     fn reclaim(
         &mut self,
         bus: &mut HostBus,
@@ -1236,6 +1247,12 @@ impl Engine {
                     && self.arena.tables_used() == self.arena.table_capacity()))
         {
             self.stats.table_clears += 1;
+            #[cfg(feature = "jit-capacity")]
+            self.log_capacity(if self.pages.len() >= ENTRY_TABLES {
+                "pages"
+            } else {
+                "tables"
+            });
             #[cfg(debug_assertions)]
             let cause = if self.pages.len() >= ENTRY_TABLES {
                 JitClearCause::PageRecords
@@ -1312,6 +1329,8 @@ impl Engine {
                     .is_none_or(|page| page.entries.native().is_none())
             {
                 self.stats.table_clears += 1;
+                #[cfg(feature = "jit-capacity")]
+                self.log_capacity("tables");
                 self.reclaim(
                     bus,
                     #[cfg(debug_assertions)]
@@ -1322,6 +1341,8 @@ impl Engine {
             let entry = match self.arena.publish_block(&mut code) {
                 Err(CodeError::Capacity) => {
                     self.stats.capacity_clears += 1;
+                    #[cfg(feature = "jit-capacity")]
+                    self.log_capacity("code");
                     // No active native stack exists here; reclaiming an arena
                     // invalidates all handles, lookup entries and pending edges.
                     // Emitted blocks contain no old-arena/table addresses.

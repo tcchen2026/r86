@@ -832,8 +832,16 @@ impl Engine {
             self.insert(record);
             return Ok(Lookup::Interpret);
         };
-        if !self.arena.fits(compiled.code.len(), compiled.bytes) {
+        if compiled.arena_bytes() > self.arena.remaining_bytes() {
             // No native code is active; every record and watch is retired.
+            #[cfg(feature = "jit-capacity")]
+            eprintln!(
+                "jit-capacity thumb code bytes={} records={} compiled_total={} evicted_total={}",
+                self.arena.used_bytes(),
+                self.store.live(),
+                self.stats.compiled_blocks,
+                self.stats.store_evictions
+            );
             self.clear(bus)?;
             (_, version, version_ptr) = bus.jit_code_stamp(cpu, backing);
         }

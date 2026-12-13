@@ -315,6 +315,13 @@ pub struct Compiled {
     pub bytes: usize,
 }
 
+impl Compiled {
+    /// The arena reserves the source and Thumb code separately, both word aligned.
+    pub fn arena_bytes(&self) -> usize {
+        self.bytes.next_multiple_of(4) + (self.code.len() * 2).next_multiple_of(4)
+    }
+}
+
 /// Compile the longest supported prefix of `block`. Every entry must match
 /// the flat-segment and stack-size proofs in `facts`.
 pub fn block(block: &Block, facts: u32) -> Option<Compiled> {

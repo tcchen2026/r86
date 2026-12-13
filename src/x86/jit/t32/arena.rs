@@ -36,9 +36,8 @@ impl Arena {
         self.used
     }
 
-    /// Whether `code` halfwords and `data` bytes can both still be placed.
-    pub fn fits(&self, code: usize, data: usize) -> bool {
-        (code * 2).next_multiple_of(4) + data.next_multiple_of(4) <= self.bytes - self.used
+    pub fn remaining_bytes(&self) -> usize {
+        self.bytes - self.used
     }
 
     /// Reserve `bytes`, rounded up to a multiple of four.
