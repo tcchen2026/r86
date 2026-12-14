@@ -4,7 +4,7 @@ import WatchConnectivity
 
 /// Copies turned-off machines between r86 on the iPhone and on the Apple
 /// Watch (WatchConnectivity; built into both apps). One file transfer per
-/// machine: a clone of its disk image, with its portable vm.toml
+/// machine: a gzip-compressed clone of its disk image, with its portable vm.toml
 /// (r86_library_export) in the metadata. The receiver adopts it into a new
 /// folder (r86_library_import), so nothing is overwritten. The Watch
 /// publishes its machines' names in the application context; the iPhone asks
@@ -68,11 +68,14 @@ final class WatchLink: NSObject {
         let (directory, name) = (machine.directory, machine.name)
         Task {
             do {
-                let config = try await Task.detached {
+                let (config, archive) = try await Task.detached {
                     try FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true)
-                    return try R86.export(directory, disk: disk.path)
+                    let config = try R86.export(directory, disk: disk.path)
+                    let archive = try DiskGzip.compress(disk)
+                    try FileManager.default.removeItem(at: disk)
+                    return (config, archive)
                 }.value
-                WCSession.default.transferFile(disk, metadata: ["name": name, "config": config])
+                WCSession.default.transferFile(archive, metadata: ["name": name, "config": config])
                 refresh()
                 library.show("Copying \(name) to \(Self.peer)", systemImage: "arrow.up.circle")
             } catch {
@@ -128,7 +131,10 @@ final class WatchLink: NSObject {
     private func adopt(config: String, disk: URL, folder: URL) {
         Task {
             let result = await Task.detached { () -> Result<String, any Error> in
-                Result { try R86.adopt(config: config, disk: disk.path) }
+                Result {
+                    let image = try DiskGzip.expand(disk)
+                    return try R86.adopt(config: config, disk: image.path)
+                }
             }.value
             try? FileManager.default.removeItem(at: folder)
             let library = Library.shared

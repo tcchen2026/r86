@@ -161,14 +161,24 @@ runs at a time; there is no sound and no machine creation.
 
 Contracts:
 - Transfer (WatchLink, WatchConnectivity): one file transfer per machine, a
-  clone of its disk image with its portable vm.toml in the metadata
+  gzip-compressed clone of its disk image with its portable vm.toml in the metadata
   (r86_library_export: relative disk; no CD, BIOS or VGA BIOS paths). The
-  receiver adopts it into a new folder (r86_library_import); nothing is
+  receiver decompresses it and adopts it into a new folder (r86_library_import); nothing is
   overwritten. Running machines are not copied. The Watch publishes its
   machines' names in the application context; the iPhone asks for one by
   name, as a message or as user info delivered when r86 next runs on the
   Watch. The system continues transfers while the apps are suspended.
+  Both directions send gzip; receivers also accept older uncompressed transfers.
+  Update both apps before sending gzip to a previously installed version.
 - Data: Documents/VMs and Documents/logs in the Watch app's container.
+  For Xcode copies, close r86, copy vm.toml and <disk>.vhd.gz (or .img.gz)
+  into Documents/VMs/<name>, then open r86. Keep vm.toml's disk path set to
+  the uncompressed filename. On opening/foregrounding, the Watch expands
+  missing disks using 64 KiB buffers, checks gzip integrity, then publishes
+  the disk and removes the archive. Existing disks are never overwritten;
+  failed archives remain for correction. Expansion is capped at 130 GiB
+  (128 GiB disk limit plus container overhead). Check with
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh script/apple_gzip_check.sh.
 - Screen: the guest fitted to the display, 20 frames a second; 320x200,
   640x400 and 720x400 at 4:3. Recommended mode for a fresh r86 tools
   install: 640x480.
