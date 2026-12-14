@@ -24,6 +24,7 @@ case ${1-} in
         printf '%s\n' "$ASC_KEY_P8" > "$temp/AuthKey.p8"
         unset MACOS_DEVELOPER_ID_P12 ASC_KEY_P8
         password=$(openssl rand -hex 24)
+        previous=$(security list-keychains -d user)
         security create-keychain -p "$password" "$keychain"
         security unlock-keychain -p "$password" "$keychain"
         security import "$temp/cert.p12" -k "$keychain" -P "$MACOS_DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign
@@ -35,7 +36,18 @@ case ${1-} in
             echo "Expected one valid Developer ID Application identity in the P12." >&2
             exit 1
         fi
-        signing=(--keychain "$keychain" --sign "$identity" --timestamp)
+        # codesign uses the user search list for the certificate chain. Keep
+        # existing paths intact. delete-keychain removes our entry on exit.
+        search=("$keychain")
+        while IFS='"' read -r _ path _; do
+            if [[ -n $path ]]; then search+=("$path"); fi
+        done <<< "$previous"
+        security list-keychains -d user -s "${search[@]}"
+        if ! security find-identity -v -p codesigning | grep -F " $identity " >/dev/null; then
+            echo "The imported Developer ID is missing from the user keychain search list." >&2
+            exit 1
+        fi
+        signing=(--sign "$identity" --timestamp)
         ;;
     *) echo "usage: $0 [--release]" >&2; exit 2 ;;
 esac
