@@ -25,10 +25,13 @@ def main():
     parser.add_argument("--optimize", action="store_true", help="Post-optimize the core with Binaryen")
     parser.add_argument("--jit", action="store_true", help="Include the bounded x86-to-Wasm region compiler")
     parser.add_argument("--profile", action="store_true", help="Diagnostic build; not for timing acceptance")
+    parser.add_argument("--bus-instruction-context", action="store_true", help="Record the instruction address for unclaimed bus accesses")
     parser.add_argument("--wasm-opt", default="wasm-opt")
     parser.add_argument("--output", type=Path, default=ROOT / "web/dist")
     args = parser.parse_args()
-    features = "web-frontend,bus-instruction-context" + (",wasm-jit" if args.jit else "")
+    features = "web-frontend" + (",wasm-jit" if args.jit else "")
+    if args.bus_instruction_context:
+        features += ",bus-instruction-context"
     if args.profile:
         features += ",jit-profile"
     command = ["cargo", "rustc", "--release", "--no-default-features",

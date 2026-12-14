@@ -328,7 +328,7 @@ def tinycore_browser(binary, iso, directory):
     print('PASS Chromium TinyCore firmware boot, physical keyboard, guest reboot and shell recovery')
 
 
-def unmapped_bus(binary, directory):
+def unmapped_bus(binary, directory, instruction_context=False):
     # Probe one absent port 1500 times, then another target page once.
     # Real guest execution must continue; both observers see the same logs.
     program = bytes.fromhex('fa31c08ed8ba3412b9dc05ece2fdba4523ecf4ebfd')
@@ -347,7 +347,7 @@ def unmapped_bus(binary, directory):
             assert ok(b, 'logs', event_from=cursor)['events'] == logs['events']
             warnings.extend(e for e in logs['events'] if e['kind'] == 'unmapped-bus')
             cursor = logs['event_next']
-            if halted:
+            if halted or ok(b, 'status')['cpu']['halted']:
                 break
         diagnostic = ok(b, 'diagnostics')
         assert not diagnostic['failures']
@@ -356,15 +356,22 @@ def unmapped_bus(binary, directory):
         assert pages['io', 0x1000]['suppressed'] == 500
         assert pages['io', 0x1000]['muted']
         assert pages['io', 0x2000]['count'] == 1
-        assert pages['io', 0x2000]['suppressed'] == 1  # Source alone is muted.
         assert not pages['io', 0x2000]['muted']
         sources = diagnostic['current']['bus']['instruction_pages']
-        assert sources == [{'page':0x7000, 'count':1501, 'suppressed':501, 'muted':True}], sources
-        assert len(warnings) == 1000, len(warnings)
+        if instruction_context:
+            assert pages['io', 0x2000]['suppressed'] == 1  # Source alone is muted.
+            assert sources == [{'page':0x7000, 'count':1501, 'suppressed':501, 'muted':True}], sources
+            assert len(warnings) == 1000, len(warnings)
+        else:
+            assert pages['io', 0x2000]['suppressed'] == 0
+            assert sources == [], sources
+            assert len(warnings) == 1001, len(warnings)
+            assert all('instruction=none instruction_count=0' in e['message'] for e in warnings)
         assert sum('further logs muted by page limit' in e['message'] for e in warnings) == 1
         ok(a, 'reset')
         run = a.request({'cmd':'run-steps', 'steps':10000})
-        assert run.get('stop') == {'kind':'halted'}, run
+        assert run.get('ok') or run.get('stop') == {'kind':'halted'}, run
+        assert ok(b, 'status')['cpu']['halted']
         pages = ok(b, 'diagnostics')['current']['bus']['pages']
         page = next(p for p in pages if p['space'] == 'io' and p['page'] == 0x1000)
         assert page['count'] == 3000 and page['suppressed'] == 2000
@@ -501,6 +508,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=Path('target/release/r86-run'))
     parser.add_argument('--browser', action='store_true')
+    parser.add_argument('--bus-instruction-context', action='store_true',
+                        help='expect instruction-page attribution in the supplied binary')
     parser.add_argument('--tinycore', type=Path, help='also boot this ISO in Chromium, type a shell command, and reboot')
     parser.add_argument('--output', type=Path, default=Path('tmp/ws-check'))
     args = parser.parse_args()
@@ -508,7 +517,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     shared_console(args.binary.resolve(), root, args.output, args.browser)
     queued_text(args.binary.resolve(), root, args.output)
-    unmapped_bus(args.binary.resolve(), args.output)
+    unmapped_bus(args.binary.resolve(), args.output, args.bus_instruction_context)
     crashes(args.binary.resolve(), args.output)
     power_off(args.binary.resolve(), root, args.output)
     realtime_wait(args.binary.resolve(), root, args.output)

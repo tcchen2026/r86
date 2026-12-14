@@ -50,8 +50,6 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
   frame and drops the oldest when its queue fills. After a one-second pause
   with a silent guest, it retained 16,384 frames and discarded 31,636.
   [Audio mixer](src/devices/audio.rs)
-- perf: shipped builds store the instruction address on every instruction
-  (`host` enables `bus-instruction-context`); cost not measured.
 - perf: every port write outside USB, sound and the NIC raises attention,
   making the next batch one instruction long.
 - perf: the interpreter ends its batch after every far CALL/JMP, IRET,
@@ -104,8 +102,7 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
 - cpu: CR4 reserved bits are masked silently; RDPMC returns 0; P6 MSRs
   are storage only; LES/BOUND second fields ignore 16-bit address wrap;
   split loads read the first page before the second page can fault. [?]
-- host: unclaimed-access diagnostics grow without bound; a triple fault
-  stores a formatted dump of the whole CPU. [?]
+- host: a triple fault stores a formatted dump of the whole CPU. [?]
 - tool: r86-tool formats into a 256-byte buffer and sets display modes
   without CDS_TEST. [?]
 - structure: the `Bus` trait has 70 methods; devices live in four places

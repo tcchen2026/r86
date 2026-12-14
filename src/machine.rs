@@ -628,13 +628,12 @@ impl Machine {
         (&self.bus.serial[skip..], self.serial_end())
     }
 
-    /// Cumulative absent-device accesses, one latest record per address page.
+    /// Cumulative absent-device accesses, one latest record per tracked address page.
     pub fn bus_warning_pages(&self) -> impl Iterator<Item = &BusWarning> {
         self.bus.diagnostics.pages.values()
     }
 
-    /// Origin-page counts; empty without `bus-instruction-context` (enabled by
-    /// `host`). Target-page counts and the bounded warning queue remain available.
+    /// Origin-page counts from the opt-in `bus-instruction-context` feature.
     pub fn bus_warning_instruction_pages(&self) -> impl Iterator<Item = (&u32, &BusCounter)> {
         self.bus.diagnostics.instructions.iter()
     }

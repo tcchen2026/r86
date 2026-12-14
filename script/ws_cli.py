@@ -144,7 +144,12 @@ first 1000 byte transactions per accessed 4 KiB page (port I/O and physical
 memory separately) AND per originating instruction's linear page (CS.base +
 starting EIP, including prefixes). Either counter exceeding 1000 suppresses
 the record. Wide bus accesses may split into byte transactions. The 1000th
-record announces muting. ``diagnostics.current.bus`` reports target ``pages``
+record announces muting. Instruction attribution requires the opt-in
+``bus-instruction-context`` build feature. Ordinary builds report
+``instruction=none`` and an empty instruction-page list.
+Each map retains its first 1024 pages. An access with a new page beyond
+that capacity suppresses its warning and still counts its tracked counterpart.
+``diagnostics.current.bus`` reports target ``pages``
 and ``instruction_pages`` with cumulative and suppressed counts, even after
 logging stops. ``muted`` means that page has reached its own limit; a record
 may also be suppressed by the other page's limit. Guest resets preserve both.
