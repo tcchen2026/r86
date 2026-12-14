@@ -33,12 +33,15 @@ CC = ['i686-w64-mingw32-gcc', '-Os', '-s', '-nostdlib', '-ffreestanding',
       '-Wl,--minor-os-version,0', '-Wl,--no-insert-timestamp']
 LIBS = ['-lkernel32', '-luser32', '-lgdi32', '-ladvapi32']
 
-# Disc path -> [(offset, original, replacement)]. VMDisp9x 1.2025.0.119's
-# qemumini.drv refuses modes under 640x480 (modes.c FixModeInfo:
-# cmp es:[bx],640 / cmp es:[bx+2],480); r86 lowers that to 320x170, half the
-# handheld panel. The driver has no other minimum.
+# VMDisp9x 1.2025.0.119 disc path -> [(offset, original, replacement)].
 PATCHES = {
     'VMDISP9X/qemumini.drv': [
+        # Win98 DCIMAN resolves the driver's GDT video selector through the
+        # LDT, so OpenGL can write to unrelated memory. In DCICOMMAND, keep
+        # DD_VERSION (0200h) and redirect the low-word mismatch to the -1
+        # return at 1:1d28. DCI 1.0 callers can then use GDI.
+        (0x217d, b'\x5c', b'\x78'),
+        # FixModeInfo compares es:[bx] and es:[bx+2] with the minimum size.
         (0x2a31, (640).to_bytes(2, 'little'), (320).to_bytes(2, 'little')),
         (0x2a39, (480).to_bytes(2, 'little'), (170).to_bytes(2, 'little')),
     ],
@@ -62,8 +65,12 @@ def r86_tool():
 
 def build(files, image_name):
     """Writes assets/IMAGE_NAME.iso; `files` maps disc paths to a Path or bytes."""
+    originals = (TOOLS / 'vmdisp9x.sha256').read_text().splitlines()
     for destination, patches in PATCHES.items():
         data = files[destination].read_bytes()
+        # A matching displacement alone does not identify the branch target.
+        if f'{hashlib.sha256(data).hexdigest()}  disc/{destination}' not in originals:
+            raise SystemExit(f'{files[destination]}: unexpected VMDisp9x driver')
         for offset, original, replacement in patches:
             if data[offset:offset + len(original)] != original:
                 raise SystemExit(f'{files[destination]}: unexpected bytes at {offset:#x}')
