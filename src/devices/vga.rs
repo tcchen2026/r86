@@ -68,6 +68,21 @@ impl VgaRows<'_> {
         let data = self.data.get(usize::from(y) * self.stride..).unwrap_or(&[]);
         &data[..self.row_bytes.min(data.len())]
     }
+
+    /// Visible rows as one byte range, including any inter-row pitch.
+    /// Return the pitch and visible bytes per row for a detached snapshot.
+    pub fn span(&self, rows: core::ops::Range<u16>) -> (&[u8], usize, usize) {
+        let first = usize::from(rows.start) * self.stride;
+        let bytes = if rows.is_empty() {
+            &[][..]
+        } else {
+            let end = usize::from(rows.end - 1) * self.stride + self.row_bytes;
+            self.data
+                .get(first..end.min(self.data.len()))
+                .unwrap_or(&[])
+        };
+        (bytes, self.stride, self.row_bytes)
+    }
 }
 
 /// A graphics mode's pixel format and effective DAC colors, independent of VRAM.

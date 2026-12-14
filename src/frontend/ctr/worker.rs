@@ -1,5 +1,5 @@
 //! One pending frame between the emulator and the New 3DS display thread.
-use super::ctr_display::{Nearest, Renderer};
+use super::ctr_display::{Renderer, ScaleMap};
 use r86::devices::vga::{RowDecoder, VgaRows};
 use std::ptr;
 use std::sync::Arc;
@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 #[derive(Default)]
 struct Frame {
-    graphics: Option<(Arc<Nearest>, RowDecoder)>,
+    graphics: Option<(Arc<ScaleMap>, RowDecoder)>,
     raw: Vec<u8>,
-    offsets: Vec<usize>,
+    stride: usize,
+    row_bytes: usize,
     // Whole UI canvas, or just the keyboard/toast strip for graphics.
     ui: Vec<u16>,
 }
@@ -21,19 +22,14 @@ impl Frame {
         self.ui.extend_from_slice(pixels);
     }
 
-    fn capture(&mut self, map: &Arc<Nearest>, rows: VgaRows<'_>, strip: &[u16]) {
-        self.offsets.clear();
-        self.offsets.push(0);
-        let mut bytes = 0;
-        for y in map.source_rows() {
-            bytes += rows.row(y).len();
-            self.offsets.push(bytes);
-        }
+    fn capture(&mut self, map: &Arc<ScaleMap>, rows: VgaRows<'_>, strip: &[u16]) {
+        // Every row in the crop contributes, including both rows of a 2:1 pair.
+        let (bytes, stride, row_bytes) = rows.span(map.source_rows());
         self.raw.clear();
-        self.raw.reserve_exact(bytes);
-        for y in map.source_rows() {
-            self.raw.extend_from_slice(rows.row(y));
-        }
+        self.raw.reserve_exact(bytes.len());
+        self.raw.extend_from_slice(bytes);
+        self.stride = stride;
+        self.row_bytes = row_bytes;
         self.ui.clear();
         self.ui.extend_from_slice(strip);
         self.graphics = Some((map.clone(), rows.decoder));
@@ -44,7 +40,11 @@ impl Frame {
             Some((map, decoder)) => renderer.graphics(
                 map,
                 decoder,
-                |i, _| &self.raw[self.offsets[i]..self.offsets[i + 1]],
+                |y| {
+                    let start = usize::from(y - map.source_rows().start) * self.stride;
+                    let row = self.raw.get(start..).unwrap_or(&[]);
+                    &row[..row.len().min(self.row_bytes)]
+                },
                 &self.ui,
             ),
             None => &self.ui,
@@ -129,7 +129,7 @@ impl Worker {
 
     pub fn graphics(
         &mut self,
-        map: &Arc<Nearest>,
+        map: &Arc<ScaleMap>,
         rows: VgaRows<'_>,
         strip: &[u16],
     ) -> Result<(), String> {
@@ -177,18 +177,21 @@ mod tests {
         let in_flight = queue.pending.exchange(None).unwrap();
         queue.pending.exchange(Some(menu(2)));
         let mut vga = PcVga::new();
-        for (key, value) in [(1, 8), (2, 4), (3, 8), (4, 0x41)] {
+        for (key, value) in [(1, 8), (2, 6), (3, 8), (4, 0x41), (6, 16)] {
             vga.io_write_u16(0x1ce, key, 0);
             vga.io_write_u16(0x1cf, value, 0);
         }
-        vga.io_write_u8(0x3c8, 1, 0);
-        for c in [63, 0, 0] {
+        vga.io_write_u8(0x3c8, 0, 0);
+        for c in [0, 0, 0, 63, 0, 0] {
             vga.io_write_u8(0x3c9, c, 0);
         }
-        vga.lfb_write_bytes(DEFAULT_LFB_BASE, DEFAULT_LFB_BASE, &[1; 32]);
+        // Padded rows alternate between black and red. Both contribute to every output.
+        for y in [1, 3] {
+            assert!(vga.lfb_write_bytes(DEFAULT_LFB_BASE + 16 * y, DEFAULT_LFB_BASE, &[1; 8]));
+        }
         let from = Rect {
             x: 0,
-            y: 0,
+            y: 1,
             w: 8,
             h: 4,
         };
@@ -199,10 +202,10 @@ mod tests {
             h: 2,
         };
         let mut cache = None;
-        let map = Nearest::for_geometry(
+        let map = ScaleMap::for_geometry(
             &mut cache,
             Geometry {
-                size: (8, 4),
+                size: (8, 6),
                 from,
                 to,
                 columns: 8,
@@ -210,7 +213,6 @@ mod tests {
         );
         let mut graphics = Box::<Frame>::default();
         graphics.capture(map, vga.graphics_rows().unwrap(), &[0x1234; 8]);
-        assert_eq!(graphics.raw.len(), 16);
         drop(vga);
         let superseded = queue.pending.exchange(Some(graphics)).unwrap();
         assert_eq!(in_flight.ui, [1; 4]);
@@ -218,7 +220,7 @@ mod tests {
         let newest = queue.pending.exchange(None).unwrap();
         let mut renderer = Renderer::default();
         let pixels = newest.pixels(&mut renderer);
-        assert_eq!(pixels[..16], [0xf800; 16]);
+        assert_eq!(pixels[..16], [0x8000; 16]);
         assert_eq!(pixels[8 * 239..], [0x1234; 8]);
         assert!(queue.pending.exchange(None).is_none());
         queue.pending.exchange(Some(newest));

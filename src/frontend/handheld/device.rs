@@ -38,7 +38,7 @@ pub trait Device {
     #[cfg(target_os = "horizon")]
     fn present_graphics(
         &mut self,
-        map: &std::sync::Arc<super::ctr_display::Nearest>,
+        map: &std::sync::Arc<super::ctr_display::ScaleMap>,
         rows: r86::devices::vga::VgaRows<'_>,
         strip: &[u16],
     ) -> Result<(), String>;

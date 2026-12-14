@@ -200,7 +200,7 @@ impl Device for Console {
     }
     fn present_graphics(
         &mut self,
-        map: &std::sync::Arc<super::ctr_display::Nearest>,
+        map: &std::sync::Arc<super::ctr_display::ScaleMap>,
         rows: r86::devices::vga::VgaRows<'_>,
         strip: &[u16],
     ) -> Result<(), String> {
@@ -209,7 +209,7 @@ impl Device for Console {
         }
         present(
             self.renderer
-                .graphics(map, &rows.decoder, |_, y| rows.row(y), strip),
+                .graphics(map, &rows.decoder, |y| rows.row(y), strip),
         )
     }
     fn read(&mut self, out: &mut Vec<KeyEvent>) {

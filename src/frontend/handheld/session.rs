@@ -116,9 +116,9 @@ struct Session<'a> {
     pointer: (i32, i32),
     modifiers: Modifiers,
     #[cfg(target_os = "horizon")]
-    nearest: Option<std::sync::Arc<super::ctr_display::Nearest>>,
+    scale_map: Option<std::sync::Arc<super::ctr_display::ScaleMap>>,
     #[cfg(target_os = "horizon")]
-    line: Vec<u16>,
+    lines: super::ctr_display::Lines,
     rgba: Vec<u8>,
     frame: (i32, i32),
     guest: Canvas,
@@ -224,9 +224,9 @@ fn run_locked(
         pointer: (0, 0),
         modifiers: Modifiers::default(),
         #[cfg(target_os = "horizon")]
-        nearest: None,
+        scale_map: None,
         #[cfg(target_os = "horizon")]
-        line: Vec::new(),
+        lines: super::ctr_display::Lines::default(),
         rgba: Vec::new(),
         frame: (0, 0),
         guest: Canvas::with_horizontal_samples(
@@ -497,7 +497,7 @@ impl Session<'_> {
             && info.width != 0
             && info.height != 0
         {
-            let map = self.nearest_map(info);
+            let map = self.scale_map(info);
             let clear = |c: &mut Canvas, r| c.rect(r, BLACK);
             let keyboard = self.osk_shown.then(|| self.osk.draw(canvas, clear));
             let bottom = keyboard.map_or(canvas.height, |r| r.y);
@@ -546,7 +546,7 @@ impl Session<'_> {
     }
 
     #[cfg(target_os = "horizon")]
-    fn nearest_map(&mut self, info: VgaModeInfo) -> std::sync::Arc<super::ctr_display::Nearest> {
+    fn scale_map(&mut self, info: VgaModeInfo) -> std::sync::Arc<super::ctr_display::ScaleMap> {
         self.set_frame_size(info);
         let (from, to) =
             self.guest_rects(self.frame.0, self.frame.1, info.mode == RenderMode::Text);
@@ -556,7 +556,7 @@ impl Session<'_> {
             to,
             columns: self.guest.columns() as usize,
         };
-        super::ctr_display::Nearest::for_geometry(&mut self.nearest, geometry).clone()
+        super::ctr_display::ScaleMap::for_geometry(&mut self.scale_map, geometry).clone()
     }
 
     fn set_frame_size(&mut self, info: VgaModeInfo) {
@@ -608,16 +608,16 @@ impl Session<'_> {
         self.guest.fill(BLACK);
         #[cfg(target_os = "horizon")]
         if info.width != 0 && info.height != 0 && info.mode != RenderMode::Blank {
-            let map = self.nearest_map(info);
+            let map = self.scale_map(info);
             if let Some(rows) = self.machine.vga().graphics_rows() {
                 // Background for the paused VM menu.
-                map.draw(&mut self.guest.pixels, &mut self.line, |_, y, out| {
+                map.draw(&mut self.guest.pixels, &mut self.lines, |y, out| {
                     rows.decoder.rgb565(rows.row(y), out)
                 });
             } else {
                 // Integer zoom and non-80-column text retain the guest font raster.
                 self.render_rgba(info);
-                map.draw(&mut self.guest.pixels, &mut self.line, |_, y, out| {
+                map.draw(&mut self.guest.pixels, &mut self.lines, |y, out| {
                     let start = usize::from(y) * usize::from(info.width) * 4;
                     for (dst, p) in out.iter_mut().zip(self.rgba[start..].chunks_exact(4)) {
                         *dst = ui::rgb(p[0], p[1], p[2]);
