@@ -28,12 +28,12 @@ host timer, USB thread, physical wire/CRC simulation or subframe visibility.
 The walker follows horizontal QHs and vertical TDs, including depth/breadth,
 terminate, inactive IOC, NAK, error count, short packets and Windows bandwidth
 reclamation loops. A frame is bounded by 256 descriptor visits and 1280 data
-bytes. QH cycles stop when no transaction has progressed. An idle schedule
-is cached with its observed descriptor words; each frame validates RAM before
-skipping the walk. Guest edits and new/idle-expired HID reports therefore wake
-it without RAM write instrumentation. This removes repeated NAK descriptor
-walks, not the 1 ms frame-list read/validation. With bus mastering disabled,
-FRNUM catches up arithmetically and no DMA event is scheduled.
+bytes. QH cycles stop when no transaction has progressed. Each poll or
+controller access reads the guest's current schedule. Within that call,
+consecutive identical idle heads and terminated slots share one walk. After
+one revolution without DMA writes the clock skips repeats up to the next HID
+report. The final frame still determines the pending-transfer deadline.
+With bus mastering disabled only the frame clock advances.
 
 All DMA windows must fit RAM and exclude the VGA/ROM hole 0xa0000..0xfffff.
 Invalid windows set Host System Error and halt; invalid PID/oversized TDs set

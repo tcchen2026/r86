@@ -65,8 +65,8 @@ fn usb_pci_decode_irq_route_reset_and_dma_notification() {
     m.bus.ram[0x2008..0x200c].copy_from_slice(&(0x69u32 | (7 << 21)).to_le_bytes());
     m.bus.ram[0x200c..0x2010].copy_from_slice(&0x3000u32.to_le_bytes());
     let writes = m.bus.tracked_writes.device;
-    m.bus
-        .poll_if_due((TICKS_PER_SECOND * 2).div_ceil(1000), true);
+    m.bus.current_step = (TICKS_PER_SECOND * 2).div_ceil(1000);
+    assert_eq!(m.bus.io_read_u16(0xd006).unwrap(), 2);
     assert!(m.bus.tracked_writes.device > writes);
     m.bus.reset(0);
     assert_eq!(read(&mut m, 0), 0x7020_8086);

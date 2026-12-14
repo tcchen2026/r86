@@ -865,7 +865,7 @@ impl Machine {
         self.bus.advance_usb(self.bus.device_ticks());
         let usb = self.bus.usb.as_mut().ok_or("USB tablet is disabled")?;
         usb.input(x, y, buttons, wheel);
-        let deadline = usb.next_event(&self.bus.ram);
+        let deadline = usb.next_event();
         self.bus.lower_poll(deadline);
         self.bus.sync_pci_irq();
         self.bus.set_attention();
@@ -2814,11 +2814,7 @@ impl HostBus {
         );
         if usb {
             self.advance_usb(now);
-            self.lower_poll(
-                self.usb
-                    .as_ref()
-                    .map_or(u64::MAX, |usb| usb.next_event(&self.ram)),
-            );
+            self.lower_poll(self.usb.as_ref().map_or(u64::MAX, Uhci::next_event));
             self.sync_pci_irq();
         }
     }
@@ -2828,7 +2824,7 @@ impl HostBus {
         self.advance_usb(self.device_ticks());
         let usb = self.usb.as_ref()?;
         let value = usb.read(offset, width);
-        let deadline = usb.next_event(&self.ram);
+        let deadline = usb.next_event();
         self.lower_poll(deadline);
         self.sync_pci_irq();
         Some(value)
@@ -2842,7 +2838,7 @@ impl HostBus {
         self.advance_usb(now);
         if let Some(usb) = self.usb.as_mut() {
             usb.write(offset, width, value, now);
-            let deadline = usb.next_event(&self.ram);
+            let deadline = usb.next_event();
             self.lower_poll(deadline);
         }
         self.sync_pci_irq();
@@ -2890,11 +2886,7 @@ impl HostBus {
             .min(self.acpi.next_event_step())
             .min(self.ide.next_event_step())
             .min(self.sound.next_event())
-            .min(
-                self.usb
-                    .as_ref()
-                    .map_or(u64::MAX, |usb| usb.next_event(&self.ram)),
-            );
+            .min(self.usb.as_ref().map_or(u64::MAX, Uhci::next_event));
     }
 
     fn poll_if_due(&mut self, step: u64, halted: bool) -> bool {

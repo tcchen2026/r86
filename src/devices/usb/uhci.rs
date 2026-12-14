@@ -29,8 +29,7 @@
 // Source commit: bb779689554ca5e69e0ac0bb56f90c41c64a80bb (MIT).
 
 use super::tablet::{IN, OUT, Reply, SETUP, Tablet};
-use crate::devices::{HARDWARE_POLL_TICKS, TICKS_PER_SECOND};
-use alloc::vec::Vec;
+use crate::devices::TICKS_PER_SECOND;
 
 const RUN: u16 = 1;
 const GLOBAL_RESET: u16 = 4;
@@ -51,14 +50,7 @@ const ENABLED: u16 = 4;
 const PORT_RESET: u16 = 1 << 9;
 const PORT_SUSPEND: u16 = 1 << 12;
 const USB_HZ: u64 = 12_000_000;
-
-// A cache is a witness of RAM contents, never a promise that the guest will not
-// edit its schedule. Validate it at every frame boundary before skipping a walk.
-struct IdleFrame {
-    head: u32,
-    words: Vec<(u32, u32)>,
-    waits_for_report: bool,
-}
+const FRAME_LIST_LEN: u16 = 1024;
 
 pub(crate) struct Uhci {
     command: u16,
@@ -74,9 +66,9 @@ pub(crate) struct Uhci {
     next_frame: u64,
     fraction: u64,
     bus_master: bool,
-    idle: Vec<IdleFrame>,
+    transfer_pending: bool,
     #[cfg(test)]
-    pub(super) walks: u64,
+    pub(super) descriptor_walks: u64,
 }
 impl core::fmt::Debug for Uhci {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -111,9 +103,9 @@ impl Default for Uhci {
             next_frame: u64::MAX,
             fraction: USB_HZ - 1,
             bus_master: false,
-            idle: Vec::new(),
+            transfer_pending: false,
             #[cfg(test)]
-            walks: 0,
+            descriptor_walks: 0,
         }
     }
 }
@@ -127,26 +119,18 @@ impl Uhci {
             || (self.status & RESUME != 0 && self.interrupt & 2 != 0)
             || (self.interrupt_reason & ((self.interrupt >> 2) as u8) != 0)
     }
-    pub fn next_event(&self, ram: &[u8]) -> u64 {
+    pub fn next_event(&self) -> u64 {
         if !self.bus_master || !self.running() {
             return u64::MAX;
         }
-        let report = self.tablet.next_report_tick();
-        if report.is_some_and(|tick| tick <= self.next_frame) {
+        if self.transfer_pending {
             return self.next_frame;
         }
-        // At the fastest allowed SOF, at most nine frames can precede the
-        // next housekeeping poll. An unknown or edited head needs a real walk.
-        const FRAMES: u64 = HARDWARE_POLL_TICKS.div_ceil(11936 * TICKS_PER_SECOND / USB_HZ);
-        let idle = self.idle_prefix(ram, FRAMES, false);
-        let transfer = if idle < FRAMES {
-            self.frame_tick(idle)
-        } else {
-            u64::MAX
-        };
-        report.map_or(transfer, |tick| {
-            transfer.min(self.frame_tick(self.frames_through(tick - 1)))
-        })
+        match self.tablet.next_report_tick() {
+            Some(tick) if tick > self.next_frame => self.frame_tick(self.frames_through(tick - 1)),
+            Some(_) => self.next_frame,
+            None => u64::MAX,
+        }
     }
 
     fn period(&self) -> u64 {
@@ -165,6 +149,60 @@ impl Uhci {
         }
         let elapsed = (u128::from(tick - self.next_frame) + 1) * u128::from(USB_HZ);
         ((elapsed - 1 - u128::from(self.fraction)) / u128::from(self.period()) + 1) as u64
+    }
+
+    fn skip_frames(&mut self, count: u64) {
+        let clocks = u128::from(count) * u128::from(self.period()) + u128::from(self.fraction);
+        self.frame = self.frame.wrapping_add(count as u16) & 0x7ff;
+        self.next_frame = self.frame_tick(count);
+        self.fraction = (clocks % u128::from(USB_HZ)) as u64;
+    }
+
+    fn frame_head(&self, ram: &[u8], offset: u16) -> Result<u32, ()> {
+        let slot = (self.frame + offset) & (FRAME_LIST_LEN - 1);
+        read32(ram, self.base + u32::from(slot) * 4)
+    }
+
+    // RAM is stable within this advance until a TD writes it. A repeated head
+    // has the same result until a HID report becomes ready. One idle revolution
+    // covers every slot, even when several different heads occur in the list.
+    fn idle_span(
+        &mut self,
+        ram: &[u8],
+        head: u32,
+        now: u64,
+        quiet: &mut u64,
+        final_pending: &mut bool,
+    ) -> u64 {
+        let end = match self.tablet.next_report_tick() {
+            Some(due) if due > self.next_frame => now.min(due - 1),
+            _ => now,
+        };
+        let due = self.frames_through(end);
+        let limit = due.min(u64::from(FRAME_LIST_LEN) - *quiet);
+        let mut span = 1;
+        while span < limit {
+            match self.frame_head(ram, span as u16) {
+                Ok(next) if next == head || (next & 1 != 0 && !self.transfer_pending) => span += 1,
+                _ => break,
+            }
+        }
+        // Save the pending flag of the final slot during its first visit.
+        // Even a retry with no RAM change can leave a next-frame deadline.
+        if (due - 1) % u64::from(FRAME_LIST_LEN) < span {
+            *final_pending = self.transfer_pending;
+        }
+        *quiet += span;
+        let count = if *quiet == u64::from(FRAME_LIST_LEN) {
+            self.transfer_pending = *final_pending;
+            due
+        } else {
+            span
+        };
+        if count == due {
+            *quiet = 0;
+        }
+        count
     }
 
     pub fn input(&mut self, x: u16, y: u16, buttons: u8, wheel: i8) {
@@ -235,7 +273,7 @@ impl Uhci {
         // preserve W1C semantics instead of reading and rewriting status bits.
         if width == 4 && offset == 8 {
             self.base = value & !4095;
-            self.idle.clear();
+            self.transfer_pending = false;
             return;
         }
         if (offset == 6 || offset == 16 || offset == 18) && width == 2 {
@@ -286,7 +324,7 @@ impl Uhci {
             let shift = (offset - 8) * 8;
             let mask = ((1u32 << (width * 8)) - 1) << shift;
             self.base = ((self.base & !mask) | ((value << shift) & mask)) & !4095;
-            self.idle.clear();
+            self.transfer_pending = false;
         }
     }
     fn write_port(&mut self, port: usize, value: u16) {
@@ -304,7 +342,6 @@ impl Uhci {
             }
         }
         self.ports[port] = new;
-        self.idle.clear();
     }
     #[cfg(test)]
     pub(super) fn set_connected(&mut self, connected: bool) {
@@ -318,7 +355,6 @@ impl Uhci {
             self.ports[0] |= 8;
         }
         self.tablet.reset();
-        self.idle.clear();
     }
     fn fail(&mut self, status: u16) {
         self.status |= status | HALTED;
@@ -336,37 +372,29 @@ impl Uhci {
         if !self.running() || self.next_frame > now {
             return;
         }
-        while self.next_frame <= now && self.running() {
-            // Guest RAM is stable within this call until an active TD writes it.
-            // Certify each distinct idle schedule once across the elapsed list.
-            let ready = self.tablet.next_report_tick();
-            let until = ready
-                .filter(|&t| t > self.next_frame)
-                .map_or(now, |t| now.min(t - 1));
-            if !bus_master || until - self.next_frame >= TICKS_PER_SECOND / 1000 {
-                let count = self.frames_through(until);
-                let skip = if bus_master {
-                    self.idle_prefix(ram, count, ready.is_some_and(|t| t <= self.next_frame))
-                } else {
-                    count
-                };
-                if skip != 0 {
-                    self.frame = self.frame.wrapping_add(skip as u16) & 0x7ff;
-                    let clocks =
-                        u128::from(skip) * u128::from(self.period()) + u128::from(self.fraction);
-                    self.next_frame = self
-                        .next_frame
-                        .saturating_add((clocks / u128::from(USB_HZ)) as u64);
-                    self.fraction = (clocks % u128::from(USB_HZ)) as u64;
-                    if self.next_frame == u64::MAX {
-                        break;
-                    }
-                    continue;
-                }
-            }
-            if self.process_frame(ram, &mut notify).is_err() {
+        if !bus_master {
+            self.skip_frames(self.frames_through(now));
+            return;
+        }
+        let mut quiet = 0;
+        let mut final_pending = false;
+        while self.next_frame <= now && self.next_frame != u64::MAX {
+            let mut wrote = false;
+            let Ok(head) = self.process_frame(ram, &mut |addr, len| {
+                wrote = true;
+                notify(addr, len);
+            }) else {
                 self.fail(HOST_ERROR);
                 break;
+            };
+            if !wrote && self.next_frame < now {
+                let count = self.idle_span(ram, head, now, &mut quiet, &mut final_pending);
+                if count > 1 {
+                    self.skip_frames(count);
+                    continue;
+                }
+            } else {
+                quiet = 0;
             }
             self.frame = self.frame.wrapping_add(1) & 0x7ff;
             if self.running() {
@@ -374,89 +402,38 @@ impl Uhci {
             }
         }
     }
-    // A full UHCI frame list repeats after 1024 entries, even after a long pause.
-    // Stop before an unknown head, changed witness, input deadline or invalid DMA.
-    fn idle_prefix(&self, ram: &[u8], count: u64, report_ready: bool) -> u64 {
-        let mut checked = 0u32;
-        let mut last = None;
-        for i in 0..count.min(1024) {
-            let frame = (u32::from(self.frame) + i as u32) & 1023;
-            let Ok(head) = read32(ram, self.base + frame * 4) else {
-                return i;
-            };
-            if head & 1 != 0 || last == Some(head) {
-                continue;
-            }
-            let Some((index, idle)) = self
-                .idle
-                .iter()
-                .enumerate()
-                .find(|(_, item)| item.head == head)
-            else {
-                return i;
-            };
-            if checked & (1 << index) == 0 {
-                if report_ready && idle.waits_for_report
-                    || !idle
-                        .words
-                        .iter()
-                        .all(|&(addr, v)| read32(ram, addr) == Ok(v))
-                {
-                    return i;
-                }
-                checked |= 1 << index;
-            }
-            last = Some(head);
-        }
-        count
-    }
-
     fn process_frame(
         &mut self,
         ram: &mut [u8],
         notify: &mut impl FnMut(u32, u8),
-    ) -> Result<(), ()> {
-        let head = read32(ram, self.base + u32::from(self.frame & 1023) * 4)?;
-        if self.idle.iter().any(|idle| {
-            idle.head == head
-                && (!idle.waits_for_report || !self.tablet.ready(self.next_frame))
-                && idle
-                    .words
-                    .iter()
-                    .all(|&(addr, value)| read32(ram, addr) == Ok(value))
-        }) {
-            return Ok(());
-        }
+    ) -> Result<u32, ()> {
+        self.transfer_pending = false;
+        let head = self.frame_head(ram, 0)?;
+        let mut link = head;
         #[cfg(test)]
         {
-            self.walks += 1;
+            self.descriptor_walks += 1;
         }
-        let mut link = head;
         let mut queue = None;
         let mut visited = [0u32; 64];
         let mut visited_len = 0;
-        let mut witness = Vec::new();
-        let mut idle = true;
-        let mut waits_for_report = false;
         let mut bytes = 0;
         let mut iterations = 0;
-        while link & 1 == 0 && iterations < 256 && bytes < 1280 {
+        while link & 1 == 0 && iterations < 256 {
+            if bytes >= 1280 {
+                self.transfer_pending = true;
+                break;
+            }
             iterations += 1;
             let addr = link & !15;
             if link & 2 != 0 {
-                if visited[..visited_len].contains(&addr) {
-                    break;
-                }
-                if visited_len == visited.len() {
-                    idle = false;
+                if visited_len == visited.len() || visited[..visited_len].contains(&addr) {
                     break;
                 }
                 visited[visited_len] = addr;
                 visited_len += 1;
                 let horizontal = read32(ram, addr)?;
                 let element = read32(ram, addr + 4)?;
-                witness.push((addr, horizontal));
-                witness.push((addr + 4, element));
                 if element & 1 != 0 {
                     queue = None;
                     link = horizontal;
@@ -476,7 +453,6 @@ impl Uhci {
             if control & ACTIVE == 0 {
                 if control & IOC != 0 {
                     self.interrupt_reason |= 1;
-                    idle = false;
                 }
             } else {
                 let len = (((token >> 21) + 1) & 0x7ff) as usize;
@@ -485,10 +461,10 @@ impl Uhci {
                 if len > 1280 || !matches!(pid, IN | OUT | SETUP) || (pid == SETUP && endpoint != 0)
                 {
                     self.fail(PROCESS_ERROR);
-                    return Ok(());
+                    return Ok(head);
                 }
                 if bytes + len > 1280 {
-                    idle = false;
+                    self.transfer_pending = true;
                     break;
                 }
                 bytes += len.max(1);
@@ -513,7 +489,6 @@ impl Uhci {
                 };
                 match result {
                     Ok(actual) => {
-                        idle = false;
                         if pid == IN && actual != 0 {
                             write(ram, buffer, &packet[..actual], notify)?;
                         }
@@ -526,17 +501,12 @@ impl Uhci {
                         }
                         visited_len = 0;
                     }
-                    Err(Reply::Nak) => {
-                        waits_for_report = true;
-                        control |= NAK;
-                    }
+                    Err(Reply::Nak) => control |= NAK,
                     Err(Reply::Stall) => {
-                        idle = false;
                         control = (control & !ACTIVE) | STALL;
                         self.status |= USBERR;
                     }
                     Err(Reply::Babble) => {
-                        idle = false;
                         control = (control & !ACTIVE) | STALL | (1 << 20);
                         self.status |= USBERR;
                         // A babbling device is disabled by the root port.
@@ -544,7 +514,6 @@ impl Uhci {
                         stop = true;
                     }
                     Err(Reply::NoDevice) => {
-                        idle = false;
                         control |= 1 << 18;
                         let count = (control >> 27) & 3;
                         if count != 0 {
@@ -554,10 +523,10 @@ impl Uhci {
                             control = (control & !ACTIVE) | STALL;
                             self.status |= USBERR;
                         }
+                        self.transfer_pending |= control & (ACTIVE | ISO) == ACTIVE;
                     }
                 }
                 if control & ISO != 0 {
-                    idle = false;
                     control &= !ACTIVE;
                 }
                 if control & (ACTIVE | IOC) == IOC {
@@ -567,12 +536,6 @@ impl Uhci {
                     write(ram, addr + 4, &control.to_le_bytes(), notify)?;
                 }
             }
-            witness.extend_from_slice(&[
-                (addr, next),
-                (addr + 4, control),
-                (addr + 8, token),
-                (addr + 12, buffer),
-            ]);
             if stop {
                 break;
             }
@@ -583,6 +546,8 @@ impl Uhci {
                         link = next;
                         continue;
                     }
+                    // A breadth-first queue processes its next TD in a later frame.
+                    self.transfer_pending |= next & 1 == 0;
                 }
                 queue = None;
                 link = horizontal;
@@ -593,20 +558,7 @@ impl Uhci {
         if self.interrupt_reason != 0 {
             self.status |= USBINT;
         }
-        if idle && iterations < 256 && witness.len() <= 128 {
-            self.idle.retain(|item| item.head != head);
-            if self.idle.len() == 32 {
-                self.idle.remove(0);
-            }
-            self.idle.push(IdleFrame {
-                head,
-                words: witness,
-                waits_for_report,
-            });
-        } else {
-            self.idle.clear();
-        }
-        Ok(())
+        Ok(head)
     }
 }
 fn dma_range(ram: &[u8], addr: u32, len: usize) -> Result<core::ops::Range<usize>, ()> {

@@ -107,10 +107,10 @@ fn usb_registers_reset_ports_and_guest_frame_clock() {
     assert_eq!(h.read(6, 2), 999);
     h.advance(TICKS_PER_SECOND, &mut ram, true, |_, _| {});
     assert_eq!(h.read(6, 2), 1000);
-    assert_eq!(h.walks, 1); // empty QH witnessed once; no 1000 descriptor walks
+    assert_eq!(h.next_event(), u64::MAX);
     h.write(0, 2, 0, TICKS_PER_SECOND);
     assert_eq!(h.read(2, 2), 32);
-    assert_eq!(h.next_event(&ram), u64::MAX);
+    assert_eq!(h.next_event(), u64::MAX);
     h.write(6, 1, 0xff, 0);
     assert_eq!(h.read(6, 2), 1000);
     h.write(6, 2, 0xffff, 0);
@@ -138,17 +138,23 @@ fn usb_registers_reset_ports_and_guest_frame_clock() {
     assert_eq!(h.read(0, 2), 0);
 }
 #[test]
-fn usb_idle_skip_wraps_and_stops_at_a_changed_frame_list_entry() {
+fn usb_poll_processes_a_changed_frame_list_entry_across_wrap() {
     let (mut h, mut ram) = fixture();
-    let now = 86_400 * TICKS_PER_SECOND;
+    // End just before FRNUM wraps after a full day with two different idle QHs.
+    let now = 86_400 * TICKS_PER_SECOND + (1022 * TICKS_PER_SECOND).div_ceil(1000);
+    put(&mut ram, 0x2010, 1);
+    put(&mut ram, 0x2014, 1);
+    for slot in (1..1024).step_by(2) {
+        put(&mut ram, 0x1000 + slot * 4, 0x2012);
+    }
     h.advance(now, &mut ram, true, |_, _| panic!("idle USB DMA write"));
-    assert_eq!(h.read(6, 2), (86_400_000 & 2047) as u32);
-    assert_eq!(h.walks, 1);
+    assert_eq!(h.read(6, 2), 2046);
+    assert!(h.descriptor_walks <= 1024);
     let frame = h.read(6, 2) as usize;
     put(&mut ram, 0x1000 + ((frame + 3) & 1023) * 4, 0x3000);
     td(&mut ram, 0x3000, 1, 1 << 24, IN, 0, 0, 0);
     h.write(4, 2, 4, now);
-    assert_eq!(h.next_event(&ram), h.frame_tick(3));
+    assert_eq!(h.next_event(), u64::MAX);
     h.advance(now + TICKS_PER_SECOND * 3 / 1000, &mut ram, true, |_, _| {});
     assert!(!h.irq());
     h.advance(
@@ -169,13 +175,32 @@ fn usb_sof_modify_and_bus_master_clock() {
     assert_eq!(h.read(6, 2), 1);
     let second = ((12000 + 11936) * TICKS_PER_SECOND).div_ceil(12_000_000);
     assert_eq!(h.frame_tick(0), second);
-    assert_eq!(h.next_event(&ram), u64::MAX);
+    assert_eq!(h.next_event(), u64::MAX);
     assert!(second > first);
     h.advance(TICKS_PER_SECOND, &mut ram, false, |_, _| {
         panic!("bus mastering disabled")
     });
     assert_eq!(h.read(6, 2), 1005);
-    assert_eq!(h.next_event(&ram), u64::MAX);
+    assert_eq!(h.next_event(), u64::MAX);
+}
+
+#[test]
+fn usb_idle_revolutions_keep_the_final_slots_retry_deadline() {
+    let (mut h, mut ram) = fixture();
+    h.write(12, 1, 33, 0);
+    // An unanswered IN with C_ERR=0 stays active even after its error bit is set.
+    td(&mut ram, 0x3100, 1, ACTIVE, IN, 1, 8, 0x4200);
+    let token = get(&ram, 0x3108) | (5 << 8);
+    put(&mut ram, 0x3108, token);
+    put(&mut ram, 0x1000 + 4 * 1023, 0x3100);
+    let end = h.frame_tick(4095);
+    let next = h.frame_tick(4096);
+    h.advance(end, &mut ram, true, |_, _| {});
+    assert_ne!(get(&ram, 0x3104) & (1 << 18), 0);
+    assert_eq!(h.next_event(), next);
+    let end = h.frame_tick(4096);
+    h.advance(end, &mut ram, true, |_, _| panic!("stable retry wrote RAM"));
+    assert_eq!(h.next_event(), u64::MAX);
 }
 #[test]
 fn usb_control_descriptors_address_configuration_and_hid() {
@@ -222,7 +247,7 @@ fn usb_tablet_control_status_and_nonboot_protocol_stall() {
     assert_eq!(t.packet(OUT, 0, &mut [], 0), Ok(0));
 }
 #[test]
-fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
+fn usb_nak_report_short_packet_ioc_and_dma_edit() {
     let (mut h, mut ram) = configured();
     h.write(4, 2, 12, 0);
     td(
@@ -236,12 +261,11 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
         0x4200,
     );
     put(&mut ram, 0x2004, 0x3100);
-    let before = h.walks;
-    for _ in 0..1000 {
-        frame(&mut h, &mut ram);
-    }
-    assert_eq!(h.walks, before + 1);
-    assert_eq!(h.next_event(&ram), u64::MAX);
+    let end = h.frame_tick(86_400_000 - 1);
+    let walks = h.descriptor_walks;
+    h.advance(end, &mut ram, true, |_, _| {});
+    assert!(h.descriptor_walks - walks <= 2); // initial NAK writes the TD once
+    assert_eq!(h.next_event(), u64::MAX);
     assert_eq!(
         get(&ram, 0x3104) & (ACTIVE | (3 << 27) | (1 << 19)),
         ACTIVE | (3 << 27) | (1 << 19)
@@ -249,7 +273,7 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
     assert!(!h.irq());
     let oldframe = h.read(6, 2);
     h.input(32767, 100, 1, 2);
-    assert_eq!(h.next_event(&ram), h.frame_tick(0));
+    assert_eq!(h.next_event(), h.frame_tick(0));
     frame(&mut h, &mut ram);
     assert_eq!(h.read(6, 2), (oldframe + 1) & 2047);
     assert_eq!(&ram[0x4200..0x4206], &[1, 255, 127, 100, 0, 2]);
@@ -262,10 +286,10 @@ fn usb_nak_cache_report_short_packet_ioc_and_dma_edit() {
     assert!(h.irq()); // even inactive IOC is observed
     h.write(2, 2, 1, 0);
     td(&mut ram, 0x3100, 1, ACTIVE, IN, 1, 8, 0x4200);
-    frame(&mut h, &mut ram); // NAK cache rebuilt
-    // Guest modifies a previously cached TD without a special RAM write hook.
+    frame(&mut h, &mut ram);
+    // The next visit observes the guest's edit to a NAKed TD.
     put(&mut ram, 0x3104, IOC);
-    assert_eq!(h.next_event(&ram), h.frame_tick(0));
+    assert_eq!(h.next_event(), u64::MAX);
     frame(&mut h, &mut ram);
     assert!(h.irq());
 }
@@ -292,6 +316,7 @@ fn usb_depth_breadth_and_legal_fsbr_loop() {
             if depth == 0 { ACTIVE } else { 0 }
         );
         if depth == 0 {
+            assert_eq!(h.next_event(), h.frame_tick(0));
             frame(&mut h, &mut ram);
         }
         assert_eq!(get(&ram, 0x2004), 1);
@@ -300,10 +325,9 @@ fn usb_depth_breadth_and_legal_fsbr_loop() {
     put(&mut ram, 0x2000, 0x2002); // Windows reclamation link back to QH
     td(&mut ram, 0x3100, 1, ACTIVE | IOC, IN, 1, 8, 0x4200);
     put(&mut ram, 0x2004, 0x3100);
-    let walks = h.walks;
     frame(&mut h, &mut ram);
     frame(&mut h, &mut ram);
-    assert_eq!(h.walks, walks + 1);
+    assert_eq!(h.next_event(), u64::MAX);
     assert_eq!(h.read(2, 2), 0);
     // A malformed standalone cycle also has a finite per-frame work bound.
     put(&mut ram, 0x1000 + h.read(6, 2) as usize * 4, 0x3200);
@@ -316,14 +340,18 @@ fn usb_depth_breadth_and_legal_fsbr_loop() {
 fn usb_hid_idle_and_button_transitions() {
     let (mut h, mut ram) = configured();
     control(&mut h, &mut ram, [0x21, 10, 0, 1, 0, 0, 0, 0], 0);
+    assert_eq!(h.next_event(), h.frame_tick(3));
     td(&mut ram, 0x3100, 1, ACTIVE, IN, 1, 8, 0x4200);
     put(&mut ram, 0x2004, 0x3100);
-    for _ in 0..3 {
-        frame(&mut h, &mut ram);
-        assert_ne!(get(&ram, 0x3104) & ACTIVE, 0);
-    }
+    let next_deadline = h.frame_tick(7);
     frame(&mut h, &mut ram);
+    assert_ne!(get(&ram, 0x3104) & ACTIVE, 0);
+    let later = h.frame_tick(4);
+    h.advance(later, &mut ram, true, |_, _| {});
     assert_eq!(get(&ram, 0x3104) & ACTIVE, 0);
+    // The report completed on the fourth frame inside the catch-up.
+    // HID's 4 ms timer restarts at that frame, including SOF rounding.
+    assert_eq!(h.next_event(), next_deadline);
     h.input(100, 200, 1, 0);
     h.input(110, 220, 1, 0);
     h.input(110, 220, 0, 0);
@@ -372,7 +400,11 @@ fn usb_dma_and_transaction_failures_are_guest_status() {
     for count in [2, 1, 0] {
         frame(&mut h, &mut ram);
         assert_eq!((get(&ram, 0x3004) >> 27) & 3, count);
+        if count != 0 {
+            assert_eq!(h.next_event(), h.frame_tick(0));
+        }
     }
+    assert_eq!(h.next_event(), u64::MAX);
     assert_eq!(
         get(&ram, 0x3004) & (ACTIVE | (1 << 22) | (1 << 18)),
         (1 << 22) | (1 << 18)
