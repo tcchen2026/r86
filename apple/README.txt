@@ -120,7 +120,10 @@ Contracts:
   the deck and the key row. On-screen modifiers latch for one key; a double
   tap locks them. Held keys repeat after 0.45 s at 30 per second. The key row
   rides on the system keyboard.
-- Pointer: with the guest's r86 tools helper, touches, an iPad pointer and
+- Pointing defaults to Trackpad on iPhone and Touch on iPad. An explicit
+  choice in Settings takes precedence. In Trackpad, drag to move the guest
+  cursor, tap to left-click, and tap with two fingers to right-click.
+  With the guest's r86 tools helper, direct touches, an iPad pointer and
   the wheel are absolute; without it, the trackpad sends relative PS/2. A
   tap within 0.5 s and 24 points of the last one clicks the same spot, so
   Windows sees a double-click.
@@ -179,14 +182,17 @@ Contracts:
   failed archives remain for correction. Expansion is capped at 130 GiB
   (128 GiB disk limit plus container overhead). Check with
   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh script/apple_gzip_check.sh.
-- Screen: the guest fitted to the display, 20 frames a second; 320x200,
+- Screen: full-screen guest with a floating corner ⋯ button, 60 display checks
+  a second; 320x200,
   640x400 and 720x400 at 4:3. Recommended mode for a fresh r86 tools
   install: 640x480.
-- Pointer: with r86 tools, absolute: tap clicks, a second tap within 0.5 s
-  and 12 points double-clicks, drag drags, a long press right-clicks.
-  Without them the screen is a trackpad (relative PS/2). The Digital Crown
-  scrolls with r86 tools and presses Up/Down without them.
+- The screen is a relative PS/2 trackpad. Slide to move the cursor and tap
+  anywhere on the pad to left-click at the cursor. Two quick taps double-click.
+  To drag, tap, then touch again in the same place, hold briefly and slide.
+  Lift to release. Sliding immediately after a tap moves the cursor freely.
+  A two-finger tap or a stationary press of at least 0.65 s and release right-clicks.
+  The Digital Crown sends Up/Down.
 - Keys: ⋯ opens typing (system keyboard, Scribble or dictation; US layout),
-  Return, Esc, Tab, Delete, Ctrl+Alt+Del and power.
+  Return, Esc, Tab, Delete, Ctrl+Alt+Del and power. Machines returns to the list.
 - Background (the watch face) pauses the running machine; returning
   resumes it.
