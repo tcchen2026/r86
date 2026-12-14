@@ -1,5 +1,5 @@
 //! "Edit this VM": the handheld's VM settings (handheld/screens.rs Settings)
-//! that the Windows app uses: OS type, memory, CD, boot order and network.
+//! that the Windows app uses: OS type, memory, CD, boot order, CPU and network.
 //! The VM must be off; saving takes its lock.
 
 use std::cell::RefCell;
@@ -11,8 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::guest_os::{self, MEMORY_CHOICES, PRESETS};
 use crate::ui::{
-    instance, item, message_box, open_file, resource, send_text, set_icons, set_text, size_text,
-    with,
+    enable, instance, item, message_box, open_file, resource, send_text, set_icons, set_text,
+    size_text, with,
 };
 use crate::vm_store::Vm;
 
@@ -26,6 +26,7 @@ const ID_EJECT: i32 = 44;
 const ID_BOOT: i32 = 45;
 const ID_NETWORK: i32 = 46;
 const ID_DISK: i32 = 47;
+const ID_ENGINE: i32 = 48;
 const ID_OK: i32 = IDOK.0;
 const ID_CANCEL: i32 = IDCANCEL.0;
 
@@ -118,6 +119,16 @@ impl EditVm {
         send_text(boot, CB_ADDSTRING, "Hard disk first");
         send_text(boot, CB_ADDSTRING, "CD first");
         self.select(ID_BOOT, (self.vm.boot_order == "cdrom") as usize);
+        let engine = self.item(ID_ENGINE);
+        if r86::machine::DEFAULT_JIT {
+            send_text(engine, CB_ADDSTRING, "A64 JIT");
+        }
+        send_text(engine, CB_ADDSTRING, "Interpreter");
+        self.select(
+            ID_ENGINE,
+            (r86::machine::DEFAULT_JIT && !self.vm.wants_jit()) as usize,
+        );
+        enable(engine, r86::machine::DEFAULT_JIT);
         let check = if self.vm.network {
             BST_CHECKED
         } else {
@@ -207,7 +218,12 @@ impl EditVm {
         };
         // SAFETY: a check box of this dialog.
         let check = unsafe { SendMessageW(self.item(ID_NETWORK), BM_GETCHECK, None, None) }.0;
+        let jit = self.selection(ID_ENGINE) == 0;
         let vm = &mut self.vm;
+        // Preserve auto and preferences copied from other hosts on unrelated edits.
+        if r86::machine::DEFAULT_JIT && jit != vm.wants_jit() {
+            vm.engine = if jit { "jit" } else { "interpreter" }.into();
+        }
         vm.os = os.into();
         vm.memory = memory;
         vm.iso = self.iso.clone();

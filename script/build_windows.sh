@@ -33,6 +33,7 @@ for arch in $archs; do
 done
 rm -rf "$out"
 for arch in $archs; do
+    features=win32-frontend
     case $arch in
     x64)
         target=x86_64-pc-windows-gnu
@@ -40,6 +41,7 @@ for arch in $archs; do
         objdump=x86_64-w64-mingw32-objdump
         ;;
     arm64)
+        features=win32-frontend,jit
         llvm=${LLVM_MINGW:?set LLVM_MINGW to the llvm-mingw directory}/bin
         target=aarch64-pc-windows-gnullvm
         windres=$llvm/aarch64-w64-mingw32-windres
@@ -50,7 +52,7 @@ for arch in $archs; do
         ;;
     esac
     WINDRES=$windres cargo build --release --locked --manifest-path "$root/Cargo.toml" --target "$target" \
-        --no-default-features --features win32-frontend --bin r86-win
+        --no-default-features --features "$features" --bin r86-win
     exe=$CARGO_TARGET_DIR/$target/release/r86-win.exe
     # Only DLLs every Windows 10 and 11 has; a toolchain runtime DLL would
     # stop the app starting.

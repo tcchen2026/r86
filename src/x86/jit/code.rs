@@ -1,5 +1,5 @@
 //! AArch64 code publication, packing and bounded entry-table ownership.
-//! The Linux mapping owner publishes through an RW/NX alias and executes
+//! Linux and Windows publish through an RW/NX alias and execute
 //! through a distinct RO/RX alias, with no live writes.
 //! macOS uses fixed slots in one process-lifetime MAP_JIT reservation; see
 //! code/macos.rs for the pool limit. Protection remains per thread.
@@ -7,8 +7,8 @@
 //! builds too. Mutable entry borrows must end before invoking any arena on that
 //! thread; Apple applies permission changes to all its MAP_JIT mappings.
 //!
-//! Publish and reclaim only outside native execution. Linux uses one private
-//! memfd; neither Linux code alias is RWX. Every arena starts empty, and generated code is compiled
+//! Publish and reclaim only outside native execution. Linux uses a private
+//! memfd and Windows uses an unnamed section. Every arena starts empty. Code is compiled
 //! in the current execution and never restored from a file. Optional Linux
 //! dumps are for offline analysis only, with no generated-code loading path.
 //! This is not physical-page write/execute exclusion: the aliases share backing.
@@ -40,6 +40,10 @@ use linux::Mapping;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::{Mapping, synchronize_instructions};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{Mapping, synchronize_instructions};
 
 pub(super) const ENTRY_TABLES: usize = 4096;
 type EntryWords = [u32; super::links::PAGE_BYTES];
@@ -61,7 +65,7 @@ pub(super) fn cache_limits() -> (usize, usize) {
     {
         (macos::CODE_BYTES, ENTRY_TABLES)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         (128 * 1024 * 1024, ENTRY_TABLES)
     }

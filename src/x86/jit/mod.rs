@@ -11,9 +11,9 @@
 //!
 //! The primary native target is AArch64. Instruction selection, flags, register
 //! allocation and calling conventions can use its properties directly. The
-//! emitter and architectural exit records use core/alloc; Linux/macOS executable
-//! mappings belong to the host adapter. `a64_jit` selects host+jit on these two
-//! AArch64 targets only; iOS/watchOS remain interpreter-only.
+//! emitter and architectural exit records use core/alloc. Host adapters own
+//! executable mappings. `a64_jit` selects host+jit on AArch64 Linux, macOS and
+//! Windows. iOS/watchOS remain interpreter-only.
 //! [`arm32`] is a separate, smaller ARMv6K
 //! backend for the 3DS that shares decoding, flag liveness and code validity.
 //! `t32` (feature `jit-t32`) is the Thumb-2 backend for Cortex-M class cores;

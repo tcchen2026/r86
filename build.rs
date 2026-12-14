@@ -33,7 +33,7 @@ fn main() {
         && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
         && matches!(
             env::var("CARGO_CFG_TARGET_OS").as_deref(),
-            Ok("linux" | "macos")
+            Ok("linux" | "macos" | "windows")
         )
     {
         println!("cargo::rustc-cfg=a64_jit");

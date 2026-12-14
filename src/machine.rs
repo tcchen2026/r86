@@ -1301,7 +1301,7 @@ impl Machine {
         #[cfg(not(any(a64_jit, all(feature = "jit", target_arch = "arm"))))]
         if enabled {
             return Err(
-                "the JIT engine requires an ARM64 Linux/macOS or 32-bit ARM build with --features jit"
+                "the JIT engine requires an ARM64 Linux/macOS/Windows or 32-bit ARM build with --features jit"
                     .into(),
             );
         }
