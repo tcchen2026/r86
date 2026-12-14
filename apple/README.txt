@@ -4,13 +4,36 @@ SwiftUI app around the Rust r86 library. One process runs multiple VMs,
 each on its own r86 core thread (src/frontend/runner.rs). The C API is
 src/frontend/apple/mod.rs, declared in r86/Bridge/r86.h.
 
-Build (macOS 26, Xcode command line tools, rustup; no Xcode project):
-  script/build_macos.sh          apple/build/r86.app and apple/build/r86.dmg
-The script runs build-rust.sh (build/rust/libr86.a: cargo --features apple,jit,
-staticlib), compiles every Swift file under r86/ with one swiftc call, writes
-Info.plist, copies the firmware and signs ad hoc with r86/r86.entitlements
-and the Hardened Runtime. Xcode can open the apple/ folder for editing. CI
-runs the same script (.github/workflows/apple.yml) and uploads r86.dmg.
+Local Mac build (macOS 26, full Xcode and rustup)
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+    CARGO_TARGET_DIR=tmp/target-intern script/build_macos.sh
+The script links the apple,jit Rust static library into the Swift app.
+It produces apple/build/r86.app with an ad hoc signature and apple/build/r86.dmg.
+Local and distribution builds share the Hardened Runtime and r86/r86.entitlements.
+
+Direct distribution on GitHub (.github/workflows/apple.yml)
+  In Settings > Environments create release. Under Deployment branches and
+  tags select Selected branches and tags and add a branch rule for main.
+  Under Environment secrets add the following five values.
+
+  MACOS_DEVELOPER_ID_P12       Base64 of the Developer ID Application .p12
+                               including the private key (base64 -i cert.p12 | pbcopy)
+  MACOS_DEVELOPER_ID_PASSWORD  Password used to export the .p12
+  ASC_KEY_ID                   App Store Connect team API key ID
+  ASC_ISSUER_ID                Issuer ID for that team
+  ASC_KEY_P8                   Complete .p8 text including both PEM delimiters
+
+  Run Actions > Mac app > Run workflow on main. Choose dmg for a signed
+  r86-macOS-arm64.dmg artifact. The build uses the pinned public assets and
+  runs the Swift session check before script/package_macos.sh --release.
+  The script signs the app and image with Developer ID, submits the image
+  to Apple's notary service, staples the ticket and checks Gatekeeper.
+  Missing credentials or a failed check stop the upload.
+
+  Choose prerelease or release to also publish the DMG on GitHub under the
+  version from script/current-tree-version.sh. Repeating a published version
+  replaces its DMG and keeps its release status. The separate jit-checks mode
+  runs the native checks below without signing secrets or a DMG.
 
 Contracts:
 - Data: $HOME/r86/VMs, the handheld's folder and vm.toml layout. The app is

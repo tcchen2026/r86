@@ -1,11 +1,12 @@
 #!/bin/sh
-# Build the r86 Mac app on an Apple silicon Mac (macOS 26) with the Xcode
-# command line tools (xcode-select --install) and rustup; no Xcode project.
-# Output:
-#   apple/build/r86.app  (ad-hoc signed, Hardened Runtime, sandboxed)
-#   apple/build/r86.dmg
-# CI runs the same script (.github/workflows/apple.yml).
+# Build the Apple silicon app and a local ad hoc DMG with Xcode and rustup.
+# CI uses --app-only to finish compilation before loading signing credentials.
 set -eu
+mode=${1-}
+case "$mode" in
+    ''|--app-only) ;;
+    *) echo "usage: $0 [--app-only]" >&2; exit 2 ;;
+esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 apple="$root/apple"
 out="$apple/build"
@@ -18,7 +19,7 @@ version=$(echo "$R86_VERSION" | sed 's/^v\([0-9]*\)\.0*\([0-9][0-9]*\)\.0*\([0-9
 build=$version
 
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "build_macos.sh: needs an Apple silicon Mac" >&2; exit 1; }
-for tool in swiftc cargo codesign hdiutil plutil; do
+for tool in swiftc cargo plutil; do
     command -v "$tool" >/dev/null || { echo "build_macos.sh: $tool not found" >&2; exit 1; }
 done
 
@@ -102,15 +103,6 @@ cat >"$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-codesign --force --sign - --options runtime --timestamp=none \
-    --entitlements "$apple/r86/r86.entitlements" "$app"
-codesign --verify --strict "$app"
-
-rm -rf "$out/dmg" "$out/r86.dmg"
-mkdir -p "$out/dmg"
-cp -R "$app" "$out/dmg/"
-ln -s /Applications "$out/dmg/Applications"
-hdiutil create -quiet -volname r86 -srcfolder "$out/dmg" -format UDZO "$out/r86.dmg"
-rm -rf "$out/dmg"
-echo "$app"
-echo "$out/r86.dmg"
+if [ "$mode" != --app-only ]; then
+    exec "$root/script/package_macos.sh"
+fi
