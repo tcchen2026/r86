@@ -1,8 +1,9 @@
 //! Synchronous AT keyboard controller, set-1/set-2 keyboard and three-button
 //! PS/2 mouse. Device queues wait behind inhibited links; controller replies
 //! remain pollable, while keyboard inhibition also suppresses IRQ1. Frontend
-//! events provide key repeats and mouse samples, so no serial-bit/typematic
-//! timer is needed. Set 3 and vendor/wheel commands are not claimed.
+//! events provide key repeats and mouse samples. Consecutive button changes
+//! reach the guest at separate mouse samples. Set 3 and vendor/wheel commands
+//! are not implemented.
 //!
 //! Study inputs: tiny386 i8042.c first, then v86 ps2.js; IBM's Mouse technical
 //! reference resolves status/scaling/remote/RESEND omissions. These define
@@ -140,7 +141,7 @@ impl I8042 {
 
     pub fn pio_read(&mut self, port: u16) -> Option<u8> {
         match port {
-            0x60 => Some(self.read_data()),
+            0x60 => Some(self.read_data(None)),
             0x64 => Some(self.status()),
             _ => None,
         }
@@ -178,6 +179,15 @@ impl I8042 {
 
     pub fn mouse_dropped(&self) -> u64 {
         self.mouse.dropped
+    }
+
+    pub(crate) fn next_mouse_sample(&self) -> u64 {
+        self.mouse.next_button_sample
+    }
+
+    pub(crate) fn advance_mouse_sample(&mut self) {
+        self.mouse.next_button_sample = u64::MAX;
+        self.recompute_irqs();
     }
 
     /// Bulk text frontends wait for the previous character to leave the device,
@@ -263,10 +273,18 @@ impl I8042 {
         status
     }
 
-    fn read_data(&mut self) -> u8 {
+    // The machine supplies its device clock. Standalone, synchronous PIO
+    // callers can still drain the controller without a hardware scheduler.
+    pub(crate) fn read_data(&mut self, now: Option<u64>) -> u8 {
         self.refresh_output();
         if let Some(byte) = self.output.take() {
             self.last_output = byte.value;
+            if byte.ends_button_change
+                && let Some(now) = now
+            {
+                let interval = super::TICKS_PER_SECOND.div_ceil(u64::from(self.mouse.sample_rate));
+                self.mouse.next_button_sample = now.saturating_add(interval);
+            }
         }
         // Reading port 60 clears OBF and lowers its IRQ before another queued
         // byte fills the output buffer. Keeping the line high across bytes
@@ -543,7 +561,7 @@ impl I8042 {
             0xfe => {
                 let packet = self.mouse.last_packet;
                 let len = self.mouse.last_packet_len;
-                self.mouse.queue_packet(&packet[..len]);
+                self.mouse.queue_packet(&packet[..len], false);
             }
             _ => self.queue_aux_raw(RESEND),
         }
@@ -562,7 +580,11 @@ impl I8042 {
         // The host must consume OBF before requesting another controller
         // reply. Preserve an unread byte if it violates that handshake.
         if self.output.is_none() {
-            self.output = Some(OutputByte { value, source });
+            self.output = Some(OutputByte {
+                value,
+                source,
+                ends_button_change: false,
+            });
         }
     }
 
@@ -576,15 +598,17 @@ impl I8042 {
             self.output = Some(OutputByte {
                 value,
                 source: Source::Keyboard,
+                ends_button_change: false,
             });
             return;
         }
         if self.mode & MODE_DISABLE_MOUSE == 0
-            && let Some(value) = self.mouse.pop()
+            && let Some((value, ends_button_change)) = self.mouse.pop()
         {
             self.output = Some(OutputByte {
                 value,
                 source: Source::Aux,
+                ends_button_change,
             });
         }
     }
@@ -638,6 +662,7 @@ impl Default for I8042 {
 struct OutputByte {
     value: u8,
     source: Source,
+    ends_button_change: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -718,6 +743,7 @@ enum MouseParam {
 struct MousePacket {
     bytes: [u8; 3],
     len: usize,
+    button_change: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -735,6 +761,10 @@ struct Ps2Mouse {
     resolution: u8,
     scaling_2_to_1: bool,
     buttons: Ps2ButtonState,
+    // Win9x can leave the release pending until another mouse event if both
+    // edges arrive in a burst. Start the interval when the guest reads the
+    // previous edge's last byte, even if the host queued both edges at once.
+    next_button_sample: u64,
     expecting_param: Option<MouseParam>,
     pending_dx: i32,
     pending_dy: i32,
@@ -756,6 +786,7 @@ impl Ps2Mouse {
             resolution: 2,
             scaling_2_to_1: false,
             buttons: Ps2ButtonState::default(),
+            next_button_sample: u64::MAX,
             expecting_param: None,
             pending_dx: 0,
             pending_dy: 0,
@@ -778,6 +809,7 @@ impl Ps2Mouse {
         self.queue.clear();
         self.queued_bytes = 0;
         self.packet_pos = 0;
+        self.next_button_sample = u64::MAX;
     }
 
     fn reply(&mut self, bytes: &[u8]) {
@@ -786,10 +818,10 @@ impl Ps2Mouse {
         }
         // ACK is a separate packet from the following ID/status/data.
         if bytes.len() > 1 && bytes[0] == ACK {
-            self.push_packet(&[ACK]);
-            self.push_packet(&bytes[1..]);
+            self.push_packet(&[ACK], false);
+            self.push_packet(&bytes[1..], false);
         } else {
-            self.push_packet(bytes);
+            self.push_packet(bytes, false);
         }
     }
 
@@ -801,24 +833,28 @@ impl Ps2Mouse {
         true
     }
 
-    fn push_packet(&mut self, bytes: &[u8]) {
+    fn push_packet(&mut self, bytes: &[u8], button_change: bool) {
         let mut packet = MousePacket {
             bytes: [0; 3],
             len: bytes.len(),
+            button_change,
         };
         packet.bytes[..bytes.len()].copy_from_slice(bytes);
         self.queued_bytes += bytes.len();
         self.queue.push_back(packet);
     }
 
-    fn queue_packet(&mut self, bytes: &[u8]) {
+    fn queue_packet(&mut self, bytes: &[u8], button_change: bool) {
         if self.reserve_bytes(bytes.len()) {
-            self.push_packet(bytes);
+            self.push_packet(bytes, button_change);
         }
     }
 
-    fn pop(&mut self) -> Option<u8> {
+    fn pop(&mut self) -> Option<(u8, bool)> {
         let packet = self.queue.front()?;
+        if self.packet_pos == 0 && packet.button_change && self.next_button_sample != u64::MAX {
+            return None;
+        }
         if self.packet_pos == 0 && !(packet.len == 1 && packet.bytes[0] == RESEND) {
             self.last_packet = packet.bytes;
             self.last_packet_len = packet.len;
@@ -826,11 +862,12 @@ impl Ps2Mouse {
         let byte = packet.bytes[self.packet_pos];
         self.packet_pos += 1;
         self.queued_bytes -= 1;
+        let ends_button_change = self.packet_pos == packet.len && packet.button_change;
         if self.packet_pos == packet.len {
             self.queue.pop_front();
             self.packet_pos = 0;
         }
-        Some(byte)
+        Some((byte, ends_button_change))
     }
 
     fn status_byte(&self) -> u8 {
@@ -880,7 +917,7 @@ impl Ps2Mouse {
                 (step_x, step_y)
             };
             let packet = self.packet(wire_x, wire_y);
-            self.queue_packet(&packet);
+            self.queue_packet(&packet, buttons_changed && i == 0);
         }
     }
 
