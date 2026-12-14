@@ -254,6 +254,83 @@ fn arm_jit_kernel_stack_and_flags_match_interpretation() {
 }
 
 #[test]
+fn arm_jit_stack_runs_match_scalar_order_and_esp() {
+    use crate::x86::LinearAddr;
+    use crate::x86::mem::BackingToken;
+
+    for bytes in [
+        // PUSH ESP; PUSH imm32; PUSH ESP; PUSH -1; POP EDX; POP ECX; POP EAX.
+        &[
+            0x54, 0x68, 0x78, 0x56, 0x34, 0x12, 0x54, 0x6a, 0xff, 0x5a, 0x59, 0x58,
+        ][..],
+        // The same destination can be overwritten. INC and DEC delimit runs.
+        &[0x40, 0x53, 0x50, 0x56, 0x58, 0x58, 0x59, 0x49],
+        // POP ESP replaces the stack pointer before the last two POPs.
+        &[0x58, 0x59, 0x5c, 0x5a, 0x5b],
+        // PUSH [ESP] must see the two preceding stores.
+        &[0x50, 0x51, 0xff, 0x34, 0x24, 0x52, 0x53],
+    ] {
+        let fixture = Fixture::new(bytes);
+        let mut cpu = initial(19);
+        cpu.regs[4] = 0x1081;
+        let mut reference = Bytes((0..0x2000).map(|i| (i ^ (i >> 4)) as u8).collect());
+        reference.0[0x100..0x100 + bytes.len()].copy_from_slice(bytes);
+        reference.0[0x1089..0x108d].copy_from_slice(&0x1183u32.to_le_bytes());
+        let mut oracle = cpu.clone();
+        let mut memory = reference.0.clone();
+        let page = BackingToken(memory[0x1000..].as_mut_ptr() as usize as u64);
+        if bytes[0] == 0x58 {
+            cpu.fill_cached_read_translation(LinearAddr(0x1000), page, false);
+        } else {
+            cpu.fill_cached_write_translation(LinearAddr(0x1000), page, false);
+        }
+        let (frame, ran) = fixture.run_with(&mut cpu, fixture.count);
+        assert_eq!(ran, fixture.count, "{bytes:02x?}");
+        let expected = Interpreter::run_batch(&mut oracle, &mut reference, 0, u64::from(ran));
+        assert_eq!(expected.stop, BatchStop::Budget);
+        assert_eq!(frame.regs, oracle.regs);
+        assert_eq!(frame.eip, oracle.eip);
+        assert_eq!(frame.eflags() | 2, oracle.effective_eflags());
+        assert_eq!(memory, reference.0);
+    }
+}
+
+#[test]
+fn arm_jit_stack_run_miss_refunds_the_whole_run() {
+    use crate::x86::LinearAddr;
+    use crate::x86::mem::BackingToken;
+
+    // The INC before the first stack operation commits on every guard miss.
+    for (bytes, esp, writable) in [
+        ([0x40, 0x50, 0x51], 0x1004, true),
+        ([0x40, 0x58, 0x59], 0x1ffc, false),
+        ([0x40, 0x50, 0x51], 0x1010, false),
+    ] {
+        let mut cpu = initial(19);
+        cpu.regs[4] = esp;
+        let mut reference = Bytes(alloc::vec![0; 0x2000]);
+        reference.0[0x100..0x103].copy_from_slice(&bytes);
+        let mut oracle = cpu.clone();
+        Interpreter::run_one(&mut oracle, &mut reference, 0);
+        let mut memory = reference.0.clone();
+        let page = BackingToken(memory[0x1000..].as_mut_ptr() as usize as u64);
+        if writable {
+            cpu.fill_cached_write_translation(LinearAddr(0x1000), page, false);
+        } else {
+            cpu.fill_cached_read_translation(LinearAddr(0x1000), page, false);
+        }
+        let (frame, ran) = Fixture::new(&bytes).run_with(&mut cpu, 3);
+        assert_eq!(
+            (frame.exit, ran, frame.eip),
+            (compile::EXIT_INTERPRET, 1, 0x101)
+        );
+        assert_eq!(frame.regs, oracle.regs);
+        assert_eq!(frame.eflags() | 2, oracle.effective_eflags());
+        assert_eq!(memory, reference.0);
+    }
+}
+
+#[test]
 fn arm_jit_stack_guards_precede_effects() {
     use crate::x86::LinearAddr;
     use crate::x86::mem::BackingToken;
@@ -623,6 +700,44 @@ fn memory_operands_exit_before_the_access_without_a_translation() {
         (actual.exit, executed, actual.regs, actual.eip),
         (compile::EXIT_INTERPRET, 0, before.regs, 0x100)
     );
+}
+
+#[test]
+fn arm_jit_jcc_chains_both_ways_and_preserves_eip_on_a_miss() {
+    // A backward short branch and a near branch with a wide displacement.
+    for (bytes, target) in [
+        (&[0x75, 0x80][..], 0x82),
+        (&[0x0f, 0x85, 0x3a, 0x6a, 0x45, 0x80], 0x8045_6b40),
+    ] {
+        let next = 0x100 + bytes.len() as u32;
+        let mut fixture = Fixture::new(bytes);
+        for (eip, opcode) in [(next, 0x40), (target, 0x41)] {
+            let block = decode::block_arm(&[opcode], eip, 1);
+            let compiled = compile::block(&block, ALL_FACTS).unwrap();
+            let code = fixture._arena.publish(&compiled.words).unwrap().unwrap();
+            fixture.table[compile::table_slot(eip)] = [eip, code as u32];
+        }
+        for (zf, eip, reg) in [(0, target, 1), (0x40, next, 0)] {
+            let mut cpu = initial(5);
+            cpu.replace_eflags(3 | zf);
+            let (short, steps) = fixture.run_with(&mut cpu, 1);
+            assert_eq!(
+                (steps, short.eip, short.exit),
+                (1, eip, compile::EXIT_BOUNDARY)
+            );
+            assert_eq!(short.eflags() | 2, 3 | zf);
+            let (full, steps) = fixture.run_with(&mut cpu, 2);
+            let mut expected = cpu.regs;
+            expected[reg] = expected[reg].wrapping_add(1);
+            assert_eq!((steps, full.eip, full.regs), (2, eip + 1, expected));
+
+            // A different EIP in the same slot must not execute its code.
+            fixture.table[compile::table_slot(eip)][0] ^= 0x4000_0000;
+            let (miss, steps) = fixture.run_with(&mut cpu, 2);
+            assert_eq!((steps, miss.eip, miss.regs), (1, eip, cpu.regs));
+            assert_eq!(miss.eflags() | 2, 3 | zf);
+        }
+    }
 }
 
 #[test]

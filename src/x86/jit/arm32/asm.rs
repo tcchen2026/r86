@@ -335,6 +335,18 @@ impl Assembler {
         self.transfer(false, false, rt, rn, offset);
     }
 
+    /// LDR rt, [rn, rm, shift]! also leaves the effective address in rn.
+    pub fn ldr_preindexed(&mut self, rt: Reg, rn: Reg, rm: Reg, shift: Shift) {
+        assert!(rn != rt && rn != PC && rm != PC);
+        self.emit(
+            0xe7b0_0000
+                | u32::from(rn.0) << 16
+                | u32::from(rt.0) << 12
+                | shift.bits()
+                | u32::from(rm.0),
+        );
+    }
+
     /// LDRD rt, rt+1, [rn, #offset]; rt even, offset 0..=255, doubleword
     /// aligned so ARMv6's legacy alignment mode also accepts it.
     pub fn ldrd(&mut self, rt: Reg, rn: Reg, offset: u32) {

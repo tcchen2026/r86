@@ -177,9 +177,9 @@ pub const TABLE_BITS: u8 = 14;
 
 /// Shared code: `entry(frame, block)` at offset 0, then the dispatcher at
 /// `Shared::dispatch`. A table entry is [eip, code]; empty entries name
-/// `Shared::miss`, which returns for the runtime to resolve `eip`. Blocks
-/// probe the slot of a static target themselves and use the dispatcher only
-/// for other targets and probe misses.
+/// `Shared::miss`, which returns for the runtime to resolve `eip`. Conditional
+/// branches and computed targets share a lookup. Single static exits probe
+/// their slot inline and return directly on a miss.
 pub struct Shared {
     pub words: Vec<u32>,
     pub dispatch: usize,
@@ -202,15 +202,9 @@ pub fn shared() -> Shared {
     a.ldr(R1, FRAME, TABLE);
     a.dp(Dp::Eor, false, R2, R0, Operand::Reg(R0, Shift::Lsr(12)));
     a.mov(R2, Operand::Reg(R2, Shift::Lsl(32 - TABLE_BITS)));
-    a.dp(
-        Dp::Add,
-        false,
-        R1,
-        R1,
-        Operand::Reg(R2, Shift::Lsr(29 - TABLE_BITS)),
-    );
-    a.ldr(R2, R1, 0);
-    a.cmp(R2, R0);
+    // Load the tag and keep the selected row in R1 for the code pointer.
+    a.ldr_preindexed(R3, R1, R2, Shift::Lsr(29 - TABLE_BITS));
+    a.cmp(R3, R0);
     a.with_cond(Cond::Eq, |a| a.ldr(PC, R1, 4));
     let leave = a.label();
     let miss = a.offset();
@@ -512,7 +506,18 @@ impl Lower {
         let mut continuations = Vec::new();
         #[cfg(feature = "jit-arm32-pm16")]
         let mut vga_stores = Vec::new();
+        let mut stack_end = 0;
         for (index, instruction) in block.instructions.iter().enumerate() {
+            if index < stack_end {
+                continue;
+            }
+            if !self.code16()
+                && matches!(instruction.op, Op::Push { .. } | Op::Pop { .. })
+                && let Some(end) = self.stack_run(block, index)
+            {
+                stack_end = end;
+                continue;
+            }
             terminated =
                 self.instruction(index, instruction.op, instruction.next_eip, needed[index]);
             #[cfg(feature = "jit-arm32-pm16")]
@@ -1513,19 +1518,8 @@ impl Lower {
                 self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(4));
             }
             Op::PushAll { .. } | Op::PopAll { .. } => {
-                self.clobber();
-                let miss = self.miss(index);
                 let push = matches!(op, Op::PushAll { .. });
-                let start = if push {
-                    self.a.dp(Dp::Sub, false, R0, ESP, Operand::Imm(32));
-                    R0
-                } else {
-                    ESP
-                };
-                // Establish the complete span before changing a register or
-                // writing memory. A split page uses the precise interpreter.
-                self.guard(start, 32, push, miss);
-                self.a.dp(Dp::Add, false, R1, R3, start);
+                self.stack_window(index, 32, push);
                 for reg in 0..8 {
                     let offset = 4 * i32::from(7 - reg);
                     if push {
@@ -1534,11 +1528,7 @@ impl Lower {
                         self.a.ldr(guest(reg), R1, offset);
                     }
                 }
-                if push {
-                    self.a.mov(ESP, start);
-                } else {
-                    self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(32));
-                }
+                self.finish_stack_window(32, push);
             }
             Op::ClearInterrupt | Op::SetInterrupt => {
                 self.clobber();
@@ -1704,13 +1694,13 @@ impl Lower {
                         Cond::Eq
                     }
                 };
-                let taken = self.a.label();
-                self.a.b_cond(cond, taken);
-                let flags = self.flags;
-                self.exit_to(next);
-                self.flags = flags;
-                self.a.bind(taken);
-                self.exit_to(target);
+                // Short displacements need only one predicated ADD or SUB.
+                // Keep the selected EIP in R0 for dispatch and budget misses.
+                self.a.mov_imm(R0, next);
+                self.a.with_cond(cond, |a| {
+                    a.add_imm(R0, R0, target.wrapping_sub(next), R2);
+                });
+                self.exit_with(R0);
                 return true;
             }
             _ => unreachable!("unsupported instruction reached lowering"),
@@ -2336,6 +2326,79 @@ impl Lower {
             }
         }
         self.flags = Flags::Frame;
+    }
+
+    /// The block already proves a flat 32-bit stack. Check one resident page
+    /// before any effects. On a miss the interpreter starts at the first op
+    /// and can commit a prefix before faulting. R1 holds the lowest host byte.
+    fn stack_window(&mut self, index: usize, bytes: u32, push: bool) {
+        self.clobber();
+        let miss = self.miss(index);
+        let start = if push {
+            self.a.dp(Dp::Sub, false, R0, ESP, Operand::Imm(bytes));
+            R0
+        } else {
+            ESP
+        };
+        self.guard(start, bytes, push, miss);
+        self.a.dp(Dp::Add, false, R1, R3, start);
+    }
+
+    fn finish_stack_window(&mut self, bytes: u32, push: bool) {
+        if push {
+            self.a.mov(ESP, R0);
+        } else {
+            self.a.dp(Dp::Add, false, ESP, ESP, Operand::Imm(bytes));
+        }
+    }
+
+    /// Only adjacent, same-direction operations with no other memory access.
+    /// POP ESP changes the base for subsequent loads and remains a scalar op.
+    fn stack_run(&mut self, block: &Block, index: usize) -> Option<usize> {
+        let tail = &block.instructions[index..];
+        let push = matches!(tail[0].op, Op::Push { .. });
+        // The supported PM32 prefix admits only dword stack operations.
+        // Limit the last-byte displacement in guard() to an ARM immediate.
+        let count = tail
+            .iter()
+            .take(64)
+            .take_while(|ins| match ins.op {
+                Op::Push { src, .. } => push && !src.is_memory(),
+                Op::Pop { dst } => !push && dst.index != 4,
+                _ => false,
+            })
+            .count();
+        if count < 2 {
+            return None;
+        }
+        let bytes = count as u32 * 4;
+        self.stack_window(index, bytes, push);
+        for (i, ins) in tail[..count].iter().enumerate() {
+            let offset = i as i32 * 4;
+            match ins.op {
+                Op::Push { src, .. } => {
+                    let value = match src {
+                        Value::Register(reg) if reg.index == 4 && i != 0 => {
+                            // PUSH ESP observes all preceding pushes.
+                            self.a
+                                .dp(Dp::Sub, false, R2, ESP, Operand::Imm(offset as u32));
+                            R2
+                        }
+                        Value::Register(reg) => guest(reg.index),
+                        Value::Immediate(value) => {
+                            self.a.mov_imm(R2, value);
+                            R2
+                        }
+                        Value::Memory { .. } => unreachable!(),
+                    };
+                    self.a.str(value, R1, bytes as i32 - 4 - offset);
+                }
+                Op::Pop { dst } => self.a.ldr(guest(dst.index), R1, offset),
+                _ => unreachable!(),
+            }
+        }
+        self.finish_stack_window(bytes, push);
+        Some(index + count)
     }
 
     /// Store before committing SP or ESP. The source may itself be ESP.

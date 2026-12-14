@@ -34,7 +34,6 @@ impl Arena {
         self.used = keep;
     }
 
-    #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
     pub(super) fn capacity_mib(&self) -> usize {
         self.words * 4 >> 20
     }
@@ -102,7 +101,10 @@ mod platform {
         // SAFETY: the range lies inside our own mapping.
         let result = unsafe { libc::syscall(CACHEFLUSH, start, start + bytes, 0) };
         if result != 0 {
-            return Err(alloc::format!("ARM cacheflush: {}", std::io::Error::last_os_error()));
+            return Err(alloc::format!(
+                "ARM cacheflush: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         Ok(())
     }

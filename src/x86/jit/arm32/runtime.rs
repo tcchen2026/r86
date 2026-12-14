@@ -6,8 +6,8 @@
 //! interpreter's fetch path owns every page walk and fetch fault. After a
 //! version change the page is watched again, which revokes writable aliases,
 //! and the block is kept if its own source bytes are unchanged: code and data
-//! often share pages in firmware and drivers. Blocks live until the arena or
-//! the bounded block map is reset.
+//! often share pages in firmware and drivers. The code arena, source bytes
+//! and block index are reclaimed together when any one fills.
 //!
 //! Cold PM32 batches follow untaken Jcc within a page. Taken branches,
 //! other control transfers, page crossings, events and the block length
@@ -36,15 +36,15 @@ use crate::x86::cpu::SEGMENT_FLAG_DEFAULT_BIG;
 use crate::x86::cpu::{CR0_PE, SegmentReg};
 use crate::x86::jit::decode;
 use crate::x86::{BatchResult, BatchStop, Bus, Cpu, Interpreter, LinearAddr};
-#[cfg(feature = "jit-profile")]
-use alloc::vec::Vec;
-use alloc::{boxed::Box, format, string::String};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::hash::{BuildHasherDefault, Hasher};
 #[cfg(not(target_os = "linux"))]
 use hashbrown::HashMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
+// A 16 MiB arena can use the full 7/8 load of a 65,536-bucket hashbrown table.
+const EXTENDED_RECORDS: usize = 57_344;
 const HEAT: usize = 4096;
 pub(crate) const HOT: u8 = 16;
 // A cold Win16 entry is sampled after a shared interpreter slice. Several
@@ -115,9 +115,10 @@ struct Entry {
     version_ptr: *const u64,
     /// Native code, or 0 when the first instruction needs the interpreter.
     address: usize,
-    instructions: u32,
-    /// Guest bytes a native block depends on.
-    source: Box<[u8]>,
+    // Bounded by BLOCK_INSTRUCTIONS and WINDOW respectively.
+    instructions: u16,
+    source_len: u16,
+    source_start: u32,
     #[cfg(feature = "jit-profile")]
     opcode: u16,
 }
@@ -170,6 +171,8 @@ pub struct Engine {
     #[cfg(feature = "jit-arm32-pm16")]
     interpret: u32,
     shared_words: usize,
+    // Entries store offsets. Only a whole cache reset reuses the bytes.
+    sources: Vec<u8>,
     blocks: HashMap<Key, Entry, BuildHasherDefault<KeyHasher>>,
     /// Visits of not yet admitted entries: (EIP, count), direct-mapped.
     heat: Box<[(u32, u8)]>,
@@ -226,6 +229,18 @@ impl Engine {
 
     pub(crate) fn with_capacity(bytes: usize) -> Result<Self, String> {
         let mut arena = Arena::new(bytes)?;
+        let mut blocks = HashMap::default();
+        if arena.capacity_mib() == 16 {
+            blocks
+                .try_reserve(EXTENDED_RECORDS)
+                .map_err(|_| "ARM11 JIT block index allocation failed")?;
+        }
+        // Windows 2000 used about one guest byte per 16 emitted bytes.
+        // Allow twice that ratio and always fit one full decode window.
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact((bytes / 8).max(WINDOW))
+            .map_err(|_| "ARM11 JIT source allocation failed")?;
         let shared = compile::shared();
         let entry = arena.publish(&shared.words)?.ok_or("JIT arena too small")?;
         let miss = (entry + shared.miss * 4) as u32;
@@ -240,7 +255,8 @@ impl Engine {
             #[cfg(feature = "jit-arm32-pm16")]
             interpret: (entry + shared.interpret * 4) as u32,
             shared_words: shared.words.len(),
-            blocks: HashMap::default(),
+            sources,
+            blocks,
             heat: alloc::vec![(0, 0); HEAT].into_boxed_slice(),
             table: alloc::vec![[0, miss]; 2 * PLANE].into_boxed_slice(),
             rows: alloc::vec![DispatchRows::default(); 2 * PLANE / 32].into_boxed_slice(),
@@ -266,8 +282,19 @@ impl Engine {
         })
     }
 
+    fn block_limit(&self) -> usize {
+        if self.arena.capacity_mib() == 16 {
+            // Removing stale translations can leave tombstones. Reclaim
+            // before another insert could grow the reserved table.
+            self.blocks.capacity().min(EXTENDED_RECORDS)
+        } else {
+            16_384
+        }
+    }
+
     pub(crate) fn clear(&mut self, bus: &mut HostBus) -> Result<(), String> {
         self.blocks.clear();
+        self.sources.clear();
         self.flush_table(false);
         self.arena.reset(self.shared_words);
         // No block can observe an old version after this point.
@@ -461,8 +488,10 @@ impl Engine {
                 // Promotion revokes writable aliases before the bytes are
                 // compared, so they cannot change again before execution.
                 let (offset, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
+                let start = entry.source_start as usize;
+                let len = usize::from(entry.source_len);
                 if entry.address == 0
-                    || bus.jit_code_bytes(offset, entry.source.len()) != &entry.source[..]
+                    || bus.jit_code_bytes(offset, len) != &self.sources[start..start + len]
                 {
                     self.stats.invalidations += 1;
                     self.blocks.remove(&key);
@@ -487,7 +516,7 @@ impl Engine {
             } else {
                 let block = Native {
                     address: entry.address,
-                    instructions: entry.instructions,
+                    instructions: u32::from(entry.instructions),
                     version: entry.version_ptr,
                 };
                 self.sync(cpu, bus, facts);
@@ -516,15 +545,7 @@ impl Engine {
             return Ok(Lookup::Cold);
         }
         *heat = (0, 0);
-        #[cfg(all(target_os = "horizon", feature = "3ds-frontend"))]
-        let limit = if self.capacity_mib() == 16 {
-            32_768
-        } else {
-            16_384
-        };
-        #[cfg(not(all(target_os = "horizon", feature = "3ds-frontend")))]
-        let limit = 16_384;
-        if self.blocks.len() >= limit {
+        if self.blocks.len() >= self.block_limit() {
             #[cfg(feature = "jit-capacity")]
             self.log_capacity("records");
             self.clear(bus)?;
@@ -554,19 +575,26 @@ impl Engine {
                     version_ptr,
                     address: 0,
                     instructions: 0,
-                    source: Box::default(),
+                    source_len: 0,
+                    source_start: 0,
                     #[cfg(feature = "jit-profile")]
                     opcode,
                 },
             );
             return Ok(Lookup::Interpret);
         };
-        let address = match self.arena.publish(&compiled.words)? {
+        let source_full = compiled.bytes > self.sources.capacity() - self.sources.len();
+        let published = if source_full {
+            None
+        } else {
+            self.arena.publish(&compiled.words)?
+        };
+        let address = match published {
             Some(address) => address,
             None => {
                 // No native code is active; every entry and watch is retired.
                 #[cfg(feature = "jit-capacity")]
-                self.log_capacity("code");
+                self.log_capacity(if source_full { "source" } else { "code" });
                 self.clear(bus)?;
                 (_, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
                 self.arena
@@ -596,14 +624,18 @@ impl Engine {
             file.write_all(line.as_bytes())
                 .map_err(|err| format!("write R86_JIT_CORPUS: {err}"))?;
         }
+        let source_start = self.sources.len() as u32;
+        self.sources
+            .extend_from_slice(bus.jit_code_bytes(offset, compiled.bytes));
         self.blocks.insert(
             key,
             Entry {
                 version,
                 version_ptr,
                 address,
-                instructions: compiled.instructions,
-                source: bus.jit_code_bytes(offset, compiled.bytes).into(),
+                instructions: compiled.instructions as u16,
+                source_start,
+                source_len: compiled.bytes as u16,
                 #[cfg(feature = "jit-profile")]
                 opcode,
             },

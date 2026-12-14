@@ -6352,6 +6352,50 @@ mod host_bus_tests {
         assert_eq!((cpu.eip, cpu.regs[0]), (0x1000, 1023));
     }
 
+    #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
+    #[test]
+    fn arm_jit_source_reclaim_rewatches_the_new_block() {
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        let mut bus = HostBus::new(0x10000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        let mut jit = crate::x86::jit::runtime::Engine::with_capacity(4096).unwrap();
+        let mut step = 0;
+        // Long guest encodings with short ARM translations fill the source
+        // buffer first. Each page loops over 31 MOV EAX,imm32 and JMP EDI.
+        for page in 1..=8 {
+            let base = page * 4096;
+            for op in bus.ram[base..base + 155].chunks_exact_mut(5) {
+                op[0] = 0xb8;
+                op[1..].copy_from_slice(&(page as u32).to_le_bytes());
+            }
+            bus.ram[base + 155..base + 157].copy_from_slice(&[0xff, 0xe7]);
+            cpu.eip = base as u32;
+            cpu.regs[7] = cpu.eip;
+            step += jit.run_batch(&mut cpu, &mut bus, step, 1024).unwrap().ran;
+            assert_eq!(cpu.regs[0], page as u32);
+            if jit.stats.arena_clears != 0 {
+                break;
+            }
+        }
+        assert!(jit.stats.arena_clears > 0);
+        let target = cpu.regs[7];
+        let native = jit.stats.native_steps;
+        step += jit.run_batch(&mut cpu, &mut bus, step, 32).unwrap().ran;
+        assert_eq!(jit.stats.native_steps - native, 32);
+
+        // Overwrite the last immediate through an interpreted guest store.
+        bus.ram[0x500..0x502].copy_from_slice(&[0xc7, 0x05]);
+        bus.ram[0x502..0x506].copy_from_slice(&(target + 151).to_le_bytes());
+        bus.ram[0x506..0x50a].copy_from_slice(&0x12345678u32.to_le_bytes());
+        cpu.eip = 0x500;
+        step += Interpreter::run_one(&mut cpu, &mut bus, step).ran;
+        cpu.eip = target;
+        assert_eq!(jit.run_batch(&mut cpu, &mut bus, step, 32).unwrap().ran, 32);
+        assert_eq!((cpu.regs[0], cpu.eip), (0x12345678, target));
+    }
+
     /// Replace a dispatch row with a mapping of the opposite global status,
     /// then remap its code. Exercise the same native call site across the flush.
     #[cfg(all(feature = "jit", target_arch = "arm"))]
