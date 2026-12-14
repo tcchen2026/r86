@@ -4,13 +4,36 @@ SwiftUI app around the Rust r86 library. One process runs multiple VMs,
 each on its own r86 core thread (src/frontend/runner.rs). The C API is
 src/frontend/apple/mod.rs, declared in r86/Bridge/r86.h.
 
-Build (macOS 26, Xcode command line tools, rustup; no Xcode project):
-  script/build_macos.sh          apple/build/r86.app and apple/build/r86.dmg
-The script runs build-rust.sh (build/rust/libr86.a: cargo --features apple,jit,
-staticlib), compiles every Swift file under r86/ with one swiftc call, writes
-Info.plist, copies the firmware and signs ad hoc with r86/r86.entitlements
-and the Hardened Runtime. Xcode can open the apple/ folder for editing. CI
-runs the same script (.github/workflows/apple.yml) and uploads r86.dmg.
+Local Mac build (macOS 26, full Xcode and rustup)
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+    CARGO_TARGET_DIR=tmp/target-intern script/build_macos.sh
+The script links the apple,jit Rust static library into the Swift app.
+It produces apple/build/r86.app with an ad hoc signature and apple/build/r86.dmg.
+Local and distribution builds share the Hardened Runtime and r86/r86.entitlements.
+
+Direct distribution on GitHub (.github/workflows/apple.yml)
+  In Settings > Environments create release. Under Deployment branches and
+  tags select Selected branches and tags and add a branch rule for main.
+  Under Environment secrets add the following five values.
+
+  MACOS_DEVELOPER_ID_P12       Base64 of the Developer ID Application .p12
+                               including the private key (base64 -i cert.p12 | pbcopy)
+  MACOS_DEVELOPER_ID_PASSWORD  Password used to export the .p12
+  ASC_KEY_ID                   App Store Connect team API key ID
+  ASC_ISSUER_ID                Issuer ID for that team
+  ASC_KEY_P8                   Complete .p8 text including both PEM delimiters
+
+  Run Actions > Mac app > Run workflow on main. Choose dmg for a signed
+  r86-macOS-arm64.dmg artifact. The build uses the pinned public assets and
+  runs the Swift session check before script/package_macos.sh --release.
+  The script signs the app and image with Developer ID, submits the image
+  to Apple's notary service, staples the ticket and checks Gatekeeper.
+  Missing credentials or a failed check stop the upload.
+
+  Choose prerelease or release to also publish the DMG on GitHub under the
+  version from script/current-tree-version.sh. Repeating a published version
+  replaces its DMG and keeps its release status. The separate jit-checks mode
+  runs the native checks below without signing secrets or a DMG.
 
 Contracts:
 - Data: $HOME/r86/VMs, the handheld's folder and vm.toml layout. The app is
@@ -120,7 +143,10 @@ Contracts:
   the deck and the key row. On-screen modifiers latch for one key; a double
   tap locks them. Held keys repeat after 0.45 s at 30 per second. The key row
   rides on the system keyboard.
-- Pointer: with the guest's r86 tools helper, touches, an iPad pointer and
+- Pointing defaults to Trackpad on iPhone and Touch on iPad. An explicit
+  choice in Settings takes precedence. In Trackpad, drag to move the guest
+  cursor, tap to left-click, and tap with two fingers to right-click.
+  With the guest's r86 tools helper, direct touches, an iPad pointer and
   the wheel are absolute; without it, the trackpad sends relative PS/2. A
   tap within 0.5 s and 24 points of the last one clicks the same spot, so
   Windows sees a double-click.
@@ -161,22 +187,35 @@ runs at a time; there is no sound and no machine creation.
 
 Contracts:
 - Transfer (WatchLink, WatchConnectivity): one file transfer per machine, a
-  clone of its disk image with its portable vm.toml in the metadata
+  gzip-compressed clone of its disk image with its portable vm.toml in the metadata
   (r86_library_export: relative disk; no CD, BIOS or VGA BIOS paths). The
-  receiver adopts it into a new folder (r86_library_import); nothing is
+  receiver decompresses it and adopts it into a new folder (r86_library_import); nothing is
   overwritten. Running machines are not copied. The Watch publishes its
   machines' names in the application context; the iPhone asks for one by
   name, as a message or as user info delivered when r86 next runs on the
   Watch. The system continues transfers while the apps are suspended.
+  Both directions send gzip; receivers also accept older uncompressed transfers.
+  Update both apps before sending gzip to a previously installed version.
 - Data: Documents/VMs and Documents/logs in the Watch app's container.
-- Screen: the guest fitted to the display, 20 frames a second; 320x200,
+  For Xcode copies, close r86, copy vm.toml and <disk>.vhd.gz (or .img.gz)
+  into Documents/VMs/<name>, then open r86. Keep vm.toml's disk path set to
+  the uncompressed filename. On opening/foregrounding, the Watch expands
+  missing disks using 64 KiB buffers, checks gzip integrity, then publishes
+  the disk and removes the archive. Existing disks are never overwritten;
+  failed archives remain for correction. Expansion is capped at 130 GiB
+  (128 GiB disk limit plus container overhead). Check with
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer sh script/apple_gzip_check.sh.
+- Screen: full-screen guest with a floating corner ⋯ button, 60 display checks
+  a second; 320x200,
   640x400 and 720x400 at 4:3. Recommended mode for a fresh r86 tools
   install: 640x480.
-- Pointer: with r86 tools, absolute: tap clicks, a second tap within 0.5 s
-  and 12 points double-clicks, drag drags, a long press right-clicks.
-  Without them the screen is a trackpad (relative PS/2). The Digital Crown
-  scrolls with r86 tools and presses Up/Down without them.
+- The screen is a relative PS/2 trackpad. Slide to move the cursor and tap
+  anywhere on the pad to left-click at the cursor. Two quick taps double-click.
+  To drag, tap, then touch again in the same place, hold briefly and slide.
+  Lift to release. Sliding immediately after a tap moves the cursor freely.
+  A two-finger tap or a stationary press of at least 0.65 s and release right-clicks.
+  The Digital Crown sends Up/Down.
 - Keys: ⋯ opens typing (system keyboard, Scribble or dictation; US layout),
-  Return, Esc, Tab, Delete, Ctrl+Alt+Del and power.
+  Return, Esc, Tab, Delete, Ctrl+Alt+Del and power. Machines returns to the list.
 - Background (the watch face) pauses the running machine; returning
   resumes it.

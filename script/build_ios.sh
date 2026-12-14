@@ -79,7 +79,7 @@ mkdir -p "$app"
 # iPhone-Watch link with the Watch app.
 cd "$apple"
 set --
-for source in $(find r86/Engine r86/Model ios -name '*.swift' | sort) watch/WatchLink.swift \
+for source in $(find r86/Engine r86/Model ios -name '*.swift' | sort) watch/WatchLink.swift watch/DiskGzip.swift \
     r86/Views/Components.swift r86/Views/NewMachineSheet.swift r86/Views/EditMachineSheet.swift; do
     set -- "$@" "$source"
 done
@@ -87,7 +87,7 @@ done
 xcrun --sdk "$sdk" swiftc -O -whole-module-optimization -parse-as-library -swift-version 5 \
     -target "$triple" -module-name r86 $duo \
     -import-objc-header r86/Bridge/r86-Bridging-Header.h \
-    -L "build/rust/$target" -lr86 -liconv -framework CoreFoundation \
+    -L "build/rust/$target" -lr86 -liconv -lz -framework CoreFoundation \
     -o "$app/r86" "$@"
 
 # The icon: one 1024 px image (script/build_icons.py); actool renders the
@@ -216,7 +216,7 @@ if [ "$kind" = simulator ] || [ -z "${R86_IOS_IDENTITY:-}" ] || [ -n "${R86_WATC
     xcrun --sdk "$watch_sdk" swiftc -O -whole-module-optimization -parse-as-library -swift-version 5 \
         -target "$watch_triple" -module-name r86 \
         -import-objc-header r86/Bridge/r86-Bridging-Header.h \
-        -L "build/rust/$watch_target" -lr86 -liconv -framework CoreFoundation \
+        -L "build/rust/$watch_target" -lr86 -liconv -lz -framework CoreFoundation \
         -o "$watch/r86" "$@"
     xcrun --sdk "$watch_sdk" actool ios/Assets.xcassets --compile "$watch" --platform "$watch_sdk" \
         --minimum-deployment-target 26.0 --target-device watch \

@@ -23,6 +23,16 @@ struct NewMachineSheet: View {
     @State private var preset = R86.presets.first(where: { $0.name == "Other" }) ?? R86.presets[0]
     @State private var memoryMiB = 128
     @State private var diskMiB = 2048
+    #if os(macOS)
+    @State private var customDisk = false
+    @State private var customDiskGiB = ""
+
+    private var customDiskMiB: Int? {
+        guard let gib = Int(customDiskGiB.trimmingCharacters(in: .whitespaces)),
+              (1...128).contains(gib) else { return nil }
+        return gib * 1024
+    }
+    #endif
     @State private var name = ""
     /// The name last suggested; replaced while the user has not edited it.
     @State private var suggested = ""
@@ -81,6 +91,9 @@ struct NewMachineSheet: View {
                             .disabled(creating || name.trimmingCharacters(in: .whitespaces).isEmpty)
                     } else {
                         Button("Continue") { advance() }
+                            #if os(macOS)
+                            .disabled(step == .disk && customDisk && customDiskMiB == nil)
+                            #endif
                     }
                 }
             }
@@ -98,6 +111,10 @@ struct NewMachineSheet: View {
         preset = p
         memoryMiB = p.memoryMiB
         diskMiB = p.diskMiB
+        #if os(macOS)
+        customDisk = false
+        customDiskGiB = ""
+        #endif
     }
 
     private func suggest(_ base: String) {
@@ -129,6 +146,12 @@ struct NewMachineSheet: View {
             suggest(preset.name)
             withAnimation { step = source == .cd ? .disk : .summary }
         case .disk:
+            #if os(macOS)
+            if customDisk {
+                guard let size = customDiskMiB else { return }
+                diskMiB = size
+            }
+            #endif
             withAnimation { step = .summary }
         case .summary:
             create()
@@ -230,16 +253,51 @@ struct NewMachineSheet: View {
     @ViewBuilder
     private var diskStep: some View {
         Section {
-            Picker("Disk size", selection: $diskMiB) {
+            Picker("Disk size", selection: diskSelection) {
                 ForEach(preset.diskChoices, id: \.self) { mib in
                     choice(Format.size(mib: mib), mib == preset.diskMiB ? "recommended" : "").tag(mib)
                 }
+                #if os(macOS)
+                if preset.diskChoices.contains(16384) {
+                    choice("64 GiB", "").tag(65536)
+                    choice("128 GiB", "").tag(131072)
+                    Text("Custom…").tag(0)
+                }
+                #endif
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            #if os(macOS)
+            if customDisk {
+                TextField("Custom size (GiB)", text: $customDiskGiB)
+                Text("Enter a whole number from 1 to 128 GiB.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            #endif
         } footer: {
             Text("The disk file starts small and grows as the guest writes, up to this size.")
         }
+    }
+
+    private var diskSelection: Binding<Int> {
+        #if os(macOS)
+        Binding(
+            get: { customDisk ? 0 : diskMiB },
+            set: { size in
+                customDisk = size == 0
+                if customDisk {
+                    if customDiskGiB.isEmpty {
+                        customDiskGiB = String(max(1, diskMiB / 1024))
+                    }
+                } else {
+                    diskMiB = size
+                }
+            }
+        )
+        #else
+        $diskMiB
+        #endif
     }
 
     private var hint: String {

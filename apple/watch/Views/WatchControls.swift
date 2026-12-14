@@ -6,12 +6,18 @@ struct WatchControls: View {
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
     let id: Machine.ID
+    let backToMachines: () -> Void
 
     @State private var text = ""
     @State private var confirmingOff = false
 
     var body: some View {
         List {
+            Section {
+                Button("Machines", systemImage: "chevron.backward", action: backToMachines)
+            } footer: {
+                Text("Slide to move. Tap to click. To drag, tap, then touch and hold before sliding. Tap with two fingers or hold and release to right-click.")
+            }
             if let machine = library[id], machine.isLive {
                 Section {
                     TextField("Type", text: $text)

@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import UIKit
 
 /// How touches on the guest screen point.
 enum InputMode: String, CaseIterable, Identifiable {
@@ -56,7 +57,11 @@ final class Stage {
     }
 
     var inputMode: InputMode {
-        get { access(keyPath: \.inputMode); return InputMode(rawValue: store.string(forKey: "inputMode") ?? "") ?? .touch }
+        get {
+            access(keyPath: \.inputMode)
+            if let saved = store.string(forKey: "inputMode"), let mode = InputMode(rawValue: saved) { return mode }
+            return UIDevice.current.userInterfaceIdiom == .phone ? .trackpad : .touch
+        }
         set { withMutation(keyPath: \.inputMode) { store.set(newValue.rawValue, forKey: "inputMode") } }
     }
 

@@ -8,6 +8,9 @@ struct MachineList: View {
     /// The machine paused when the app left the screen.
     @State private var pausedInBackground: Machine.ID?
     @State private var deleting: Machine?
+    @State private var unpacking: String?
+    @State private var checkingArchives = false
+    @State private var archiveError: String?
 
     private var link: WatchLink { .shared }
 
@@ -47,8 +50,13 @@ struct MachineList: View {
                     }
                 }
             }
+            .disabled(checkingArchives)
             .overlay {
-                if library.machines.isEmpty && link.sending.isEmpty {
+                if let unpacking {
+                    ProgressView("Unpacking \(unpacking)…")
+                        .padding()
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                } else if library.machines.isEmpty && link.sending.isEmpty {
                     ContentUnavailableView("No Machines", systemImage: "desktopcomputer",
                                            description: Text("In r86 on your iPhone, turn a machine off, open its edit page and choose Copy to Paired Watch."))
                 }
@@ -60,6 +68,14 @@ struct MachineList: View {
         }
         .overlay(alignment: .bottom) {
             WatchToast()
+        }
+        .task { await unpackDisks() }
+        .alert("Cannot unpack disk", isPresented: Binding(
+            get: { archiveError != nil }, set: { if !$0 { archiveError = nil } }
+        )) {
+            Button("OK", role: .cancel) { archiveError = nil }
+        } message: {
+            Text(archiveError ?? "")
         }
         .confirmationDialog("Delete \(deleting?.name ?? "")?", isPresented: confirmingDelete,
                             titleVisibility: .visible, presenting: deleting) { m in
@@ -75,6 +91,7 @@ struct MachineList: View {
                     pausedInBackground = id
                 }
             case .active:
+                Task { await unpackDisks() }
                 if let id = pausedInBackground {
                     pausedInBackground = nil
                     if library[id]?.status == .paused { library.resume(id) }
@@ -83,6 +100,30 @@ struct MachineList: View {
                 break
             }
         }
+    }
+
+    /// Xcode can plant vm.toml and <disk>.gz in Documents/VMs/<name>.
+    /// vm.toml names the uncompressed disk. Never replace an existing image.
+    private func unpackDisks() async {
+        guard !checkingArchives else { return }
+        checkingArchives = true
+        defer { checkingArchives = false; unpacking = nil }
+        library.reload()
+        for machine in library.machines where library.session(machine.id) == nil {
+            let disk = URL(filePath: machine.disk)
+            guard ["vhd", "img"].contains(disk.pathExtension.lowercased()),
+                  !FileManager.default.fileExists(atPath: disk.path) else { continue }
+            let archive = disk.appendingPathExtension("gz")
+            guard FileManager.default.fileExists(atPath: archive.path) else { continue }
+            unpacking = machine.name
+            do {
+                _ = try await Task.detached { try DiskGzip.expand(archive) }.value
+            } catch {
+                archiveError = error.localizedDescription
+                break
+            }
+        }
+        library.reload()
     }
 
     private var confirmingDelete: Binding<Bool> {

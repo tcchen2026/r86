@@ -2870,6 +2870,10 @@ impl HostBus {
     }
 
     fn poll_devices(&mut self, now: u64) {
+        if now >= self.ps2.next_mouse_sample() {
+            self.ps2.advance_mouse_sample();
+            self.drain_ps2_effects();
+        }
         self.update_pit0_irq(now);
         self.update_rtc(now);
         self.acpi.update(now);
@@ -2881,6 +2885,7 @@ impl HostBus {
         self.sync_pci_irq();
         self.next_poll_tick = now
             .saturating_add(HARDWARE_POLL_TICKS)
+            .min(self.ps2.next_mouse_sample())
             .min(self.pit.next_irq_tick())
             .min(self.rtc_next_tick)
             .min(self.acpi.next_event_step())
@@ -4724,7 +4729,8 @@ impl Bus for HostBus {
             0x70 => Ok(self.cmos_index),
             0x71 => Ok(self.cmos_read()),
             0x60 => {
-                let value = self.ps2.pio_read(0x60).unwrap_or(0);
+                let value = self.ps2.read_data(Some(self.device_ticks()));
+                self.lower_poll(self.ps2.next_mouse_sample());
                 self.drain_ps2_effects();
                 Ok(value)
             }
@@ -15538,6 +15544,34 @@ mod host_bus_tests {
         assert_eq!(bus.pic.pending_irq(), Some(12));
         assert_eq!(bus.pic.acknowledge(), 0x2c);
         assert_eq!(bus.io_read_u8(0x60).unwrap(), 0x5a);
+    }
+
+    #[test]
+    fn ps2_stationary_click_releases_on_the_next_sample_without_motion() {
+        let mut bus = HostBus::new(1024 * 1024);
+        bus.io_write_u8(0x64, 0xd4).unwrap();
+        bus.io_write_u8(0x60, 0xf4).unwrap();
+        assert_eq!(bus.io_read_u8(0x60).unwrap(), 0xfa);
+        let up = Ps2ButtonState::default();
+        bus.ps2
+            .inject_mouse(0, 0, Ps2ButtonState { left: true, ..up });
+        bus.ps2.inject_mouse(0, 0, up);
+        bus.drain_ps2_effects();
+
+        for byte in [0x09, 0, 0] {
+            assert!(bus.ps2.irq_level(12));
+            assert_eq!(bus.io_read_u8(0x60).unwrap(), byte);
+        }
+        let sample = bus.device_ticks() + TICKS_PER_SECOND.div_ceil(100);
+        bus.poll_devices(sample - 1);
+        assert_eq!(bus.io_read_u8(0x64).unwrap() & 0x21, 0);
+        assert!(!bus.ps2.irq_level(12));
+        bus.poll_devices(sample);
+        for byte in [0x08, 0, 0] {
+            assert!(bus.ps2.irq_level(12));
+            assert_eq!(bus.io_read_u8(0x60).unwrap(), byte);
+        }
+        assert_eq!(bus.io_read_u8(0x64).unwrap() & 0x21, 0);
     }
 
     #[test]

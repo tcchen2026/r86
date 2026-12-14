@@ -33,10 +33,9 @@ struct LaptopConsole: View {
         ZStack(alignment: .top) {
             Color.black
             if let session = library.session(machine.id) {
-                // A touchscreen laptop: with r86 tools, taps click where you touch.
                 GuestScreen(session: session, keys: stage.keys, scaling: prefs.scaling,
                             smooth: prefs.smoothScaling,
-                            touches: running ? .touch : nil,
+                            touches: running ? stage.inputMode : nil,
                             takesKeys: stage.sheet == nil,
                             speed: stage.pointerSpeed, haptics: stage.haptics)
                     .opacity(machine.status == .paused ? 0.5 : 1)
