@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       arm64:
-        description: Also build for Windows on ARM (arm64)
+        description: Also build and test the ARM64 app with the A64 JIT
         type: boolean
         default: false
 
@@ -83,3 +83,43 @@ jobs:
           name: r86-windows-arm64-${{ env.R86_VERSION }}
           path: tmp/windows/r86-windows-arm64
           if-no-files-found: error
+
+  arm64-test:
+    if: inputs.arm64
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: r86-windows-arm64-*
+          merge-multiple: true
+          path: tmp/windows-arm64
+
+      - name: Start the packaged ARM64 app
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path tmp/windows-arm64/r86-win.exe
+          $pe = [IO.File]::ReadAllBytes($exe)
+          $header = [BitConverter]::ToInt32($pe, 0x3c)
+          if ([BitConverter]::ToUInt16($pe, $header + 4) -ne 0xaa64) { throw "Expected ARM64" }
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            if (-not $app.WaitForInputIdle(30000)) { throw "VM library did not start" }
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "Missing VM library window" }
+          } finally {
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+
+      - name: Exercise Windows code mappings and compare native execution with interpretation
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable-aarch64-pc-windows-msvc test --locked --release --lib -- `
+            x86::jit::code::windows::tests x86::jit::a64::tests::native `
+            entry_tables_publish_to_native_alias_and_reset_without_overlapping_code `
+            jit_matches_interpreter_across_budgets_memory_boundaries_and_code_changes `
+            jit_code_writes_retain_only_identical_native_dependencies --test-threads=1
