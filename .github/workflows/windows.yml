@@ -1,29 +1,41 @@
-# The Windows app (src/frontend/win32/): r86-win.exe with SeaBIOS, the DOS
-# kit (the release assets/freedos-kit.sha256 pins), the r86 tools disc and
-# licenses, built on Linux by script/build_windows.sh and
-# uploaded as artifacts (r86-windows-x64-<version>, optionally
-# r86-windows-arm64-<version>; version v2026.11.18-b0dd54 from
-# script/current-tree-version.sh).
-# Run by hand: Actions > Windows app > Run workflow, picking the branch.
+# Manual Windows builds share the Mac app's version tag. Keep the ZIP names
+# stable for releases/latest/download and publish the same files we test.
 name: Windows app
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Publish to GitHub, build ZIPs only, or run ARM64 JIT checks only
+        type: choice
+        default: release
+        options:
+          - release
+          - prerelease
+          - zip
+          - jit-checks
       arm64:
         description: Also build and test the ARM64 app with the A64 JIT
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    if: inputs.mode != 'jit-checks'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     env:
       LLVM_MINGW_VERSION: "20261104"
       LLVM_MINGW_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # i686 MinGW builds r86-tool.exe for the tools disc; x86_64 the app.
       - name: Tools
@@ -61,46 +73,50 @@ jobs:
             tmp/target-windows
           key: windows-${{ inputs.arm64 }}-${{ hashFiles('Cargo.lock') }}
 
-      # v2026.11.18-b0dd54 (script/current-tree-version.sh), as on every platform.
-      - name: Version
-        run: echo "R86_VERSION=$(script/current-tree-version.sh)" >> "$GITHUB_ENV"
-
       - name: Build
+        id: build
         run: |
           PYTHONPATH=tmp/iso-tools python3 script/build_tools_iso.py
-          script/build_windows.sh x64 ${{ inputs.arm64 && 'arm64' || '' }}
+          version=$(script/current-tree-version.sh)
+          R86_VERSION="$version" script/build_windows.sh x64 ${{ inputs.arm64 && 'arm64' || '' }}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # GitHub zips each artifact itself, so the folders are uploaded.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: r86-windows-x64-${{ env.R86_VERSION }}
-          path: tmp/windows/r86-windows-x64
+          path: tmp/windows/r86-windows-x64.zip
+          archive: false
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: inputs.arm64
         with:
-          name: r86-windows-arm64-${{ env.R86_VERSION }}
-          path: tmp/windows/r86-windows-arm64
+          path: tmp/windows/r86-windows-arm64.zip
+          archive: false
           if-no-files-found: error
 
   arm64-test:
-    if: inputs.arm64
+    if: >-
+      !cancelled() && (inputs.mode == 'jit-checks' ||
+      (inputs.arm64 && needs.build.result == 'success'))
     needs: build
     runs-on: windows-11-arm
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@v6
         with:
-          pattern: r86-windows-arm64-*
-          merge-multiple: true
-          path: tmp/windows-arm64
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: inputs.mode != 'jit-checks'
+        with:
+          name: r86-windows-arm64.zip
+          skip-decompress: true
 
       - name: Start the packaged ARM64 app
+        if: inputs.mode != 'jit-checks'
         shell: pwsh
         run: |
-          $exe = Resolve-Path tmp/windows-arm64/r86-win.exe
+          Expand-Archive -LiteralPath r86-windows-arm64.zip -DestinationPath tmp/windows
+          $exe = Resolve-Path tmp/windows/r86-windows-arm64/r86-win.exe
           $pe = [IO.File]::ReadAllBytes($exe)
           $header = [BitConverter]::ToInt32($pe, 0x3c)
           if ([BitConverter]::ToUInt16($pe, $header + 4) -ne 0xaa64) { throw "Expected ARM64" }
@@ -123,3 +139,42 @@ jobs:
             entry_tables_publish_to_native_alias_and_reset_without_overlapping_code `
             jit_matches_interpreter_across_budgets_memory_boundaries_and_code_changes `
             jit_code_writes_retain_only_identical_native_dependencies --test-threads=1
+
+  publish:
+    needs: [build, arm64-test]
+    # The ARM64 job is skipped for x64-only runs.
+    if: >-
+      !cancelled() && (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
+      needs.build.result == 'success' && (!inputs.arm64 || needs.arm64-test.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: desktop-release-${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: r86-windows-*.zip
+          merge-multiple: true
+          skip-decompress: true
+      - name: Publish Windows ZIPs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ inputs.mode == 'prerelease' }}
+          ARM64: ${{ inputs.arm64 }}
+        run: |
+          files=(r86-windows-x64.zip)
+          if [[ "$ARM64" == true ]]; then
+            files+=(r86-windows-arm64.zip)
+          fi
+          for file in "${files[@]}"; do
+            unzip -tq "$file"
+          done
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"
+            gh release upload "$VERSION" "${files[@]}" --clobber
+          else
+            gh release create "$VERSION" "${files[@]}" --target "$GITHUB_SHA" --title "r86 $VERSION" \
+              --prerelease="$PRERELEASE" --notes "Windows: extract the ZIP for your architecture and run r86-win.exe."
+          fi

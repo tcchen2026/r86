@@ -7,11 +7,11 @@ on:
       mode:
         description: Signed DMG only, GitHub publication, or independent JIT checks
         type: choice
-        default: dmg
+        default: release
         options:
-          - dmg
-          - prerelease
           - release
+          - prerelease
+          - dmg
           - jit-checks
 
 permissions:
@@ -142,7 +142,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    concurrency: macos-release-${{ github.sha }}
+    concurrency: desktop-release-${{ github.sha }}
     steps:
       - uses: actions/download-artifact@v8
         with:
