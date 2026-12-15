@@ -5,10 +5,10 @@
 //! mouse and Ctrl+Alt releases it; while the guest's r86 tools helper runs,
 //! the pointer follows the host's 1:1 without capture.
 //!
-//! GDI objects: the frame goes straight from a reused buffer to the paint DC
-//! (StretchDIBits); brushes and the icon are stock, system or shared. The
-//! window owns one font, made for its DPI and deleted when replaced or
-//! dropped.
+//! GDI objects: each frame goes straight from a reused buffer to the client DC
+//! (StretchDIBits). Only the status strip uses a temporary bitmap. Brushes
+//! and the icon are stock, system or shared. The window owns one font,
+//! made for its DPI and deleted when replaced or dropped.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -88,7 +88,7 @@ struct VmWindow {
     height: u32,
     serial: u64,
     state: State,
-    ips: u64,
+    mips: u64,
     /// The web console's address while remote management is on.
     remote: Option<String>,
     /// Sound level in percent, as saved in the VM.
@@ -143,7 +143,6 @@ pub fn open(
             hInstance: instance(),
             hIcon: LoadIconW(Some(instance()), resource(1)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             lpszClassName: class,
             ..Default::default()
         };
@@ -181,7 +180,7 @@ pub fn open(
             height: 0,
             serial: 0,
             state: State::Running,
-            ips: 0,
+            mips: 0,
             remote: None,
             volume,
             note: None,
@@ -325,6 +324,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     };
     match msg {
+        // BeginPaint can send this while paint holds the window borrow.
+        // Both regions paint their own backgrounds.
+        WM_ERASEBKGND => return LRESULT(1),
         // Posted, so it may arrive inside a handler's modal loop (a message
         // box): destroy only when no handler holds the state, else retry.
         WM_APP_DESTROY => {
@@ -438,7 +440,6 @@ impl VmWindow {
         match msg {
             WM_TIMER => self.poll(),
             WM_PAINT => self.paint(),
-            WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => {
                 self.clip_mouse();
                 self.invalidate();
@@ -476,9 +477,23 @@ impl VmWindow {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
+    fn invalidate_screen(&self) {
+        let (screen, _) = self.areas();
+        // SAFETY: the rectangle is in this window's client coordinates.
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&screen), false) };
+    }
+
+    fn invalidate_status(&self) {
+        if self.windowed.is_none() {
+            let (_, bar) = self.areas();
+            // SAFETY: the rectangle is in this window's client coordinates.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&bar), false) };
+        }
+    }
+
     fn set_note(&mut self, text: impl Into<String>) {
         self.note = Some((text.into(), Instant::now()));
-        self.invalidate();
+        self.invalidate_status();
     }
 
     fn scale(&self, value: i32) -> i32 {
@@ -497,7 +512,7 @@ impl VmWindow {
     fn poll(&mut self) {
         let Some(running) = &self.running else { return };
         let shared = running.shared.clone();
-        let mut changed = false;
+        let mut new_frame = false;
         let mut resized = false;
         {
             let frame = lock(&shared.frame);
@@ -516,19 +531,29 @@ impl VmWindow {
                     out[1] = rgba[1];
                     out[2] = rgba[0];
                 }
-                changed = true;
+                new_frame = true;
             }
         }
         if resized && self.actual_size {
             self.fit_window();
+        } else if resized {
+            self.invalidate_screen();
+        } else if new_frame {
+            self.present_frame();
         }
-        let (state, ips, message, remote) = {
+        let (state, mips, message, remote) = {
             let mut status = lock(&shared.status);
             let message = status.messages.pop_back();
             status.messages.clear();
             self.log = status.log.clone();
-            (status.state, status.ips, message, status.remote.clone())
+            (
+                status.state,
+                status.ips / 1_000_000,
+                message,
+                status.remote.clone(),
+            )
         };
+        let mut changed = false;
         if remote != self.remote {
             self.remote = remote;
             changed = true;
@@ -539,9 +564,9 @@ impl VmWindow {
             }
             self.set_note(message);
         }
-        if state != self.state || ips != self.ips {
+        if state != self.state || mips != self.mips {
             self.state = state;
-            self.ips = ips;
+            self.mips = mips;
             changed = true;
         }
         if matches!(state, State::Off | State::Failed) {
@@ -564,7 +589,7 @@ impl VmWindow {
             changed = true;
         }
         if changed {
-            self.invalidate();
+            self.invalidate_status();
         }
     }
 
@@ -594,6 +619,7 @@ impl VmWindow {
         self.audio = Some(Audio::start(running.shared.clone()));
         self.running = Some(running);
         self.state = State::Running;
+        self.mips = 0;
         self.error = None;
         self.log = None;
         self.serial = 0;
@@ -603,8 +629,8 @@ impl VmWindow {
         Ok(())
     }
 
-    /// The client area for the guest screen and the frame's place in it.
-    fn layout(&self) -> (RECT, RECT) {
+    /// The guest screen and the status strip never overlap.
+    fn areas(&self) -> (RECT, RECT) {
         let mut client = RECT::default();
         // SAFETY: plain query of this window.
         let _ = unsafe { GetClientRect(self.hwnd, &mut client) };
@@ -612,9 +638,19 @@ impl VmWindow {
             bottom: (client.bottom - self.status_height()).max(0),
             ..client
         };
+        (
+            screen,
+            RECT {
+                top: screen.bottom,
+                ..client
+            },
+        )
+    }
+
+    fn frame_rect(&self, screen: RECT) -> RECT {
         let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
         if self.width == 0 || sw <= 0 || sh <= 0 {
-            return (screen, screen);
+            return screen;
         }
         let (dw, dh) = display_size(self.width, self.height);
         let (w, h) = if self.actual_size {
@@ -626,108 +662,148 @@ impl VmWindow {
         };
         let x = screen.left + (sw - w) / 2;
         let y = screen.top + (sh - h) / 2;
-        (
-            screen,
-            RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            },
-        )
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
     }
 
-    fn paint(&mut self) {
-        let (screen, frame) = self.layout();
-        // SAFETY: drawing into this window's paint DC with buffers that live
-        // across each call; only stock, system and shared objects plus the
-        // window's own font, which is deselected before EndPaint.
+    /// A normal frame only updates the visible guest pixels. Window exposure
+    /// and layout changes use WM_PAINT to restore the surrounding area too.
+    fn present_frame(&self) {
+        let (screen, _) = self.areas();
+        if screen.bottom <= 0 || screen.right <= 0 {
+            return;
+        }
+        // SAFETY: release this common DC on the same thread after the blit.
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            if !dc.is_invalid() {
+                let frame = self.frame_rect(screen);
+                if frame.bottom > screen.bottom {
+                    IntersectClipRect(dc, screen.left, screen.top, screen.right, screen.bottom);
+                }
+                self.blit_frame(dc, frame);
+                ReleaseDC(Some(self.hwnd), dc);
+            }
+        }
+    }
+
+    fn blit_frame(&self, dc: HDC, frame: RECT) {
+        // SAFETY: pixels holds width * height top-down BGRX pixels for this call.
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: self.width as i32,
+                    biHeight: -(self.height as i32), // top-down rows
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchDIBits(
+                dc,
+                frame.left,
+                frame.top,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                Some(self.pixels.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+
+    fn paint(&self) {
+        let (screen, bar) = self.areas();
+        // SAFETY: BeginPaint clips to the update region. All further clipping
+        // is local to this DC, which EndPaint releases.
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(self.hwnd, &mut ps);
-            let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-            let old_font = SelectObject(dc, self.font.into());
-            SetBkMode(dc, TRANSPARENT);
-            if self.on() && self.width > 0 {
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: self.width as i32,
-                        biHeight: -(self.height as i32), // top-down rows
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                SetStretchBltMode(dc, COLORONCOLOR);
-                StretchDIBits(
-                    dc,
-                    frame.left,
-                    frame.top,
-                    frame.right - frame.left,
-                    frame.bottom - frame.top,
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    Some(self.pixels.as_ptr().cast()),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-                for band in [
-                    RECT {
-                        bottom: frame.top,
-                        ..screen
-                    },
-                    RECT {
-                        top: frame.bottom,
-                        ..screen
-                    },
-                    RECT {
-                        top: frame.top,
-                        bottom: frame.bottom,
-                        right: frame.left,
-                        ..screen
-                    },
-                    RECT {
-                        top: frame.top,
-                        bottom: frame.bottom,
-                        left: frame.right,
-                        ..screen
-                    },
-                ] {
-                    FillRect(dc, &band, black);
+            if ps.rcPaint.bottom > bar.top {
+                self.paint_status(dc, bar);
+            }
+            if ps.rcPaint.top < screen.bottom {
+                IntersectClipRect(dc, screen.left, screen.top, screen.right, screen.bottom);
+                let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                if self.on() && self.width > 0 {
+                    let frame = self.frame_rect(screen);
+                    self.blit_frame(dc, frame);
+                    ExcludeClipRect(dc, frame.left, frame.top, frame.right, frame.bottom);
+                    FillRect(dc, &screen, black);
+                } else {
+                    FillRect(dc, &screen, black);
+                    let old_font = SelectObject(dc, self.font.into());
+                    SetBkMode(dc, TRANSPARENT);
+                    self.paint_off(dc, screen);
+                    SelectObject(dc, old_font);
                 }
-            } else {
-                FillRect(dc, &screen, black);
-                self.paint_off(dc, screen);
             }
-            if self.windowed.is_none() {
-                let mut client = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut client);
-                let bar = RECT {
-                    top: screen.bottom,
-                    ..client
-                };
-                FillRect(dc, &bar, GetSysColorBrush(COLOR_BTNFACE));
-                SetTextColor(dc, COLORREF(GetSysColor(COLOR_BTNTEXT)));
-                let mut text = RECT {
-                    left: bar.left + self.scale(8),
-                    right: bar.right - self.scale(8),
-                    ..bar
-                };
-                draw_text(
-                    dc,
-                    &self.status_text(),
-                    &mut text,
-                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-            }
-            SelectObject(dc, old_font);
             let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    /// Present the background and text together, even for a shorter message.
+    fn paint_status(&self, dc: HDC, bar: RECT) {
+        let (w, h) = (bar.right - bar.left, bar.bottom - bar.top);
+        // SAFETY: the memory DC releases its selected bitmap on deletion.
+        // The font belongs to this window and is restored before returning.
+        unsafe {
+            let memory = CreateCompatibleDC(Some(dc));
+            let bitmap = CreateCompatibleBitmap(dc, w, h);
+            let buffered = !memory.is_invalid()
+                && !bitmap.is_invalid()
+                && !SelectObject(memory, bitmap.into()).is_invalid();
+            let (target, rect) = if buffered {
+                (
+                    memory,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    },
+                )
+            } else {
+                (dc, bar)
+            };
+            let old_font = SelectObject(target, self.font.into());
+            SetBkMode(target, TRANSPARENT);
+            FillRect(target, &rect, GetSysColorBrush(COLOR_BTNFACE));
+            SetTextColor(target, COLORREF(GetSysColor(COLOR_BTNTEXT)));
+            let mut text = RECT {
+                left: rect.left + self.scale(8),
+                right: rect.right - self.scale(8),
+                ..rect
+            };
+            draw_text(
+                target,
+                &self.status_text(),
+                &mut text,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            SelectObject(target, old_font);
+            if buffered {
+                let _ = BitBlt(dc, bar.left, bar.top, w, h, Some(memory), 0, 0, SRCCOPY);
+            }
+            if !memory.is_invalid() {
+                let _ = DeleteDC(memory);
+            }
+            if !bitmap.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+            }
         }
     }
 
@@ -814,9 +890,7 @@ impl VmWindow {
             (_, State::Running) if self.running.as_ref().is_some_and(|r| r.engine == "[WHP]") => {
                 "Running [WHP]".to_string()
             }
-            (_, State::Running) if self.ips >= 1_000_000 => {
-                format!("Running, {} MIPS", self.ips / 1_000_000)
-            }
+            (_, State::Running) if self.mips != 0 => format!("Running, {} MIPS", self.mips),
             (_, State::Running) => "Running".to_string(),
         };
         let state = match &self.remote {
@@ -893,14 +967,14 @@ impl VmWindow {
         // SAFETY: cursor visibility is balanced by release_mouse.
         unsafe { ShowCursor(false) };
         self.clip_mouse();
-        self.invalidate();
+        self.invalidate_status();
     }
 
     fn clip_mouse(&self) {
         if !self.captured {
             return;
         }
-        let (_, frame) = self.layout();
+        let frame = self.frame_rect(self.areas().0);
         let mut corners = [
             POINT {
                 x: frame.left,
@@ -939,7 +1013,7 @@ impl VmWindow {
             let _ = ClipCursor(None);
             ShowCursor(true);
         }
-        self.invalidate();
+        self.invalidate_status();
     }
 
     fn raw_input(&mut self, l: LPARAM) {
@@ -1032,7 +1106,7 @@ impl VmWindow {
     }
 
     fn pointer(&mut self, x: i32, y: i32, buttons: u8, wheel: i16) {
-        let (_, frame) = self.layout();
+        let frame = self.frame_rect(self.areas().0);
         let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
         if w < 2 || h < 2 {
             return;
@@ -1161,7 +1235,7 @@ impl VmWindow {
             ID_RELEASE_KEYS => self.send(Command::ReleaseInput),
             ID_FIT => {
                 self.actual_size = false;
-                self.invalidate();
+                self.invalidate_screen();
             }
             ID_ACTUAL => {
                 self.actual_size = true;
@@ -1235,7 +1309,11 @@ impl VmWindow {
 
     /// Resizes the window so the guest screen shows at 1:1.
     fn fit_window(&self) {
-        if self.width == 0 || self.windowed.is_some() {
+        if self.windowed.is_some() {
+            self.invalidate_screen();
+            return;
+        }
+        if self.width == 0 {
             return;
         }
         let (w, h) = display_size(self.width, self.height);
