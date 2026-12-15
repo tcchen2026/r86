@@ -2,8 +2,10 @@
 
 Build on Linux for ARM64 TrimUI firmware with MainUI and SDL2. Install
 Rust via rustup, Zig and Python 3. From the repository root, prepare the
-[prebuilt BIOS, DOS kit and tools ISO](assets/README.md#build-inputs).
-Check GitHub Releases, including prereleases, for the latest missing assets.
+[build inputs](assets/README.md#build-inputs), including the FreeDOS kit.
+Try building any missing BIOS images or the r86 tools ISO from source.
+If the required tools are unavailable, use the latest prebuilt versions
+from GitHub Releases, including prereleases.
 
 The [packaging script](ports/trimui/packaging/build.sh) rebuilds FreeDOS
 and expects Cargo output in `target/`. The steps below reuse the prebuilt

@@ -2,8 +2,11 @@
 
 ## Build
 
-From the repository root, prepare the [prebuilt BIOS, DOS kit and tools ISO](assets/README.md#build-inputs).
-Check GitHub Releases, including prereleases, for the latest missing assets.
+From the repository root, prepare the [build inputs](assets/README.md#build-inputs), including the FreeDOS kit.
+Try building any missing BIOS images or the r86 tools ISO from source.
+If the required tools are unavailable, use the latest prebuilt versions
+from GitHub Releases, including prereleases.
+
 Install devkitPro's devkitARM, libctru, `smdhtool` and `3dsxtool`. Set
 `DEVKITPRO` if the SDK is outside `/opt/devkitpro`.
 

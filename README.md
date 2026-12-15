@@ -19,7 +19,8 @@ Send your AI assistant the guide link for your device and ask it to build r86 fo
 | TrimUI | [Build and install on TrimUI](trimui_guide.md) |
 | watchOS | [Build the iPhone and Watch apps and transfer a VHD](ios_and_watchos_guide.md) |
 
-For [prebuilt BIOS files and the tools ISO](assets/README.md#build-inputs), ask your AI assistant to check releases and prereleases for the newest files.
+You can build the [BIOS images and r86 tools ISO](assets/README.md#build-inputs) from source.
+If the required tools are missing, use the latest prebuilt versions from GitHub Releases, including prereleases.
 
 ## Display refresh
 

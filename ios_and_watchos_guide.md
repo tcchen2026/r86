@@ -2,8 +2,10 @@
 
 Use Bash from the repository root on an Apple silicon Mac with full Xcode,
 rustup and Python 3. Targets are iOS 26 and watchOS 26 (Series 9 or later).
-Prepare the [prebuilt BIOS, DOS kit and tools ISO](assets/README.md#build-inputs).
-Check GitHub Releases, including prereleases, for the latest missing assets.
+Prepare the [build inputs](assets/README.md#build-inputs), including the FreeDOS kit.
+Try building any missing BIOS images or the r86 tools ISO from source.
+If the required tools are unavailable, use the latest prebuilt versions
+from GitHub Releases, including prereleases.
 
 ## Build both apps
 

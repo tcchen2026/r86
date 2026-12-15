@@ -2,11 +2,14 @@
 
 ## Build inputs
 
-Desktop releases bundle prebuilt BIOS images and the r86 tools ISO.
 Use the ROMs in this checkout and keep current local builds. For missing
-files, search GitHub Releases for `tcchen2026/r86`, **including prereleases**.
-Find the newest release of each asset separately and verify its published
-SHA-256. The desktop release tagged Latest may predate a tools update.
+inputs, try building the [BIOS images](../script/build_seabios.py) and
+[r86 tools ISO](../r86-tools/README.md) from source.
+
+If the required tools are unavailable, search GitHub Releases for
+`tcchen2026/r86`, **including prereleases**. Desktop packages bundle both
+the BIOS images and the tools ISO. A prerelease may have a newer ISO.
+Use the latest available copy of each and verify the published SHA-256.
 
 | File | Build path | Source |
 | --- | --- | --- |
@@ -14,9 +17,8 @@ SHA-256. The desktop release tagged Latest may predate a tools update.
 | `dos.zip` | `tmp/freedos/share/dos.zip` | FreeDOS kit prerelease |
 | `r86_tools.iso` | `assets/r86_tools.iso` | Public tools disc prerelease |
 
-For local rebuilds, run `python3 script/build_freedos_image.py` for the DOS
-kit and follow the [tools disc build instructions](../r86-tools/README.md)
-for the ISO. Keep the release pins unchanged.
+To rebuild the FreeDOS kit, run `python3 script/build_freedos_image.py`.
+Keep the release pins unchanged.
 
 ## Tools discs
 
