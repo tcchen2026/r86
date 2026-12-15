@@ -1,9 +1,12 @@
 //! Small IPv4 user network. The frontend owns and polls it between guest slices.
 //! Only connect and the host resolver run on helpers; their results are messages.
 //! Socket readiness is one zero-timeout poll every 10 ms, skipped without sockets.
-//! TCP uses a single outstanding segment, bounded queues and no TIME_WAIT.
+//! TCP keeps a small sliding window of unacknowledged bytes and no TIME_WAIT.
 #[path = "network/packet.rs"]
 mod packet;
+#[cfg(not(target_os = "horizon"))]
+#[path = "network/smb.rs"]
+mod smb;
 use crate::machine::Machine;
 use packet::*;
 use std::collections::VecDeque;
@@ -17,6 +20,11 @@ const RETRANSMIT: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 128;
 const MAX_WORKERS: usize = 16;
 const MAX_QUEUED: usize = 256;
+// A single outstanding segment stalls for up to 200 ms on Windows.
+// Keep at most four MSS of data in flight on this private Ethernet link.
+const FLIGHT: usize = 4;
+// Below this threshold a dispatch can queue a windowful plus a separate ACK.
+const OUTPUT_LIMIT: usize = MAX_QUEUED - FLIGHT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortForward {
@@ -65,6 +73,8 @@ struct DnsQuery {
 }
 
 pub struct UserNetwork {
+    #[cfg(not(target_os = "horizon"))]
+    share: Option<std::sync::Arc<smb::Share>>,
     connections: Vec<Connection>,
     listeners: Vec<(TcpListener, u16)>,
     output: VecDeque<Vec<u8>>,
@@ -80,7 +90,44 @@ pub struct UserNetwork {
     epoch: u64,
 }
 
+/// TX completes when the frontend takes the frame. After HLT, return to
+/// the network pump immediately if it can do that work. A backed-up guest
+/// receive ring still needs a normal wait to avoid spinning.
+pub fn halted_wait(machine: &Machine, network: Option<&UserNetwork>) -> Option<Duration> {
+    if let Some(net) = network {
+        if net.output.len() < OUTPUT_LIMIT && machine.network_transmit_pending() {
+            return None;
+        }
+        Some(net.limit_wait(machine.halted_wait_duration()))
+    } else {
+        Some(machine.halted_wait_duration())
+    }
+}
+
 impl UserNetwork {
+    /// Advertise the share to guest tools only after opening it and attaching the NIC.
+    pub fn attach(
+        machine: &mut Machine,
+        forwards: &[PortForward],
+        directory: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let mut net = Self::new(forwards)?;
+        if let Some(path) = directory {
+            #[cfg(target_os = "horizon")]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("sharing {} is unsupported on 3DS", path.display()),
+            ));
+            #[cfg(not(target_os = "horizon"))]
+            {
+                net.share = Some(std::sync::Arc::new(smb::Share::open(path)?));
+            }
+        }
+        machine.attach_network();
+        machine.set_shared_folder_available(directory.is_some());
+        Ok(net)
+    }
+
     /// Forward listeners bind host loopback only. Call Machine::attach_network
     /// before boot, then poll here on the same core thread each frontend slice.
     pub fn new(forwards: &[PortForward]) -> io::Result<Self> {
@@ -92,6 +139,8 @@ impl UserNetwork {
         }
         let (tx, rx) = mpsc::channel();
         Ok(Self {
+            #[cfg(not(target_os = "horizon"))]
+            share: None,
             connections: Vec::new(),
             listeners,
             output: VecDeque::new(),
@@ -130,7 +179,7 @@ impl UserNetwork {
         }
         self.reset_count = Some(reset);
         self.deliver(machine);
-        while self.output.len() < MAX_QUEUED - 2 {
+        while self.output.len() < OUTPUT_LIMIT {
             let Some(frame) = machine.take_network_transmit() else {
                 break;
             };
@@ -200,6 +249,23 @@ impl UserNetwork {
                             self.guest_mac = Some(mac);
                             self.dns(mac, u16be(b, 0), &b[8..]);
                         }
+                        #[cfg(not(target_os = "horizon"))]
+                        if src == GUEST
+                            && dst == SHARE_IP
+                            && self.share.is_some()
+                            && u16be(b, 2) == 137
+                        {
+                            if let Some(reply) = smb::node_status(&b[8..]) {
+                                self.output.push_back(udp_from(
+                                    mac,
+                                    SHARE_IP,
+                                    GUEST,
+                                    137,
+                                    u16be(b, 0),
+                                    &reply,
+                                ));
+                            }
+                        }
                     }
                     6 if src == GUEST && dst[0] != 0 && dst[0] < 224 && dst != GUEST => {
                         if checksum(b, pseudo(src, dst, 6, b.len())) != 0 {
@@ -224,15 +290,23 @@ impl UserNetwork {
         if b[14..18] == GUEST {
             self.guest_mac = Some(mac);
         }
-        if u16be(b, 6) != 1 || b[24..28] != GATEWAY {
+        if u16be(b, 6) != 1 {
             return;
+        }
+        if b[24..28] != GATEWAY {
+            #[cfg(target_os = "horizon")]
+            return;
+            #[cfg(not(target_os = "horizon"))]
+            if b[24..28] != SHARE_IP || self.share.is_none() {
+                return;
+            }
         }
         let mut reply = b[..28].to_vec();
         put16(&mut reply, 6, 2);
         reply[18..24].copy_from_slice(&mac);
         reply[24..28].copy_from_slice(&b[14..18]);
         reply[8..14].copy_from_slice(&ROUTER_MAC);
-        reply[14..18].copy_from_slice(&GATEWAY);
+        reply[14..18].copy_from_slice(&b[24..28]);
         self.output.push_back(ethernet(mac, 0x0806, &reply));
     }
 
@@ -395,7 +469,7 @@ impl UserNetwork {
         }
         if packet.flags & (SYN | ACK) != SYN
             || self.connections.len() >= MAX_CONNECTIONS
-            || self.workers >= MAX_WORKERS
+            || (packet.key.ip != SHARE_IP && self.workers >= MAX_WORKERS)
         {
             self.output.push_back(reset_reply(mac, &packet));
             return;
@@ -405,6 +479,22 @@ impl UserNetwork {
         conn.recv_next = packet.seq.wrapping_add(1);
         conn.window = packet.window;
         conn.mss = packet.mss;
+        // This address is private to the VM, including when sharing is off.
+        if packet.key.ip == SHARE_IP {
+            #[cfg(not(target_os = "horizon"))]
+            if let Some(share) = &self.share
+                && matches!(packet.key.port, 139 | 445)
+                && self.connections.iter().filter(|c| c.smb.is_some()).count() < 8
+            {
+                conn.smb = Some(Box::new(smb::Session::new(share.clone(), packet.key.port)));
+                conn.phase = Phase::SynReceived;
+                conn.send(SYN | ACK, Vec::new(), Instant::now(), &mut self.output);
+                self.connections.push(conn);
+                return;
+            }
+            self.output.push_back(reset_reply(mac, &packet));
+            return;
+        }
         let ip = if packet.key.ip == GATEWAY {
             Ipv4Addr::LOCALHOST
         } else {
@@ -432,7 +522,7 @@ impl UserNetwork {
     }
 
     fn poll_host(&mut self, now: Instant) -> io::Result<()> {
-        while self.output.len() < MAX_QUEUED - 2 {
+        while self.output.len() < OUTPUT_LIMIT {
             let Ok(result) = self.rx.try_recv() else {
                 break;
             };
@@ -469,20 +559,20 @@ impl UserNetwork {
             return Ok(());
         }
         self.last_poll = Some(now);
-        if self.output.len() >= MAX_QUEUED - 2 {
+        if self.output.len() >= OUTPUT_LIMIT {
             return Ok(());
         }
         let ready = readiness(&self.listeners, &self.connections)?;
         let nlisteners = self.listeners.len();
         for (i, conn) in self.connections.iter_mut().enumerate() {
-            if self.output.len() >= MAX_QUEUED - 2 {
+            if self.output.len() >= OUTPUT_LIMIT {
                 break;
             }
             conn.poll(ready[nlisteners + i], now, &mut self.output);
         }
         self.connections.retain(|c| !c.closed);
         for i in 0..nlisteners {
-            if self.output.len() >= MAX_QUEUED - 2 || self.connections.len() >= MAX_CONNECTIONS {
+            if self.output.len() >= OUTPUT_LIMIT || self.connections.len() >= MAX_CONNECTIONS {
                 break;
             }
             if ready[i] & READABLE == 0 {
@@ -618,6 +708,8 @@ impl Sent {
 }
 
 struct Connection {
+    #[cfg(not(target_os = "horizon"))]
+    smb: Option<Box<smb::Session>>,
     id: u64,
     key: Tuple,
     mac: [u8; 6],
@@ -638,6 +730,8 @@ struct Connection {
 impl Connection {
     fn new(id: u64, key: Tuple, mac: [u8; 6], seq: u32, phase: Phase) -> Self {
         Self {
+            #[cfg(not(target_os = "horizon"))]
+            smb: None,
             id,
             key,
             mac,
@@ -676,26 +770,65 @@ impl Connection {
         ));
     }
 
+    fn send_room(&self) -> usize {
+        if self.host_fin {
+            return 0;
+        }
+        let retained = self.sent.as_ref().map_or(0, |s| s.data.len());
+        (self.mss * FLIGHT)
+            .min(usize::from(self.window))
+            .saturating_sub(retained)
+    }
+
     fn send(&mut self, flags: u8, data: Vec<u8>, now: Instant, out: &mut VecDeque<Vec<u8>>) {
-        debug_assert!(self.sent.is_none());
-        let sent = Sent {
-            seq: self.send_next,
-            flags,
-            data,
-            at: now,
-            retries: 0,
+        let start = if let Some(sent) = &mut self.sent {
+            debug_assert_eq!(sent.flags, ACK | PSH);
+            debug_assert_eq!(flags, ACK | PSH);
+            let start = sent.data.len();
+            self.send_next = self.send_next.wrapping_add(data.len() as u32);
+            sent.data.extend(data);
+            start
+        } else {
+            let sent = Sent {
+                seq: self.send_next,
+                flags,
+                data,
+                at: now,
+                retries: 0,
+            };
+            self.send_next = self.send_next.wrapping_add(sent.len());
+            self.sent = Some(sent);
+            0
         };
-        out.push_back(tcp(
-            self.mac,
-            self.key,
-            sent.seq,
-            self.recv_next,
-            flags,
-            self.receive_window(),
-            &sent.data,
-        ));
-        self.send_next = self.send_next.wrapping_add(sent.len());
-        self.sent = Some(sent);
+        self.emit(start, out);
+    }
+
+    // Retain a contiguous byte range for cumulative and partial ACKs. A
+    // retransmit starts at the first unacknowledged byte, including a
+    // single-byte probe when the peer closes its window.
+    fn emit(&self, mut start: usize, out: &mut VecDeque<Vec<u8>>) {
+        let sent = self.sent.as_ref().unwrap();
+        let len = sent.data.len().min(usize::from(self.window).max(1));
+        loop {
+            let end = (start + self.mss).min(len);
+            out.push_back(tcp(
+                self.mac,
+                self.key,
+                sent.seq.wrapping_add(start as u32),
+                self.recv_next,
+                if end == sent.data.len() {
+                    sent.flags
+                } else {
+                    sent.flags & !PSH
+                },
+                self.receive_window(),
+                &sent.data[start..end],
+            ));
+            if end == len {
+                break;
+            }
+            start = end;
+        }
     }
 
     fn reset(&mut self, out: &mut VecDeque<Vec<u8>>) {
@@ -777,21 +910,54 @@ impl Connection {
             }
             return;
         }
+        let mut unblocked = p.window > self.window;
         if let Some(sent) = &mut self.sent {
             let consumed = p.ack.wrapping_sub(sent.seq);
             if consumed <= sent.len() && consumed != 0 {
+                unblocked = true;
                 if consumed == sent.len() {
                     self.sent = None;
                 } else {
                     sent.data.drain(..consumed as usize);
                     sent.seq = p.ack;
                     sent.at = Instant::now();
+                    sent.retries = 0;
                 }
             }
         }
         self.window = p.window;
         self.phase = Phase::Established;
         let data = &p.data[skip..];
+        #[cfg(not(target_os = "horizon"))]
+        let room = self.send_room();
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(smb) = &mut self.smb {
+            // Consume in-order bytes exactly once. Drain the next reply segment
+            // on the guest ACK, independent of the host socket poll interval.
+            if !self.guest_fin {
+                if !smb.receive(data) {
+                    self.reset(out);
+                    return;
+                }
+                self.recv_next = self.recv_next.wrapping_add(data.len() as u32);
+                if p.flags & FIN != 0 {
+                    self.guest_fin = true;
+                    self.recv_next = self.recv_next.wrapping_add(1);
+                }
+            }
+            if room > 0 && smb.has_reply() {
+                let bytes = smb.take(room);
+                self.send(ACK | PSH, bytes, Instant::now(), out);
+            } else if self.guest_fin && self.sent.is_none() && !self.host_fin && !smb.has_reply() {
+                self.host_fin = true;
+                self.send(FIN | ACK, Vec::new(), Instant::now(), out);
+            } else if !p.data.is_empty() || p.flags & FIN != 0 {
+                self.ack(out);
+            }
+            self.finish();
+            return;
+        }
+        let mut ready = 0;
         if self.guest_fin || !self.to_host.is_empty() {
             if !p.data.is_empty() || p.flags & FIN != 0 {
                 self.ack(out);
@@ -799,11 +965,22 @@ impl Connection {
         } else {
             self.to_host.extend_from_slice(data);
             self.fin_pending |= p.flags & FIN != 0;
-            if skip != 0 && data.is_empty() && !self.fin_pending {
+            if !data.is_empty() || self.fin_pending {
+                ready |= WRITABLE;
+            } else if skip != 0 {
                 self.ack(out);
             }
         }
-        self.finish();
+        // A guest packet can unblock socket I/O between periodic polls.
+        // Try once on the nonblocking stream. WouldBlock resumes at poll_host.
+        if unblocked && self.send_room() != 0 {
+            ready |= READABLE;
+        }
+        if ready != 0 {
+            self.poll(ready, Instant::now(), out);
+        } else {
+            self.finish();
+        }
     }
 
     fn finish(&mut self) {
@@ -817,7 +994,20 @@ impl Connection {
             self.reset(out);
             return;
         }
-        if self.phase == Phase::Established {
+        // Retry or send fresh data, never two windows in one dispatch.
+        if let Some(sent) = &mut self.sent
+            && now.saturating_duration_since(sent.at) >= RETRANSMIT
+        {
+            if sent.retries >= 30 {
+                self.reset(out);
+                return;
+            }
+            sent.retries += 1;
+            sent.at = now;
+            self.emit(0, out);
+            return;
+        }
+        if self.phase == Phase::Established && self.socket.is_some() {
             if ready & WRITABLE != 0 {
                 let socket = self.socket.as_mut().unwrap();
                 if !self.to_host.is_empty() {
@@ -861,19 +1051,21 @@ impl Connection {
                     self.ack(out);
                 }
             }
-            if ready & (READABLE | HANGUP) != 0
-                && self.sent.is_none()
-                && self.window != 0
-                && !self.host_fin
-            {
-                let mut bytes = [0; MSS];
-                let len = self.mss.min(usize::from(self.window));
-                match self.socket.as_mut().unwrap().read(&mut bytes[..len]) {
+            let len = self.send_room();
+            if ready & (READABLE | HANGUP) != 0 && len != 0 {
+                let mut bytes = vec![0; len];
+                match self.socket.as_mut().unwrap().read(&mut bytes) {
+                    // Keep FIN separate from retained data. The final ACK
+                    // retries this read once all preceding bytes are delivered.
+                    Ok(0) if self.sent.is_some() => {}
                     Ok(0) => {
                         self.host_fin = true;
                         self.send(FIN | ACK, Vec::new(), now, out);
                     }
-                    Ok(n) => self.send(ACK | 8, bytes[..n].to_vec(), now, out),
+                    Ok(n) => {
+                        bytes.truncate(n);
+                        self.send(ACK | PSH, bytes, now, out)
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -884,32 +1076,6 @@ impl Connection {
                         return;
                     }
                 }
-            }
-        }
-        if let Some(sent) = &mut self.sent {
-            if now.saturating_duration_since(sent.at) >= RETRANSMIT {
-                if sent.retries >= 30 {
-                    self.reset(out);
-                    return;
-                }
-                sent.retries += 1;
-                sent.at = now;
-                let len = sent.data.len().min(usize::from(self.window).max(1));
-                // A zero-window probe uses one retained byte, never new data.
-                let frame = tcp(
-                    self.mac,
-                    self.key,
-                    sent.seq,
-                    self.recv_next,
-                    sent.flags,
-                    if self.to_host.is_empty() && !self.guest_fin {
-                        MSS as u16
-                    } else {
-                        0
-                    },
-                    &sent.data[..len],
-                );
-                out.push_back(frame);
             }
         }
         self.finish();
@@ -930,7 +1096,7 @@ fn readiness(listeners: &[(TcpListener, u16)], connections: &[Connection]) -> io
     for c in connections {
         let mut events = 0;
         if c.phase == Phase::Established {
-            if c.sent.is_none() && c.window != 0 && !c.host_fin {
+            if c.send_room() > 0 {
                 events |= READABLE;
             }
             if !c.to_host.is_empty() || c.fin_pending {

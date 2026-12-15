@@ -107,10 +107,9 @@ pub fn run(
             if let Some(status) = report.stop {
                 match status {
                     GuestStepStatus::Halted => {
-                        let wait = machine.halted_wait_duration();
-                        std::thread::sleep(
-                            network.as_ref().map_or(wait, |net| net.limit_wait(wait)),
-                        );
+                        if let Some(wait) = r86::network::halted_wait(machine, network.as_ref()) {
+                            std::thread::sleep(wait);
+                        }
                     }
                     _ => {
                         print_machine_stop(machine, &status);

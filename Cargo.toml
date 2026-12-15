@@ -8,7 +8,7 @@ autobins = false
 
 [features]
 default = ["host", "jit"]
-host = ["machine", "dep:flate2", "dep:toml", "dep:libc", "dep:fatfs", "dep:chrono", "dep:windows"]
+host = ["machine", "dep:flate2", "dep:toml", "dep:libc", "dep:fatfs", "dep:chrono", "dep:windows", "dep:cap-std"]
 machine = ["dep:font8x8"]
 # Experiment with deterministic device ticks per CPU step.
 clock-rate = ["machine"]
@@ -85,6 +85,10 @@ windows = { version = "0.62", optional = true, features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
+
+# Resolve guest SMB paths relative to an open directory handle.
+[target.'cfg(not(target_os = "horizon"))'.dependencies]
+cap-std = { version = "3.4.6", optional = true }
 
 [target.'cfg(target_os = "none")'.dependencies]
 hashbrown = { version = "0.17.1", default-features = false, optional = true }

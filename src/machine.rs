@@ -839,6 +839,11 @@ impl Machine {
         self.bus.sync_pci_irq();
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn set_shared_folder_available(&mut self, enabled: bool) {
+        self.bus.magic.shared_folder = enabled && self.bus.net.is_some();
+    }
+
     /// Opt in before boot: PIIX3 UHCI and one full-speed HID absolute tablet.
     pub fn attach_usb_tablet(&mut self) {
         self.bus.usb = Some(Uhci::default());
@@ -877,6 +882,11 @@ impl Machine {
         let accepted = self.bus.net.as_mut().is_some_and(|nic| nic.receive(frame));
         self.bus.sync_pci_irq();
         accepted
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn network_transmit_pending(&self) -> bool {
+        self.bus.net.as_ref().is_some_and(Ne2000::transmit_pending)
     }
 
     pub fn take_network_transmit(&mut self) -> Option<Vec<u8>> {
@@ -2636,6 +2646,7 @@ impl HostBus {
         fresh.magic.utc_seconds = self.magic.utc_seconds;
         fresh.magic.utc_offset = self.magic.utc_offset;
         fresh.magic.recommended_display_mode = self.magic.recommended_display_mode;
+        fresh.magic.shared_folder = self.magic.shared_folder;
         fresh.rtc_epoch_seconds = self.rtc_epoch_seconds;
         fresh.rtc_epoch_tick = self.rtc_epoch_tick;
         fresh.rtc_frozen = self.rtc_frozen;
@@ -16528,6 +16539,22 @@ mod network_board_tests {
         bus.io_write_u32(0xcf8, addr).unwrap();
         bus.io_read_u32(0xcfc).unwrap()
     }
+    #[cfg(feature = "host")]
+    #[test]
+    fn pending_network_transmit_prevents_a_host_sleep() {
+        use crate::network::{UserNetwork, halted_wait};
+        let mut m = Machine::new(0x10000);
+        let net = UserNetwork::attach(&mut m, &[], None).unwrap();
+        assert!(halted_wait(&m, Some(&net)).is_some());
+        let nic = m.bus.net.as_mut().unwrap();
+        nic.write(4, 1, 0x40);
+        nic.write(5, 1, 60);
+        nic.write(0, 1, 0x26);
+        assert!(halted_wait(&m, Some(&net)).is_none());
+        assert!(m.take_network_transmit().is_some());
+        assert!(halted_wait(&m, Some(&net)).is_some());
+    }
+
     #[test]
     fn network_pci_bar_decode_and_level_irq() {
         let mut machine = Machine::new_firmware(2 << 20, FirmwareDisplay::Serial).unwrap();

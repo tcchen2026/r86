@@ -71,6 +71,11 @@ impl Ne2000 {
         self.isr & self.imr & 0x7f != 0
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn transmit_pending(&self) -> bool {
+        self.tx.is_some()
+    }
+
     pub fn take_transmit(&mut self) -> Option<Vec<u8>> {
         let frame = self.tx.take()?;
         self.command &= !4;

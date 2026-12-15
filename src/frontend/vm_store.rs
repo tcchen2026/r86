@@ -47,6 +47,8 @@ pub struct Vm {
     pub volume: u8,
     /// User-mode NAT networking (DHCP, DNS, outbound TCP).
     pub network: bool,
+    /// Export only this VM's Share directory, and only with networking on.
+    pub shared_folder: bool,
     pub notes: String,
 }
 
@@ -189,8 +191,32 @@ impl Vm {
             refresh_hz: 0,
             volume: 100,
             network: true,
+            shared_folder: false,
             notes: String::new(),
         }
+    }
+
+    pub fn attach_network(
+        &self,
+        machine: &mut Machine,
+    ) -> Result<Option<r86::network::UserNetwork>, String> {
+        if !self.network {
+            return Ok(None);
+        }
+        let directory = if self.shared_folder && !cfg!(target_os = "horizon") {
+            let path = self.directory.join("Share");
+            if let Err(err) = fs::create_dir(&path)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("Cannot create {}: {err}", path.display()));
+            }
+            Some(path)
+        } else {
+            None
+        };
+        r86::network::UserNetwork::attach(machine, &[], directory.as_deref())
+            .map(Some)
+            .map_err(|e| format!("network: {e}"))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -327,6 +353,10 @@ impl Vm {
                 None => true,
                 Some(value) => value.as_bool().ok_or("Invalid network setting")?,
             },
+            shared_folder: match table.get("shared-folder") {
+                None => false,
+                Some(value) => value.as_bool().ok_or("Invalid shared-folder setting")?,
+            },
             notes: text("notes")?,
             directory,
         };
@@ -374,6 +404,9 @@ impl Vm {
         }
         table.insert("cdrom".into(), Value::Boolean(self.cdrom));
         table.insert("network".into(), Value::Boolean(self.network));
+        if self.shared_folder {
+            table.insert("shared-folder".into(), Value::Boolean(true));
+        }
         table.insert("usb-tablet".into(), Value::Boolean(self.usb_tablet));
         for (key, path) in [
             ("disk", Some(&self.disk)),
@@ -660,6 +693,8 @@ mod tests {
         vm.scale = "integer".into();
         vm.volume = 25;
         vm.network = false;
+        assert!(!vm.shared_folder);
+        vm.shared_folder = true;
         vm.usb_tablet = true;
         vm.create_blank().unwrap();
         let original = fs::read(&vm.disk).unwrap();
@@ -673,6 +708,8 @@ mod tests {
         assert_eq!(reopened.scale, "integer");
         assert_eq!((reopened.volume, reopened.network), (25, false));
         assert!(reopened.usb_tablet);
+        assert!(reopened.shared_folder);
+        assert!(!vm.directory.join("Share").exists());
         assert!(reopened.iso.is_none());
         assert!(!reopened.frozen);
         let lock = lock_vm(&vm.directory).unwrap();

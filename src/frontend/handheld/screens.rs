@@ -373,6 +373,8 @@ enum Field {
     Scale,
     Sound,
     Network,
+    #[cfg(not(target_os = "horizon"))]
+    SharedFolder,
 }
 
 struct Settings {
@@ -382,7 +384,7 @@ struct Settings {
 }
 
 impl Settings {
-    const FIELDS: [Field; 7] = [
+    const FIELDS: &[Field] = &[
         Field::Os,
         Field::Memory,
         Field::Cd,
@@ -390,6 +392,8 @@ impl Settings {
         Field::Scale,
         Field::Sound,
         Field::Network,
+        #[cfg(not(target_os = "horizon"))]
+        Field::SharedFolder,
     ];
 
     fn new(vm: Vm) -> Self {
@@ -426,6 +430,14 @@ impl Settings {
             }),
             Item::new("Sound").detail(volume_label(vm.volume)),
             Item::new("Network").detail(if vm.network { "on" } else { "off" }),
+            #[cfg(not(target_os = "horizon"))]
+            Item::new("Share folder").detail(if !vm.network {
+                "Network off"
+            } else if vm.shared_folder {
+                "Z: read/write"
+            } else {
+                "off"
+            }),
         ];
         let selected = self.menu.selected;
         self.menu = Menu::new(items).select(selected);
@@ -497,6 +509,14 @@ impl View for Settings {
             }
             Field::Network => {
                 self.vm.network = !self.vm.network;
+                self.save()
+            }
+            #[cfg(not(target_os = "horizon"))]
+            Field::SharedFolder => {
+                if !self.vm.network {
+                    return message("Share folder", "Turn on Network first.");
+                }
+                self.vm.shared_folder = !self.vm.shared_folder;
                 self.save()
             }
         }

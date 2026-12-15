@@ -11,7 +11,7 @@
 //! Commands:
 //! - 0, version: EAX=protocol version (1), EBX=capabilities (bit 0: time,
 //!   bit 1: pointer, bit 2: host requests and guest reports, bit 3: recommended
-//!   display mode).
+//!   display mode, bit 4: the VM has a network and a shared folder).
 //! - 1, time: EDX:EAX=unsigned UTC seconds since 1970-01-01, EBX=signed
 //!   seconds east of UTC. The host epoch and offset are captured once when
 //!   realtime mode starts; elapsed time uses the already sampled machine
@@ -188,6 +188,7 @@ pub struct DisplayResult {
 
 #[derive(Debug)]
 pub(super) struct State {
+    pub shared_folder: bool,
     pub utc_seconds: u64,
     pub utc_offset: i32,
     pub pointer: Pointer,
@@ -202,6 +203,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            shared_folder: false,
             utc_seconds: 1_767_225_600,
             utc_offset: 0,
             pointer: Pointer::default(),
@@ -225,7 +227,7 @@ impl State {
         match command {
             0 => {
                 cpu.set_reg(Reg32::Eax, 1);
-                cpu.set_reg(Reg32::Ebx, 15);
+                cpu.set_reg(Reg32::Ebx, 15 | (u32::from(self.shared_folder) << 4));
             }
             1 => {
                 let seconds = self.utc_seconds.saturating_add(ticks / TICKS_PER_SECOND);
@@ -468,6 +470,19 @@ mod tests {
         }
         state.call(&mut cpu, now);
         [Reg32::Eax, Reg32::Ebx, Reg32::Ecx, Reg32::Edx, Reg32::Edi].map(|reg| cpu.reg(reg))
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn magic_shared_folder_requires_network_and_survives_reset() {
+        let mut m = Machine::new(0x10000);
+        m.set_shared_folder_available(true);
+        assert_eq!(call(&mut m.bus.magic, 0, 0, 0, 0, 0)[1], 15);
+        m.attach_network();
+        assert_eq!(call(&mut m.bus.magic, 0, 0, 0, 0, 0)[1], 15);
+        m.set_shared_folder_available(true);
+        m.bus.reset(0);
+        assert_eq!(call(&mut m.bus.magic, 0, 0, 0, 0, 0)[1], 31);
     }
 
     #[test]

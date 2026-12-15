@@ -271,8 +271,8 @@ fn run_machine_output(
         machine.attach_usb_tablet();
     }
     let mut network = if args.net {
-        let net = UserNetwork::new(&args.net_forward).map_err(|e| format!("network: {e}"))?;
-        machine.attach_network();
+        let net = UserNetwork::attach(machine, &args.net_forward, args.share_dir.as_deref())
+            .map_err(|e| format!("network: {e}"))?;
         Some(net)
     } else {
         None
@@ -379,10 +379,9 @@ fn run_machine_output(
             if !matches!(status, GuestStepStatus::Continue) {
                 if matches!(status, GuestStepStatus::Halted) {
                     if machine.uses_realtime_clock() {
-                        let wait = machine.halted_wait_duration();
-                        std::thread::sleep(
-                            network.as_ref().map_or(wait, |net| net.limit_wait(wait)),
-                        );
+                        if let Some(wait) = r86::network::halted_wait(machine, network.as_ref()) {
+                            std::thread::sleep(wait);
+                        }
                         continue;
                     }
                     // An external input can wake a halted CPU before the next
@@ -867,6 +866,7 @@ struct Args {
     net: bool,
     usb_tablet: bool,
     net_forward: Vec<PortForward>,
+    share_dir: Option<PathBuf>,
     audio_wav: Option<String>,
     do_not_exit_when_poweroff: bool,
     create_vhd: Option<String>,
@@ -936,6 +936,7 @@ impl Args {
         let mut net = false;
         let mut usb_tablet = false;
         let mut net_forward = Vec::new();
+        let mut share_dir = None;
         let mut audio_wav = None;
         let mut do_not_exit_when_poweroff = false;
         let mut create_vhd = None;
@@ -1044,6 +1045,9 @@ impl Args {
                 }
                 "--net-forward" => {
                     net_forward.push(take_value(&mut args, "--net-forward")?.parse()?)
+                }
+                "--share-dir" => {
+                    share_dir = Some(PathBuf::from(take_value(&mut args, "--share-dir")?))
                 }
                 "--do-not-exit-when-poweroff" => do_not_exit_when_poweroff = true,
                 "--create-vhd" => create_vhd = Some(take_value(&mut args, "--create-vhd")?),
@@ -1299,6 +1303,9 @@ impl Args {
         if !net && !net_forward.is_empty() {
             return Err("--net-forward requires --net user".into());
         }
+        if !net && share_dir.is_some() {
+            return Err("--share-dir requires --net user".into());
+        }
         if net && replay.is_some() {
             return Err("live networking cannot be combined with input replay".into());
         }
@@ -1306,6 +1313,7 @@ impl Args {
             net,
             usb_tablet,
             net_forward,
+            share_dir,
             audio_wav,
             iso,
             tools_iso,
@@ -1402,7 +1410,7 @@ fn bootsync_script() -> Vec<u8> {
 }
 
 fn usage() -> String {
-    "usage: cargo run --bin r86-run -- [--config FILE.toml] [--cpu-engine auto|jit|interpreter|interp] [--no-jit] [--clock realtime|deterministic] [--clock-ticks-per-step N [--clock-rate-from-step STEP]] [--iso FILE|--no-cdrom] [--tools-iso FILE] [--boot-linux-kernel FILE --boot-linux-initrd FILE] [--boot-order disk|cdrom] [--bootsector FILE] [--bios FILE] [--vga-bios FILE|--no-vga-bios] [--hdd IMAGE] [--hdd-writable|--hdd-frozen] [--audio-wav PATH] [--usb-tablet] [--net none|user] [--net-forward tcp:HOSTPORT:GUESTPORT] [--do-not-exit-when-poweroff] [--firmware-display serial|vga] [--mem-mib 128] [--steps N] [--measure-from-step N] [--cmdline TEXT] [--host-decompress-kernel] [--guest-decompress-initrd] [--initrd-file HOST:GUEST[:MODE]] [--initrd-tree HOST[:GUEST]] [--bootlocal-command TEXT] [--serial-input TEXT] [--serial-input-file PATH] [--serial-input-after TEXT] [--serial-command TEXT] [--expect-serial TEXT] [--dump-initrd PATH] [--dump-prepared-iso PATH] [--ws-listen ADDR] [--ws-slice-steps N] [--ws-record PATH] [--term|--sdl2] [--sdl2-slice-steps N] [--sdl2-scale N] [--refresh-hz 0|10|20|30|60] [--sdl2-grab-mouse] [--replay PATH] [--minimal-ring] [--debug-ring] [--perf-counters] [--print-frame-hash] [--expect-frame-hash HEX]\n       r86-run --create-vhd disk.vhd --size-mib 8192\n\nBoot: BIOS by default, with an empty CD-ROM drive and no hard disk.\nBIOS defaults: bios.bin and vgabios-stdvga.bin beside the executable.\nLinux boot: supply both --boot-linux-kernel and --boot-linux-initrd as external files.\n--iso inserts a CD-ROM image; --no-cdrom removes the drive.\n--tools-iso selects the web console tools disc; defaults to r86_tools.iso beside the executable, optional at startup.\nCPU: auto selects JIT whenever available; interpreter or interp forces interpretation.\n--no-jit forces the interpreter, overriding --cpu-engine.\nClock: realtime by default; deterministic uses instruction ticks for tests/replay.\n--replay FILE accepts recorded WebSocket JSON lines or STEP SET2_HEX_BYTES lines; # comments and STEP !shot NAME markers are ignored. Inputs are delivered at exact committed steps, including the final step; requires a deterministic batch run.\n--measure-from-step N reports cumulative JIT counters at N and wall/user/sys time for N..--steps (CPU time on Unix). Requires a deterministic batch run.\nHDD images: dynamic VHD or raw; --hdd-writable persists guest writes.\n--hdd-frozen requires --hdd and a read-only base; writes stay in memory across guest reboots, then are discarded on process exit. No cap beyond disk capacity; incompatible with --hdd-writable.\nUSB tablet: off by default. --usb-tablet adds PIIX3 UHCI and an absolute HID pointer.\nNetwork: off by default. --net user supplies IPv4 TCP, DHCP and DNS A; forwards bind 127.0.0.1.\nBoot splash: BIOS boots in the web console or SDL2 with the realtime clock show r86's logo for 3 s (ESC: boot menu).\nPower-off: flush disks and exit by default; --do-not-exit-when-poweroff keeps the process alive. --ws-listen always stays up.\nPrecedence: built-in defaults < TOML < CLI (regardless of --config position).\nValue options accept --name=value; flags accept --flag=true or --flag=false.\nTOML keys match long option names without --; relative paths use the working directory.\nRepeated CLI inputs replace the corresponding TOML list. See design/CONFIGURATION.md.".to_string()
+    "usage: cargo run --bin r86-run -- [--config FILE.toml] [--cpu-engine auto|jit|interpreter|interp] [--no-jit] [--clock realtime|deterministic] [--clock-ticks-per-step N [--clock-rate-from-step STEP]] [--iso FILE|--no-cdrom] [--tools-iso FILE] [--boot-linux-kernel FILE --boot-linux-initrd FILE] [--boot-order disk|cdrom] [--bootsector FILE] [--bios FILE] [--vga-bios FILE|--no-vga-bios] [--hdd IMAGE] [--hdd-writable|--hdd-frozen] [--audio-wav PATH] [--usb-tablet] [--net none|user] [--share-dir DIR] [--net-forward tcp:HOSTPORT:GUESTPORT] [--do-not-exit-when-poweroff] [--firmware-display serial|vga] [--mem-mib 128] [--steps N] [--measure-from-step N] [--cmdline TEXT] [--host-decompress-kernel] [--guest-decompress-initrd] [--initrd-file HOST:GUEST[:MODE]] [--initrd-tree HOST[:GUEST]] [--bootlocal-command TEXT] [--serial-input TEXT] [--serial-input-file PATH] [--serial-input-after TEXT] [--serial-command TEXT] [--expect-serial TEXT] [--dump-initrd PATH] [--dump-prepared-iso PATH] [--ws-listen ADDR] [--ws-slice-steps N] [--ws-record PATH] [--term|--sdl2] [--sdl2-slice-steps N] [--sdl2-scale N] [--refresh-hz 0|10|20|30|60] [--sdl2-grab-mouse] [--replay PATH] [--minimal-ring] [--debug-ring] [--perf-counters] [--print-frame-hash] [--expect-frame-hash HEX]\n       r86-run --create-vhd disk.vhd --size-mib 8192\n\nBoot: BIOS by default, with an empty CD-ROM drive and no hard disk.\nBIOS defaults: bios.bin and vgabios-stdvga.bin beside the executable.\nLinux boot: supply both --boot-linux-kernel and --boot-linux-initrd as external files.\n--iso inserts a CD-ROM image; --no-cdrom removes the drive.\n--tools-iso selects the web console tools disc; defaults to r86_tools.iso beside the executable, optional at startup.\nCPU: auto selects JIT whenever available; interpreter or interp forces interpretation.\n--no-jit forces the interpreter, overriding --cpu-engine.\nClock: realtime by default; deterministic uses instruction ticks for tests/replay.\n--replay FILE accepts recorded WebSocket JSON lines or STEP SET2_HEX_BYTES lines; # comments and STEP !shot NAME markers are ignored. Inputs are delivered at exact committed steps, including the final step; requires a deterministic batch run.\n--measure-from-step N reports cumulative JIT counters at N and wall/user/sys time for N..--steps (CPU time on Unix). Requires a deterministic batch run.\nHDD images: dynamic VHD or raw; --hdd-writable persists guest writes.\n--hdd-frozen requires --hdd and a read-only base; writes stay in memory across guest reboots, then are discarded on process exit. No cap beyond disk capacity; incompatible with --hdd-writable.\nUSB tablet: off by default. --usb-tablet adds PIIX3 UHCI and an absolute HID pointer.\nNetwork: off by default. --net user supplies IPv4 TCP, DHCP and DNS A; forwards bind 127.0.0.1. --share-dir DIR gives this VM read/write SMB1 access to DIR at 10.0.2.4.\nBoot splash: BIOS boots in the web console or SDL2 with the realtime clock show r86's logo for 3 s (ESC: boot menu).\nPower-off: flush disks and exit by default; --do-not-exit-when-poweroff keeps the process alive. --ws-listen always stays up.\nPrecedence: built-in defaults < TOML < CLI (regardless of --config position).\nValue options accept --name=value; flags accept --flag=true or --flag=false.\nTOML keys match long option names without --; relative paths use the working directory.\nRepeated CLI inputs replace the corresponding TOML list. See design/CONFIGURATION.md.".to_string()
 }
 
 #[cfg(test)]
@@ -1586,6 +1594,17 @@ mod tests {
             TestConfig::new("net = 'user'\nnet-forward = ['tcp:8080:80', 'tcp:2222:22']\n");
         let args = config.parse(&[]).unwrap();
         assert!(args.net);
+        assert!(args.share_dir.is_none());
+        let share = TestConfig::new("net = 'user'\nshare-dir = 'Shared Files'\n");
+        assert_eq!(
+            share.parse(&[]).unwrap().share_dir,
+            Some(PathBuf::from("Shared Files"))
+        );
+        assert_eq!(
+            share.parse(&["--share-dir=other"]).unwrap().share_dir,
+            Some(PathBuf::from("other"))
+        );
+        assert!(share.parse(&["--net=none"]).is_err());
         assert_eq!(
             args.net_forward,
             vec![

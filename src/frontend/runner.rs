@@ -162,12 +162,7 @@ impl Running {
                     set_core_qos()?;
                     let mut machine = config.machine(&firmware, "vgabios-stdvga.bin")?;
                     vm_control::prepare(&mut machine, recommended_mode);
-                    let network = if vm.network {
-                        machine.attach_network();
-                        Some(UserNetwork::new(&[]).map_err(|e| format!("network: {e}"))?)
-                    } else {
-                        None
-                    };
+                    let network = vm.attach_network(&mut machine)?;
                     if vm.volume > 0 {
                         machine.enable_audio();
                     }
@@ -495,8 +490,11 @@ impl Core {
             }
             match report.stop {
                 Some(GuestStepStatus::Halted) => {
-                    let wait = self.machine.halted_wait_duration();
-                    let wait = self.network.as_ref().map_or(wait, |n| n.limit_wait(wait));
+                    let Some(wait) =
+                        r86::network::halted_wait(&self.machine, self.network.as_ref())
+                    else {
+                        continue;
+                    };
                     let wait = self.remote_wait(wait);
                     let input = lock(&self.shared.input);
                     if input.commands.is_empty() && !input.stop {

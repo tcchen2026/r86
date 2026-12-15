@@ -16,6 +16,7 @@ struct EditMachineSheet: View {
     @State private var iso: String?
     @State private var newISO: URL?
     @State private var network: Bool
+    @State private var sharedFolder: Bool
     @State private var volume: Int
     @State private var notes: String
     @State private var importing = false
@@ -28,6 +29,7 @@ struct EditMachineSheet: View {
         _bootFromCD = State(initialValue: machine.bootOrder == "cdrom")
         _iso = State(initialValue: machine.iso)
         _network = State(initialValue: machine.network)
+        _sharedFolder = State(initialValue: machine.sharedFolder)
         _volume = State(initialValue: machine.volume)
         _notes = State(initialValue: machine.notes)
     }
@@ -101,6 +103,8 @@ struct EditMachineSheet: View {
 
                 Section("Devices") {
                     Toggle("User-mode network (NAT)", isOn: $network)
+                    Toggle("Map this VM’s Share folder as Z: (read/write)", isOn: $sharedFolder)
+                        .disabled(!network)
                     VolumePicker(volume: $volume)
                 }
 
@@ -158,6 +162,7 @@ struct EditMachineSheet: View {
         let bootOrder = bootFromCD ? "cdrom" : "disk"
         if bootOrder != original.bootOrder { changes.append(("boot-order", bootOrder)) }
         if network != original.network { changes.append(("network", String(network))) }
+        if sharedFolder != original.sharedFolder { changes.append(("shared-folder", String(sharedFolder))) }
         if volume != original.volume { changes.append(("volume", String(volume))) }
         if notes != original.notes { changes.append(("notes", notes)) }
         return changes.isEmpty || library.save(original.id, changes)

@@ -106,7 +106,7 @@ fn vm_json(vm: &Vm) -> String {
         concat!(
             "{{\"directory\":{},\"name\":{},\"os\":{},\"memoryMiB\":{},\"disk\":{},",
             "\"diskMiB\":{},\"iso\":{},\"cdrom\":{},\"bootOrder\":{},\"scale\":{},",
-            "\"volume\":{},\"network\":{},\"notes\":{},\"engine\":{}}}"
+            "\"volume\":{},\"network\":{},\"sharedFolder\":{},\"notes\":{},\"engine\":{}}}"
         ),
         json(&vm.directory.to_string_lossy()),
         json(&vm.name),
@@ -120,6 +120,7 @@ fn vm_json(vm: &Vm) -> String {
         json(&vm.scale),
         vm.volume,
         vm.network,
+        vm.shared_folder,
         json(&vm.notes),
         json(&vm.engine),
     )
@@ -403,6 +404,7 @@ pub unsafe extern "C" fn r86_library_set(
                 "scale" => vm.scale = value,
                 "volume" => vm.volume = number()?.min(100) as u8,
                 "network" => vm.network = flag()?,
+                "shared-folder" => vm.shared_folder = flag()?,
                 "notes" => vm.notes = value,
                 "cpu-engine" => vm.engine = value,
                 _ => return Err(format!("Unknown setting {key}")),

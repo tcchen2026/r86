@@ -180,8 +180,9 @@ fn network_tcp_window_retransmit_and_half_close() {
     let listener = local_listener();
     let (key, mut ack, mut host) = connect(&mut net, &listener, u32::MAX - 2, 3);
     let mut seq = u32::MAX - 1;
-    net.transmit(&guest_tcp(key, seq, ack, ACK | 8, 3, b"hello"));
-    assert!(net.output.is_empty(), "data ACK waits for socket write");
+    net.transmit(&guest_tcp(key, seq, ack, ACK | PSH, 3, b"hello"));
+    // A writable stream can accept bytes in the same slice as guest TX.
+    assert_eq!(net.output.len(), 1);
     let f = next(&mut net);
     assert_eq!(tcp_part(&f).ack, 3);
     seq = 3;
@@ -292,4 +293,93 @@ fn network_tcp_refused_reset_and_forward() {
     let mut reply = [0; 2];
     host.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"OK");
+}
+
+#[cfg(not(target_os = "horizon"))]
+#[test]
+fn share_address_stays_private_and_replies_without_host_polling() {
+    let mut net = UserNetwork::new(&[]).unwrap();
+    let key = Tuple {
+        ip: SHARE_IP,
+        port: 139,
+        guest_port: 1250,
+    };
+    let syn = guest_tcp(key, 11, 0, SYN, 4096, &[]);
+    let mut nb = vec![0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 32, b'C', b'K'];
+    nb.extend([b'A'; 30]);
+    nb.extend([0, 0, 0x21, 0, 1]);
+    let status = guest_udp(GUEST, SHARE_IP, 137, 137, &nb);
+    net.transmit(&status);
+    assert!(net.output.is_empty());
+    net.transmit(&syn);
+    assert_ne!(tcp_part(&net.output.pop_front().unwrap()).flags & RST, 0);
+    assert_eq!(net.workers, 0);
+
+    let dir = std::env::temp_dir().join(format!("r86-share-address-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    net.share = Some(std::sync::Arc::new(smb::Share::open(&dir).unwrap()));
+    net.transmit(&status);
+    let reply = net.output.pop_front().unwrap();
+    validate(&reply);
+    assert_eq!(&reply[26..30], &SHARE_IP);
+    assert_eq!(&reply[42..44], &[0x12, 0x34]);
+    assert_eq!(&reply[99..102], b"R86");
+    net.transmit(&syn);
+    let reply = net.output.pop_front().unwrap();
+    validate(&reply);
+    let ack = tcp_part(&reply);
+    assert_eq!((ack.flags, ack.ack), (SYN | ACK, 12));
+    let mut request = vec![0x81, 0, 0, 68];
+    request.extend([0; 68]);
+    let start = guest_tcp(key, 12, ack.seq + 1, ACK, 4096, &request[..3]);
+    net.transmit(&start);
+    assert_eq!(tcp_part(&net.output.pop_front().unwrap()).ack, 15);
+    net.transmit(&start);
+    assert_eq!(tcp_part(&net.output.pop_front().unwrap()).ack, 15);
+    net.transmit(&guest_tcp(key, 15, ack.seq + 1, ACK, 4096, &request[3..]));
+    let reply = net.output.pop_front().unwrap();
+    validate(&reply);
+    assert_eq!(tcp_part(&reply).data, &[0x82, 0, 0, 0]);
+    assert!(net.listeners.is_empty());
+    assert_eq!(net.workers, 0);
+    drop(net);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn tcp_refills_a_partial_window_without_waiting_for_delayed_ack() {
+    let mut net = UserNetwork::new(&[]).unwrap();
+    let listener = local_listener();
+    net.sequence = u32::MAX - 64004;
+    let (key, ack, mut host) = connect(&mut net, &listener, 20, 11);
+    net.connections[0].mss = 4;
+    host.write_all(b"abcdefghijklmn").unwrap();
+    let first = next(&mut net);
+    let frame = tcp_part(&first);
+    assert_eq!((frame.seq, frame.data), (ack, &b"abcd"[..]));
+    // No guest ACK or OS poll between these segments.
+    for (i, bytes) in [(4, &b"efgh"[..]), (8, &b"ijk"[..])] {
+        let f = net.output.pop_front().unwrap();
+        validate(&f);
+        let frame = tcp_part(&f);
+        assert_eq!((frame.seq, frame.data), (ack.wrapping_add(i), bytes));
+    }
+    assert!(net.output.is_empty());
+    // Five bytes acknowledged, six outstanding. Only three fit the new window.
+    net.transmit(&guest_tcp(key, 21, ack.wrapping_add(5), ACK, 9, &[]));
+    let last = net.output.pop_front().unwrap();
+    validate(&last);
+    let frame = tcp_part(&last);
+    assert_eq!(frame.seq, ack.wrapping_add(11));
+    assert_eq!(frame.data, b"lmn");
+    assert!(net.output.is_empty());
+    // Retry the unacknowledged range starting in the middle of a segment.
+    net.poll_host(Instant::now() + RETRANSMIT).unwrap();
+    for (i, bytes) in [(5, &b"fghi"[..]), (9, &b"jklm"[..]), (13, &b"n"[..])] {
+        let f = net.output.pop_front().unwrap();
+        validate(&f);
+        let frame = tcp_part(&f);
+        assert_eq!((frame.seq, frame.data), (ack.wrapping_add(i), bytes));
+    }
+    assert!(net.output.is_empty());
 }

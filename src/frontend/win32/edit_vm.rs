@@ -27,6 +27,7 @@ const ID_BOOT: i32 = 45;
 const ID_NETWORK: i32 = 46;
 const ID_DISK: i32 = 47;
 const ID_ENGINE: i32 = 48;
+const ID_SHARE: i32 = 49;
 const ID_OK: i32 = IDOK.0;
 const ID_CANCEL: i32 = IDCANCEL.0;
 
@@ -129,20 +130,22 @@ impl EditVm {
             (r86::machine::DEFAULT_JIT && !self.vm.wants_jit()) as usize,
         );
         enable(engine, r86::machine::DEFAULT_JIT);
-        let check = if self.vm.network {
-            BST_CHECKED
-        } else {
-            BST_UNCHECKED
-        };
-        // SAFETY: a check box of this dialog.
-        unsafe {
-            SendMessageW(
-                self.item(ID_NETWORK),
-                BM_SETCHECK,
-                Some(WPARAM(check.0 as usize)),
-                None,
-            )
-        };
+        for (id, checked) in [
+            (ID_NETWORK, self.vm.network),
+            (ID_SHARE, self.vm.shared_folder),
+        ] {
+            let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
+            // SAFETY: a check box of this dialog.
+            unsafe {
+                SendMessageW(
+                    self.item(id),
+                    BM_SETCHECK,
+                    Some(WPARAM(state.0 as usize)),
+                    None,
+                )
+            };
+        }
+        enable(self.item(ID_SHARE), self.vm.network);
         set_text(
             self.item(ID_DISK),
             &format!("Hard disk: {}", self.vm.disk.display()),
@@ -177,6 +180,11 @@ impl EditVm {
         set_text(self.item(ID_CD), &text);
     }
 
+    fn checked(&self, id: i32) -> bool {
+        // SAFETY: a check box of this dialog.
+        unsafe { SendMessageW(self.item(id), BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
+    }
+
     fn handle(&mut self, msg: u32, w: WPARAM) -> bool {
         if msg != WM_COMMAND {
             return false;
@@ -192,6 +200,7 @@ impl EditVm {
                 let memory = self.memory[self.selection(ID_MEMORY).min(self.memory.len() - 1)];
                 self.fill_memory(memory);
             }
+            ID_NETWORK => enable(self.item(ID_SHARE), self.checked(ID_NETWORK)),
             ID_CHOOSE => {
                 let filter = [("CD images (*.iso)", "*.iso"), ("All files", "*.*")];
                 if let Some(path) = open_file(self.hwnd, "Choose a CD image", &filter) {
@@ -216,8 +225,8 @@ impl EditVm {
         } else {
             "disk"
         };
-        // SAFETY: a check box of this dialog.
-        let check = unsafe { SendMessageW(self.item(ID_NETWORK), BM_GETCHECK, None, None) }.0;
+        let network = self.checked(ID_NETWORK);
+        let shared_folder = self.checked(ID_SHARE);
         let jit = self.selection(ID_ENGINE) == 0;
         let vm = &mut self.vm;
         // Preserve auto and preferences copied from other hosts on unrelated edits.
@@ -231,7 +240,8 @@ impl EditVm {
             vm.cdrom = true;
         }
         vm.boot_order = boot.into();
-        vm.network = check == BST_CHECKED.0 as isize;
+        vm.network = network;
+        vm.shared_folder = shared_folder;
         match vm.save() {
             Ok(()) => {
                 self.saved = true;

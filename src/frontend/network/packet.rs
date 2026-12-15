@@ -1,11 +1,13 @@
 //! Ethernet/IPv4 wire boundaries. Slices below are checked before field reads.
 pub(super) type Ip = [u8; 4];
 pub(super) const GATEWAY: Ip = [10, 0, 2, 2];
+pub(super) const SHARE_IP: Ip = [10, 0, 2, 4];
 pub(super) const GUEST: Ip = [10, 0, 2, 15];
 pub(super) const ROUTER_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 2];
 pub(super) const FIN: u8 = 1;
 pub(super) const SYN: u8 = 2;
 pub(super) const RST: u8 = 4;
+pub(super) const PSH: u8 = 8;
 pub(super) const ACK: u8 = 16;
 pub(super) const MSS: usize = 1460;
 
@@ -71,15 +73,26 @@ pub(super) fn ipv4(mac: [u8; 6], src: Ip, dst: Ip, protocol: u8, payload: &[u8])
 }
 
 pub(super) fn udp(mac: [u8; 6], dst: Ip, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    udp_from(mac, GATEWAY, dst, sport, dport, payload)
+}
+
+pub(super) fn udp_from(
+    mac: [u8; 6],
+    src: Ip,
+    dst: Ip,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut udp = vec![0; 8 + payload.len()];
     put16(&mut udp, 0, sport);
     put16(&mut udp, 2, dport);
     let len = udp.len();
     put16(&mut udp, 4, len as u16);
     udp[8..].copy_from_slice(payload);
-    let sum = checksum(&udp, pseudo(GATEWAY, dst, 17, len));
+    let sum = checksum(&udp, pseudo(src, dst, 17, len));
     put16(&mut udp, 6, if sum == 0 { 0xffff } else { sum });
-    ipv4(mac, GATEWAY, dst, 17, &udp)
+    ipv4(mac, src, dst, 17, &udp)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

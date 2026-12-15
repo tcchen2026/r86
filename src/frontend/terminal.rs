@@ -208,10 +208,9 @@ pub fn run(
             if let Some(status) = report.stop {
                 match status {
                     GuestStepStatus::Halted => {
-                        let wait = machine.halted_wait_duration();
-                        std::thread::sleep(
-                            network.as_ref().map_or(wait, |net| net.limit_wait(wait)),
-                        );
+                        if let Some(wait) = r86::network::halted_wait(machine, network.as_ref()) {
+                            std::thread::sleep(wait);
+                        }
                     }
                     GuestStepStatus::Stopped { message, .. } => return Err(message),
                     GuestStepStatus::PoweredOff if !do_not_exit_when_poweroff => return Ok(()),
@@ -321,13 +320,15 @@ impl Screen {
     }
 }
 
+#[path = "cp437.rs"]
+mod cp437;
+
 fn cp437(byte: u8) -> char {
     const LOW: &str = " ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼";
-    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
     match byte {
         0..=31 => LOW.chars().nth(byte as usize).unwrap(),
         127 => '⌂',
-        128..=255 => HIGH.chars().nth(byte as usize - 128).unwrap(),
+        128..=255 => cp437::HIGH[byte as usize - 128],
         _ => char::from(byte),
     }
 }

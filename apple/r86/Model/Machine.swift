@@ -33,6 +33,7 @@ struct Machine: Identifiable, Equatable, Decodable {
     var bootOrder: String
     var volume: Int
     var network: Bool
+    var sharedFolder: Bool
     var notes: String
 
     var status: MachineStatus = .stopped
@@ -76,7 +77,7 @@ struct Machine: Identifiable, Equatable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case directory, name, os, engine, memoryMiB, disk, diskMiB, iso, cdrom, bootOrder, volume, network, notes
+        case directory, name, os, engine, memoryMiB, disk, diskMiB, iso, cdrom, bootOrder, volume, network, sharedFolder, notes
     }
 }
 

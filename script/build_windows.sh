@@ -59,7 +59,7 @@ for arch in $archs; do
     for dll in $("$objdump" -p "$exe" | sed -n 's/^[[:space:]]*DLL Name: //p' | tr A-Z a-z | sort -u); do
         case $dll in
         kernel32.dll | user32.dll | gdi32.dll | comdlg32.dll | shell32.dll | winmm.dll | ws2_32.dll) ;;
-        ntdll.dll | oleaut32.dll | msvcrt.dll | api-ms-win-*) ;;
+        ntdll.dll | oleaut32.dll | msvcrt.dll | bcryptprimitives.dll | api-ms-win-*) ;;
         *) echo "r86-win.exe ($arch) imports $dll, which Windows does not ship" >&2; exit 1 ;;
         esac
     done

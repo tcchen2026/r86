@@ -5,7 +5,7 @@
  *                               default) and keep it for the next boot
  *   r86-tool version            print tool and magic instruction versions
  *   r86-tool autorun            the logon helper: absolute pointer plus a
- *                               notification-area icon (settings, pointer, exit)
+ *                               notification-area icon, map the VM share if ready
  *   r86-tool mouse              run the absolute pointer helper, hidden
  *   r86-tool mouse stop         stop the running pointer helper
  *   r86-tool mouse install      start this executable at the user's logon
@@ -55,7 +55,8 @@ static int nt; /* Windows NT, 2000 or XP */
 #define MAGIC_CAP_POINTER 2
 #define MAGIC_CAP_REQUESTS 4
 #define MAGIC_CAP_RECOMMENDED_MODE 8
-#define TOOL_VERSION 4
+#define MAGIC_CAP_SHARE 16
+#define TOOL_VERSION 5
 
 struct magic_regs { DWORD a, b, c, d, s, i; };
 
@@ -1858,6 +1859,83 @@ static DWORD WINAPI poll_pointer(LPVOID unused)
     return 0;
 }
 
+/* The host advertises an open share, but the guest may still be starting
+ * TCP/IP or may lack the Windows networking client. Keep logon and the mouse
+ * independent of the redirector. No persistent mapping or saved password. */
+static DWORD WINAPI map_share(void *unused)
+{
+    HMODULE mpr, ws;
+    __typeof__(&WNetGetConnectionA) get_mapping;
+    __typeof__(&WNetAddConnection2A) add_mapping;
+    __typeof__(&WSAStartup) start;
+    __typeof__(&WSACleanup) cleanup;
+    __typeof__(&socket) open_socket;
+    __typeof__(&connect) probe;
+    __typeof__(&closesocket) close_socket;
+    WSADATA data;
+    struct sockaddr_in addr = {0};
+    NETRESOURCEA nr = {0};
+    char remote[MAX_PATH];
+    int attempt;
+
+    (void)unused;
+    if (GetLogicalDrives() & (1UL << 25))
+        return 0;
+    mpr = LoadLibraryA("mpr.dll");
+    if (!mpr)
+        return 0;
+    get_mapping = (void *)GetProcAddress(mpr, "WNetGetConnectionA");
+    add_mapping = (void *)GetProcAddress(mpr, "WNetAddConnection2A");
+    ws = LoadLibraryA("wsock32.dll");
+    if (!get_mapping || !add_mapping || !ws)
+        goto done;
+    start = (void *)GetProcAddress(ws, "WSAStartup");
+    cleanup = (void *)GetProcAddress(ws, "WSACleanup");
+    open_socket = (void *)GetProcAddress(ws, "socket");
+    probe = (void *)GetProcAddress(ws, "connect");
+    close_socket = (void *)GetProcAddress(ws, "closesocket");
+    if (!start || !cleanup || !open_socket || !probe || !close_socket ||
+        start(MAKEWORD(1, 1), &data))
+        goto done;
+
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = 0x0402000a; /* 10.0.2.4, network order on x86 */
+    addr.sin_port = 139 << 8;
+    nr.dwType = RESOURCETYPE_DISK;
+    nr.lpLocalName = "Z:";
+    nr.lpRemoteName = "\\\\10.0.2.4\\Share";
+    for (attempt = 0; attempt < 15; ++attempt) {
+        DWORD size = sizeof(remote), code;
+        SOCKET s;
+        int connected;
+        if (attempt)
+            Sleep(2000);
+        if (GetLogicalDrives() & (1UL << 25))
+            break;
+        code = get_mapping(nr.lpLocalName, remote, &size);
+        if (code == ERROR_NO_NETWORK)
+            continue;
+        if (code != ERROR_NOT_CONNECTED)
+            break; /* Includes existing, remembered and busy mappings. */
+        s = open_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET)
+            continue;
+        connected = !probe(s, (const struct sockaddr *)&addr, sizeof(addr));
+        close_socket(s);
+        if (!connected)
+            continue;
+        code = add_mapping(&nr, "", "", 0);
+        if (code != ERROR_NO_NETWORK && code != ERROR_BAD_NETPATH &&
+            code != ERROR_NETWORK_UNREACHABLE)
+            break;
+    }
+    cleanup();
+done:
+    if (ws) FreeLibrary(ws);
+    FreeLibrary(mpr);
+    return 0;
+}
+
 /* The pointer helper: "mouse" runs it hidden; "autorun" adds the icon; the
  * installed copy started by hand also opens settings. One per session. */
 static int helper(int with_icon, int show_settings)
@@ -1914,8 +1992,13 @@ static int helper(int with_icon, int show_settings)
         ui_thread = GetCurrentThreadId();
         window_class(settings_class, settings_proc);
         window_class(custom_class, custom_proc);
-        if (with_icon)
+        if (with_icon) {
             make_tray();
+            if (r.b & MAGIC_CAP_SHARE) {
+                thread = CreateThread(NULL, 0, map_share, NULL, 0, &id);
+                if (thread) CloseHandle(thread);
+            }
+        }
         if (show_settings)
             open_settings();
         thread = CreateThread(NULL, 0, poll_pointer, NULL, 0, &id);

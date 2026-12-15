@@ -185,12 +185,7 @@ fn run_locked(
     }));
     // r86's logo and the engine label for 3 s, as in the apps (ESC: boot menu).
     machine.enable_boot_splash();
-    let network = if vm.network {
-        machine.attach_network();
-        Some(r86::network::UserNetwork::new(&[]).map_err(|e| format!("network: {e}"))?)
-    } else {
-        None
-    };
+    let network = vm.attach_network(&mut machine)?;
     let mut audio = r86::audio_output::AudioOutput::handheld();
     audio.set_volume(&mut machine, vm.volume);
     let remote = if remote {
@@ -382,8 +377,7 @@ impl Session<'_> {
             let mut idle = None;
             match report.stop {
                 Some(GuestStepStatus::Halted) => {
-                    let wait = self.machine.halted_wait_duration();
-                    idle = Some(self.network.as_ref().map_or(wait, |n| n.limit_wait(wait)));
+                    idle = r86::network::halted_wait(&self.machine, self.network.as_ref());
                 }
                 // Remote management keeps a powered-off VM; see held_by_remote.
                 Some(GuestStepStatus::PoweredOff) if self.remote.is_some() => self.redraw = true,
