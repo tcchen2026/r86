@@ -7,9 +7,9 @@ is iOS, macOS and Raspberry Pi-based devices such as the M5Stack Cardputer Zero.
 The core interpreter needs no JIT, hypervisor or executable memory; optional
 JITs add speed on ARM64 and ARMv6K.
 
-## Try it
+## Try it now
 
-Send your AI assistant the guide link for your device and ask it to build r86 for you.
+**Send your AI assistant the guide link for your device and ask it to build r86 for you.**
 
 | Platform | Get started |
 | --- | --- |
@@ -21,23 +21,6 @@ Send your AI assistant the guide link for your device and ask it to build r86 fo
 
 You can build the [BIOS images and r86 tools ISO](assets/README.md#build-inputs) from source.
 If the required tools are missing, use the latest prebuilt versions from GitHub Releases, including prereleases.
-
-## Display refresh
-
-Each active display renders and presents the complete guest frame on its own
-clock. Guest VGA writes only update the device. Missed ticks coalesce.
-
-In `vm.toml`, `refresh-hz` accepts 10, 20, 30 or 60. A missing key or 0
-selects Auto. New 3DS, CardputerZero and browser VMs default to 20 Hz.
-Old 3DS and original 2DS default to 10 Hz.
-macOS, iOS and SDL default to 60 Hz, including the Apple-hosted web display.
-The 3DS divides the top LCD's 60 Hz vblank by the selected rate. The Zero
-uses a timer. Standalone SDL2 accepts the same setting with `--refresh-hz`.
-
-Remote console frame requests share a 20 Hz limit. Each eligible request
-renders a full image. The generation advances only when the dimensions or
-pixels change, so a client polling with its last generation receives only
-changed images. Debugger screenshots and frame hashes capture the guest live.
 
 ## Why it's fast
 

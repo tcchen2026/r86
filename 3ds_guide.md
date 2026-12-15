@@ -1,5 +1,7 @@
 # r86 on Nintendo 3DS
 
+**Send your AI assistant the guide link for your device and ask it to build r86 for you.**
+
 ## Build
 
 From the repository root, prepare the [build inputs](assets/README.md#build-inputs), including the FreeDOS kit.

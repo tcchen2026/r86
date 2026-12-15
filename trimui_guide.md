@@ -1,5 +1,7 @@
 # r86 on TrimUI
 
+**Send your AI assistant the guide link for your device and ask it to build r86 for you.**
+
 Build on Linux for ARM64 TrimUI firmware with MainUI and SDL2. Install
 Rust via rustup, Zig and Python 3. From the repository root, prepare the
 [build inputs](assets/README.md#build-inputs), including the FreeDOS kit.

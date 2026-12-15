@@ -1,5 +1,7 @@
 # r86 on iOS and watchOS
 
+**Send your AI assistant the guide link for your device and ask it to build r86 for you.**
+
 Use Bash from the repository root on an Apple silicon Mac with full Xcode,
 rustup and Python 3. Targets are iOS 26 and watchOS 26 (Series 9 or later).
 Prepare the [build inputs](assets/README.md#build-inputs), including the FreeDOS kit.
