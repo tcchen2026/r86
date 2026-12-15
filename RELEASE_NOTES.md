@@ -1,0 +1,2 @@
+- **Windows** — Extract the ZIP for your PC (x64 or ARM64) and run `r86-win.exe`.
+- **macOS 26 or later (Apple silicon)** — Open the DMG and drag `r86.app` to Applications.

@@ -52,6 +52,7 @@ __pycache__/
 
 *.md
 !/README.md
+!/RELEASE_NOTES.md
 !/KNOWN_ISSUES.md
 !/THIRD_PARTY_NOTICES.md
 !/assets/README.md

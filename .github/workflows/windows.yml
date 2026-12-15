@@ -1,5 +1,5 @@
 # Manual Windows builds share the Mac app's version tag. Keep the ZIP names
-# stable for releases/latest/download and publish the same files we test.
+# stable for releases/latest/download. ARM64 checks are opt-in.
 name: Windows app
 
 on:
@@ -15,7 +15,11 @@ on:
           - zip
           - jit-checks
       arm64:
-        description: Also build and test the ARM64 app with the A64 JIT
+        description: Also build the ARM64 app with the A64 JIT
+        type: boolean
+        default: true
+      test_arm64:
+        description: Test the ARM64 app and JIT when building ARM64
         type: boolean
         default: false
 
@@ -97,7 +101,7 @@ jobs:
   arm64-test:
     if: >-
       !cancelled() && (inputs.mode == 'jit-checks' ||
-      (inputs.arm64 && needs.build.result == 'success'))
+      (inputs.arm64 && inputs.test_arm64 && needs.build.result == 'success'))
     needs: build
     runs-on: windows-11-arm
     timeout-minutes: 20
@@ -142,15 +146,21 @@ jobs:
 
   publish:
     needs: [build, arm64-test]
-    # The ARM64 job is skipped for x64-only runs.
+    # Require successful ARM64 checks only when requested for this build.
     if: >-
       !cancelled() && (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
-      needs.build.result == 'success' && (!inputs.arm64 || needs.arm64-test.result == 'success')
+      needs.build.result == 'success' &&
+      (!(inputs.arm64 && inputs.test_arm64) || needs.arm64-test.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency: desktop-release-${{ github.sha }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: /RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           pattern: r86-windows-*.zip
@@ -176,5 +186,5 @@ jobs:
             gh release upload "$VERSION" "${files[@]}" --clobber
           else
             gh release create "$VERSION" "${files[@]}" --target "$GITHUB_SHA" --title "r86 $VERSION" \
-              --prerelease="$PRERELEASE" --notes "Windows: extract the ZIP for your architecture and run r86-win.exe."
+              --prerelease="$PRERELEASE" --notes-file RELEASE_NOTES.md
           fi

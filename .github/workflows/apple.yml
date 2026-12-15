@@ -144,6 +144,11 @@ jobs:
       contents: write
     concurrency: desktop-release-${{ github.sha }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: /RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           name: r86-macOS-arm64.dmg
@@ -160,5 +165,5 @@ jobs:
             gh release upload "$VERSION" "$file" --clobber
           else
             gh release create "$VERSION" "$file" --target "$GITHUB_SHA" --title "r86 $VERSION" \
-              --prerelease="$PRERELEASE" --notes "Apple silicon, macOS 26 or later. Signed and notarized."
+              --prerelease="$PRERELEASE" --notes-file RELEASE_NOTES.md
           fi
