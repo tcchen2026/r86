@@ -52,6 +52,9 @@ __pycache__/
 
 *.md
 !/README.md
+!/3ds_guide.md
+!/ios_and_watchos_guide.md
+!/trimui_guide.md
 !/RELEASE_NOTES.md
 !/KNOWN_ISSUES.md
 !/THIRD_PARTY_NOTICES.md

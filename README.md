@@ -7,68 +7,19 @@ is iOS, macOS and Raspberry Pi-based devices such as the M5Stack Cardputer Zero.
 The core interpreter needs no JIT, hypervisor or executable memory; optional
 JITs add speed on ARM64 and ARMv6K.
 
-## Try it now
+## Try it
 
-Get `TinyCore-current.iso` from [tinycorelinux.net](http://tinycorelinux.net/downloads.html)
-and the SDL2 development package (`libsdl2-dev`), then:
+Send your AI assistant the guide link for your device and ask it to build r86 for you.
 
-```sh
-cargo run --release --features sdl2-frontend --bin r86-run -- \
-  --sdl2 --iso TinyCore-current.iso \
-  --bios firmware/seabios/bios.bin --vga-bios firmware/seabios/vgabios-stdvga.bin
-```
+| Platform | Get started |
+| --- | --- |
+| macOS 26+ (Apple silicon) | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Open the DMG and drag r86 to Applications. |
+| Windows (x64 or ARM64) | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Extract the ZIP for your CPU and run `r86-win.exe`. |
+| Nintendo 3DS | [Build and install on 3DS](3ds_guide.md) |
+| TrimUI | [Build and install on TrimUI](trimui_guide.md) |
+| watchOS | [Build the iPhone and Watch apps and transfer a VHD](ios_and_watchos_guide.md) |
 
-### Nintendo 3DS
-
-The 3DS runs the shared handheld VM library, new-VM wizard, settings, guest
-display, sound, CD controls, and Wi-Fi import and remote console. Build with
-`ports/3ds/build.sh` using Rust nightly with `rust-src`, devkitARM, libctru,
-and 3dsxtools. The package includes the BIOS ROMs, the local FreeDOS kit in
-`tmp/freedos/share/dos.zip` and the tools disc in `assets/`. The new-VM wizard
-offers bundled FreeDOS, a local CD image or an existing disk image.
-
-Copy `r86.3dsx` to `/3ds/r86/` and launch **r86** from Homebrew Launcher.
-Use `ports/3ds/build.sh --cia` for the installable `r86.cia` or `--cxi` for a
-standalone CXI. Both require Project_CTR's `makerom` on PATH or `MAKEROM`
-set to its executable. The native title requests
-178 MiB of application memory on New 3DS and the 96 MiB mode on original 3DS.
-The default **Auto** CPU setting and the explicit **JIT** setting both accelerate
-eligible Win16 and 32-bit protected-mode code. **Interpreter** selects software interpretation.
-
-VM definitions and managed disks live under `VMs/`, disk imports under
-`vhd/`, and CD images under `iso/`, all inside that SD folder. On the first
-library startup, an existing `micro95.img` becomes a 16 MiB Micro95 VM. All VM disks persist guest writes.
-
-New VMs default to **64 MiB** when it fits. Guest RAM occupies one contiguous
-allocation in the linear heap. Its limit is measured at runtime with room for
-display and audio buffers. The bottom screen shows the guest RAM limit at startup.
-During a VM session it shows the CPU engine, guest steps per second in thousands,
-CS:EIP, disk traffic and the percentage of each two-second sample spent in disk I/O.
-The lower screen shows the launch-selected JIT cache. The New 3DS extended
-memory grant uses 16 MiB of JIT code and up to 57,344 block records, with
-136 MiB of linear space for guest RAM, display and audio. Other launches use
-4 MiB of JIT code and up to 16,384 records. The JIT reserves a further
-one eighth of its code capacity for copies of guest instructions. Closing a
-VM releases its RAM and JIT allocations.
-JIT requires Luma3DS and
-can be selected per VM in Settings.
-
-The top screen uses 800×240 2D mode on supported models. The original 2DS
-uses 400×240. Both use a 400:240 display aspect ratio. In **keep aspect**,
-a 640×480 desktop is centered in 640×240 wide-mode samples. Each pair of
-guest rows is averaged, preserving all 640 columns. Other reductions use
-area weights on each shrinking axis. Enlargement uses nearest pixel centers
-to keep pixel art sharp. The CPU writes the rotated RGB565 framebuffer.
-On New 3DS, core 0 hands the visible VGA rows to a display thread on core 2.
-Old 3DS draws inline. Homebrew launches without core-2 access also draw inline.
-In 80×25 text mode, the wide display uses native 8×8 VGA glyphs in cells
-10 samples wide and 9 or 10 rows tall. Integer zoom uses the guest raster.
-
-The top screen shows the library or guest. Use the D-pad to navigate, **A/B**
-for Enter/Back, **X/Y** for Tab/Space and **START** for the VM menu. The Circle
-Pad and touchscreen move the mouse. **R/L** click left/right, **ZL/ZR** send
-Ctrl/Alt, and **SELECT** opens the guest keyboard. Guest sound uses NDSP when
-the console's DSP firmware is available.
+For [prebuilt BIOS files and the tools ISO](assets/README.md#build-inputs), ask your AI assistant to check releases and prereleases for the newest files.
 
 ## Display refresh
 
