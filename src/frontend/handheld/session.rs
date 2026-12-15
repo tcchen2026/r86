@@ -528,15 +528,8 @@ impl Session<'_> {
             }),
             (toast, osk) => toast.or(osk),
         };
-        // The guest moves above the keyboard instead of hiding under it.
-        let view = Rect {
-            x: 0,
-            y: 0,
-            w: canvas.width,
-            h: osk.map_or(canvas.height, |area| area.y),
-        };
         let stretch = self.view == View::Stretch;
-        device.present_frame(&self.rgba, self.frame, stretch, view, canvas, area)
+        device.present_frame(&self.rgba, info, stretch, osk, canvas, area)
     }
 
     #[cfg(target_os = "horizon")]

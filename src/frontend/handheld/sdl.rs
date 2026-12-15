@@ -17,6 +17,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use r86::devices::{RenderMode, VgaModeInfo};
+
 use super::device::{Device, KeyEvent, request_stop};
 use super::keymap;
 use super::ui::{Canvas, Rect};
@@ -255,7 +257,10 @@ pub struct Window {
     api: Api,
     window: Ptr,
     renderer: Ptr,
+    /// UI canvas dimensions.
     size: (i32, i32),
+    /// Native pixels on the handheld, SDL logical coordinates on the simulator and HDMI.
+    render_size: (i32, i32),
     mode: Mode,
     init_flags: u32,
     closed: bool,
@@ -335,6 +340,7 @@ impl Window {
                 window: std::ptr::null_mut(),
                 renderer: std::ptr::null_mut(),
                 size: (320, 170),
+                render_size: (320, 170),
                 mode,
                 init_flags,
                 closed: false,
@@ -389,17 +395,14 @@ impl Window {
             if (api.output_size)(renderer, &mut w, &mut h) != 0 || w <= 0 || h <= 0 {
                 return Err(api.error("SDL_GetRendererOutputSize"));
             }
-            let scale = (w / 320).min(h / 170).max(1);
             if full_screen {
                 (api.show_cursor)(0);
             }
-            let size = if mode == Mode::Handheld {
-                (w / scale, h / scale)
-            } else {
-                (320, 170)
-            };
-            this.size = size;
-            if (api.set_logical_size)(renderer, size.0, size.1) != 0 {
+            if mode == Mode::Handheld {
+                let scale = (w / 320).min(h / 170).max(1);
+                this.size = (w / scale, h / scale);
+                this.render_size = (w, h);
+            } else if (api.set_logical_size)(renderer, this.size.0, this.size.1) != 0 {
                 return Err(api.error("SDL_RenderSetLogicalSize"));
             }
             if mode == Mode::External {
@@ -427,6 +430,19 @@ impl Window {
                     self.controllers.push(controller);
                 }
             }
+        }
+    }
+
+    /// Place UI pixels at a uniform integer scale, centering any spare pixels.
+    fn ui_rect(&self, r: Rect) -> SdlRect {
+        let (w, h) = self.render_size;
+        let (cw, ch) = self.size;
+        let scale = (w / cw).min(h / ch);
+        SdlRect {
+            x: (w - cw * scale) / 2 + r.x * scale,
+            y: (h - ch * scale) / 2 + r.y * scale,
+            w: r.w * scale,
+            h: r.h * scale,
         }
     }
 
@@ -652,6 +668,26 @@ fn stick_speed(deflection: f32) -> f32 {
     magnitude * magnitude * deflection.signum()
 }
 
+/// Legacy VGA modes fill a 4:3 monitor. VBE desktops use square pixels.
+fn guest_rect(info: VgaModeInfo, stretch: bool, width: i32, height: i32) -> SdlRect {
+    let (w, h) = if stretch {
+        (width, height)
+    } else {
+        let (aw, ah) = if info.mode == RenderMode::Vbe {
+            (i32::from(info.width), i32::from(info.height))
+        } else {
+            (4, 3)
+        };
+        (width.min(height * aw / ah), height.min(width * ah / aw))
+    };
+    SdlRect {
+        x: (width - w) / 2,
+        y: (height - h) / 2,
+        w,
+        h,
+    }
+}
+
 impl Device for Window {
     fn size(&self) -> (i32, i32) {
         self.size
@@ -659,15 +695,16 @@ impl Device for Window {
 
     fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
         let texture = self.upload_ui(canvas)?;
+        let area = self.ui_rect(Rect {
+            x: 0,
+            y: 0,
+            w: self.size.0,
+            h: self.size.1,
+        });
         // SAFETY: renderer and texture are live.
         unsafe {
             if (self.api.render_clear)(self.renderer) != 0
-                || (self.api.render_copy)(
-                    self.renderer,
-                    texture,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                ) != 0
+                || (self.api.render_copy)(self.renderer, texture, std::ptr::null(), &area) != 0
             {
                 return Err(self.api.error("SDL_RenderCopy"));
             }
@@ -683,12 +720,13 @@ impl Device for Window {
     fn present_frame(
         &mut self,
         rgba: &[u8],
-        size: (i32, i32),
+        info: VgaModeInfo,
         stretch: bool,
-        view: Rect,
+        keyboard: Option<Rect>,
         ui: &Canvas,
         ui_area: Option<Rect>,
     ) -> Result<(), String> {
+        let size = (i32::from(info.width), i32::from(info.height));
         if self.frame.as_ref().is_none_or(|t| t.size != size) {
             if let Some(old) = self.frame.take() {
                 // SAFETY: `old` was created by this renderer and is unused now.
@@ -700,25 +738,9 @@ impl Device for Window {
             self.frame = Some(Texture { raw, size });
         }
         let frame = self.frame.as_ref().unwrap().raw;
-        // Every standard VGA mode is shown at 4:3.
-        let Rect { x, y, w, h } = view;
-        let area = if stretch {
-            view
-        } else if w * 3 > h * 4 {
-            Rect {
-                x: x + (w - h * 4 / 3) / 2,
-                y,
-                w: h * 4 / 3,
-                h,
-            }
-        } else {
-            Rect {
-                x,
-                y: y + (h - w * 3 / 4) / 2,
-                w,
-                h: w * 3 / 4,
-            }
-        };
+        let (width, height) = self.render_size;
+        let bottom = keyboard.map_or(height, |r| self.ui_rect(r).y);
+        let area = guest_rect(info, stretch, width, bottom);
         let ui_texture = match ui_area {
             Some(_) => Some(self.upload_ui(ui)?),
             None => None,
@@ -731,18 +753,13 @@ impl Device for Window {
                 return Err(self.api.error("SDL_UpdateTexture"));
             }
             if (self.api.render_clear)(self.renderer) != 0
-                || (self.api.render_copy)(
-                    self.renderer,
-                    frame,
-                    std::ptr::null(),
-                    &SdlRect::from(area),
-                ) != 0
+                || (self.api.render_copy)(self.renderer, frame, std::ptr::null(), &area) != 0
             {
                 return Err(self.api.error("SDL_RenderCopy"));
             }
             if let (Some(texture), Some(area)) = (ui_texture, ui_area) {
-                let area = SdlRect::from(area);
-                if (self.api.render_copy)(self.renderer, texture, &area, &area) != 0 {
+                let dst = self.ui_rect(area);
+                if (self.api.render_copy)(self.renderer, texture, &SdlRect::from(area), &dst) != 0 {
                     return Err(self.api.error("SDL_RenderCopy"));
                 }
             }
@@ -855,6 +872,28 @@ fn evdev_code(usage: i32) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_aspect_on_a_720p_panel() {
+        for (mode, width, height, stretch, expected) in [
+            (RenderMode::Vbe, 1280, 720, false, (0, 0, 1280, 720)),
+            (RenderMode::Vbe, 640, 340, false, (0, 20, 1280, 680)),
+            (RenderMode::Vbe, 640, 480, false, (160, 0, 960, 720)),
+            (RenderMode::Chain4, 320, 200, false, (160, 0, 960, 720)),
+            (RenderMode::Text, 720, 400, false, (160, 0, 960, 720)),
+            (RenderMode::Text, 720, 400, true, (0, 0, 1280, 720)),
+        ] {
+            let info = VgaModeInfo {
+                mode,
+                width,
+                height,
+                bpp: 0,
+                stride: 0,
+            };
+            let SdlRect { x, y, w, h } = guest_rect(info, stretch, 1280, 720);
+            assert_eq!((x, y, w, h), expected, "{mode:?} {width}x{height}");
+        }
+    }
 
     #[test]
     fn wayland_discovery_skips_stale_sockets_and_sorts_numbers() {

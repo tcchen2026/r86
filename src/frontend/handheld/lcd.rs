@@ -120,16 +120,16 @@ impl Device for Lcd {
     fn present_frame(
         &mut self,
         rgba: &[u8],
-        size: (i32, i32),
+        info: r86::devices::VgaModeInfo,
         _stretch: bool,
-        view: Rect,
+        keyboard: Option<Rect>,
         ui: &Canvas,
         ui_area: Option<Rect>,
     ) -> Result<(), String> {
         let Output::Hdmi { window, .. } = &mut self.output else {
             unreachable!("HDMI guest layer")
         };
-        let result = window.present_frame(rgba, size, false, view, ui, ui_area);
+        let result = window.present_frame(rgba, info, false, keyboard, ui, ui_area);
         self.display_result(result);
         self.present_notice()
     }
@@ -653,18 +653,19 @@ mod tests {
         assert_eq!(lcd.size(), (320, 170));
         assert!(lcd.guest_layer());
         let mut canvas = Canvas::new(320, 170);
-        let view = Rect {
-            x: 0,
-            y: 0,
-            w: 320,
-            h: 170,
+        let info = r86::devices::VgaModeInfo {
+            mode: r86::devices::RenderMode::Vbe,
+            width: 640,
+            height: 480,
+            bpp: 32,
+            stride: 640 * 4,
         };
         let mut guest = [255, 0, 0, 255].repeat(640 * 480);
-        lcd.present_frame(&guest, (640, 480), true, view, &canvas, None)
+        lcd.present_frame(&guest, info, true, None, &canvas, None)
             .unwrap();
         let notice = fs::read(&fb).unwrap();
         guest.copy_from_slice(&[0, 255, 0, 255].repeat(640 * 480));
-        lcd.present_frame(&guest, (640, 480), false, view, &canvas, None)
+        lcd.present_frame(&guest, info, false, None, &canvas, None)
             .unwrap();
         assert_eq!(fs::read(&fb).unwrap(), notice, "guest must not reach LCD");
         canvas.fill(ui::PANEL);

@@ -70,15 +70,15 @@ pub trait Device {
     fn guest_layer(&self) -> bool {
         false
     }
-    /// Show a guest RGBA frame at 4:3 (or stretched) within `view`, a
-    /// rectangle of the canvas, with `ui_area` of the canvas drawn over it.
+    /// Show the guest above the optional on-screen keyboard and draw
+    /// `ui_area` over it. Both UI rectangles use canvas coordinates.
     /// Only called when guest_layer is true.
     fn present_frame(
         &mut self,
         _rgba: &[u8],
-        _size: (i32, i32),
+        _info: r86::devices::VgaModeInfo,
         _stretch: bool,
-        _view: Rect,
+        _keyboard: Option<Rect>,
         _ui: &Canvas,
         _ui_area: Option<Rect>,
     ) -> Result<(), String> {
