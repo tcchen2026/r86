@@ -46,12 +46,6 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
 - **host** The remote console sends a complete RGBA frame for each changed
   generation. One changed pixel at 640×340 produced an 870,432-byte binary
   message, including the 32-byte header. [WebSocket frontend](src/frontend/ws_frontend.rs)
-- **perf** With playback enabled, the mixer generates every overdue stereo
-  frame and drops the oldest when its queue fills. After a one-second pause
-  with a silent guest, it retained 16,384 frames and discarded 31,636.
-  [Audio mixer](src/devices/audio.rs)
-- perf: every port write outside USB, sound and the NIC raises attention,
-  making the next batch one instruction long.
 - perf: the interpreter ends its batch after every far CALL/JMP, IRET,
   IN/OUT and INS/OUTS (STI and SS loads only when an IRQ is pending, a
   device is due or the batch ends). Per 1M instructions: 24K returns in a
@@ -64,8 +58,6 @@ Tags: perf, cpu, device, host (frontends, console, host services), tool, build.
 - cpu: byte and word read-modify-write instructions report a read page
   fault where a write fault is due; zero-count shifts skip the write
   check. [?]
-- cpu: execute page faults set the I/D error-code bit although the model
-  has neither NX nor SMEP. [?]
 - device: VGA text assumes 80 columns and 400 lines; blink, cursor shape,
   9th dot and font select are not rendered; 16-colour modes ignore row
   repeat (200-line EGA modes); CGA modes 4-6 have no renderer; no pel

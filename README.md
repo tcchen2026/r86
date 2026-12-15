@@ -45,17 +45,21 @@ display and audio buffers. The bottom screen shows the guest RAM limit at startu
 During a VM session it shows the CPU engine, guest steps per second in thousands,
 CS:EIP, disk traffic and the percentage of each two-second sample spent in disk I/O.
 The lower screen shows the launch-selected JIT cache. The New 3DS extended
-memory grant uses 16 MiB and 32,768 block records, with 136 MiB of linear
-space for guest RAM, display and audio. Other launches use 4 MiB and
-16,384 records. Closing a VM releases its RAM and JIT allocations.
+memory grant uses 16 MiB of JIT code and up to 57,344 block records, with
+136 MiB of linear space for guest RAM, display and audio. Other launches use
+4 MiB of JIT code and up to 16,384 records. The JIT reserves a further
+one eighth of its code capacity for copies of guest instructions. Closing a
+VM releases its RAM and JIT allocations.
 JIT requires Luma3DS and
 can be selected per VM in Settings.
 
 The top screen uses 800×240 2D mode on supported models. The original 2DS
 uses 400×240. Both use a 400:240 display aspect ratio. In **keep aspect**,
-a 640×480 desktop is centered in 640×240 wide-mode samples. The CPU samples
-the guest at the nearest pixel center and writes the rotated RGB565 framebuffer.
-On New 3DS, core 0 hands the sampled VGA rows to a display thread on core 2.
+a 640×480 desktop is centered in 640×240 wide-mode samples. Each pair of
+guest rows is averaged, preserving all 640 columns. Other reductions use
+area weights on each shrinking axis. Enlargement uses nearest pixel centers
+to keep pixel art sharp. The CPU writes the rotated RGB565 framebuffer.
+On New 3DS, core 0 hands the visible VGA rows to a display thread on core 2.
 Old 3DS draws inline. Homebrew launches without core-2 access also draw inline.
 In 80×25 text mode, the wide display uses native 8×8 VGA glyphs in cells
 10 samples wide and 9 or 10 rows tall. Integer zoom uses the guest raster.
