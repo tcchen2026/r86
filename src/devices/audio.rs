@@ -65,13 +65,30 @@ impl Mixer {
             self.opl.advance(now);
             return;
         }
-        let due = now.saturating_sub(self.epoch) * u64::from(SAMPLE_RATE) / TICKS_PER_SECOND;
+        let epoch = self.epoch;
+        let scaled = |tick: u64| u128::from(tick.saturating_sub(epoch)) * u128::from(SAMPLE_RATE);
+        let elapsed = scaled(now);
+        let due = (elapsed / u128::from(TICKS_PER_SECOND)) as u64;
+        let remainder = (elapsed % u128::from(TICKS_PER_SECOND)) as u64;
+        // Count backwards from now. Retained frames are at most one queue away,
+        // so their sample ticks need only a 64-bit divide inside the mixer loop.
+        let frame_tick = |frame: u64| {
+            now - ((due - frame) * TICKS_PER_SECOND + remainder) / u64::from(SAMPLE_RATE)
+        };
+        let first = due.saturating_sub(QUEUE_FRAMES as u64);
+        if self.frames < first {
+            self.dropped += first - self.frames + (self.queue.len() + self.tail_frames) as u64;
+            self.queue.clear();
+            self.tail_frames = 0;
+            self.frames = first;
+            self.opl.advance(frame_tick(first));
+        }
         while self.frames < due {
             if let Some(end) = self.opl.silent_until_tick(now) {
                 let through = if end == now {
                     due
                 } else {
-                    end.saturating_sub(self.epoch) * u64::from(SAMPLE_RATE) / TICKS_PER_SECOND
+                    (scaled(end) / u128::from(TICKS_PER_SECOND)) as u64
                 };
                 if self.frames < through {
                     self.append_constant(self.mix(0), through - self.frames);
@@ -85,9 +102,7 @@ impl Mixer {
                 self.flush_tail();
             }
             self.frames += 1;
-            let tick =
-                self.epoch + (self.frames * TICKS_PER_SECOND).div_ceil(u64::from(SAMPLE_RATE));
-            let fm = self.opl.advance(tick);
+            let fm = self.opl.advance(frame_tick(self.frames));
             let output = self.mix(fm);
             if self.queue.len() == QUEUE_FRAMES {
                 self.queue.pop_front();

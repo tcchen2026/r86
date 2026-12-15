@@ -51,6 +51,8 @@ status for AdLib detection; no AdLib IRQ is wired to the PIC. The 18 fixed
 operators run at the native OPL clock / 72 (49,715.9167 Hz) and are held into
 the 48 kHz mix. Features include nine melodic voices, four waveforms, ADSR,
 KSL/KSR, feedback, AM/PM, five rhythm instruments and ymfm's CSM behavior.
+Once every operator is fully released, synthesis pauses. The sample grid and both
+timers keep guest time, including Timer A key-on in CSM.
 FM port transactions charge 16 oscillator ticks (~838 ns) to the shared
 machine clock. This practical ISA latency lets drivers use status-read delay
 loops; it is not a cycle-exact ISA bus model. PIT, DMA and FM observe these

@@ -401,6 +401,72 @@ fn sound_opl2_native_pcm_matches_pinned_ymfm() {
 }
 
 #[test]
+fn sound_active_opl_catch_up_matches_incremental_pcm_and_timer_flags() {
+    let mut burst = Sound::default();
+    let mut sliced = Sound::default();
+    let epoch = 37;
+    for sound in [&mut burst, &mut sliced] {
+        sound.enable(epoch);
+        sound.advance(epoch + 3 * TICKS_PER_SECOND / 1000, &[]);
+        sound.mixer.fm_gain = [32768; 2];
+        for (reg, value) in [
+            (0x20, 1),
+            (0x23, 1),
+            (0x60, 0xf0),
+            (0x63, 0xf0),
+            (0xa0, 0x98),
+            (0xb0, 0x31),
+            (2, 0xff),
+            (4, 1),
+        ] {
+            sound.write(0x388, reg);
+            sound.write(0x389, value);
+        }
+        sound.advance(epoch + TICKS_PER_SECOND / 100, &[]);
+    }
+    let end = epoch + TICKS_PER_SECOND + 113;
+    burst.advance(end, &[]);
+    for part in 2..=100 {
+        sliced.advance(epoch + part * TICKS_PER_SECOND / 100, &[]);
+    }
+    sliced.advance(end, &[]);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    burst.drain(&mut a);
+    sliced.drain(&mut b);
+    assert_eq!(a.len(), QUEUE_FRAMES * 2);
+    assert!(a.iter().any(|&s| s != 0));
+    assert_eq!(a, b);
+    assert_eq!(burst.dropped_frames(), 48_000 - QUEUE_FRAMES as u64);
+    assert_eq!(burst.dropped_frames(), sliced.dropped_frames());
+    assert_eq!(burst.read(0x388), 0xc6);
+    assert_eq!(sliced.read(0x388), 0xc6);
+    for sound in [&mut burst, &mut sliced] {
+        sound.advance(end + TICKS_PER_SECOND / 100, &[]);
+    }
+    burst.drain(&mut a);
+    sliced.drain(&mut b);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn sound_large_tick_jump_keeps_the_last_queue_of_samples() {
+    let mut sound = Sound::default();
+    let epoch = 137;
+    sound.enable(epoch);
+    let seconds = 1u64 << 27;
+    sound.advance(epoch + seconds * TICKS_PER_SECOND, &[]);
+    assert_eq!(sound.mixer.frames, seconds * u64::from(SAMPLE_RATE));
+    assert_eq!(
+        sound.dropped_frames(),
+        sound.mixer.frames - QUEUE_FRAMES as u64
+    );
+    let mut pcm = Vec::new();
+    sound.drain(&mut pcm);
+    assert_eq!(pcm.len(), QUEUE_FRAMES * 2);
+    assert!(pcm.iter().all(|&v| v == 0));
+}
+
+#[test]
 fn silent_queue_keeps_order_and_drops_oldest_frames() {
     let mut sound = Sound::default();
     sound.enable(0);

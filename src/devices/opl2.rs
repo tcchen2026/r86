@@ -34,53 +34,6 @@
 // The guest oscillator is 16*PIT and OPL is 3*PIT: 72 OPL clocks are
 // exactly 384 guest ticks. This avoids rounding the native sample rate.
 const SAMPLE_TICKS: u64 = 384;
-// Characteristic polynomial of the full 32-bit noise register. Its low
-// 23 bits feed back taps 22, 8, 7 and 0; the nine older bits shift out.
-const fn noise_powers() -> [u32; 64] {
-    let mut powers = [0; 64];
-    let mut power: u32 = 2; // x advances the register by one sample.
-    let mut i = 0;
-    while i < powers.len() {
-        powers[i] = power;
-        let (mut a, mut b, mut square) = (power, power, 0);
-        while b != 0 {
-            if b & 1 != 0 {
-                square ^= a;
-            }
-            let high = a >> 31;
-            a <<= 1;
-            if high != 0 {
-                a ^= (1 << 31) | (1 << 24) | (1 << 23) | (1 << 9);
-            }
-            b >>= 1;
-        }
-        power = square;
-        i += 1;
-    }
-    powers
-}
-const NOISE_POWERS: [u32; 64] = noise_powers();
-
-fn noise_step(n: u32) -> u32 {
-    (n << 1) | (((n >> 22) ^ (n >> 8) ^ (n >> 7) ^ n) & 1)
-}
-
-fn skip_noise(mut state: u32, mut count: u64) -> u32 {
-    while count != 0 {
-        let mut mask = NOISE_POWERS[count.trailing_zeros() as usize];
-        let mut sum = 0;
-        while mask != 0 {
-            if mask & 1 != 0 {
-                sum ^= state;
-            }
-            state = noise_step(state);
-            mask >>= 1;
-        }
-        state = sum;
-        count &= count - 1;
-    }
-    state
-}
 
 const MODULATORS: [usize; 9] = [0, 1, 2, 6, 7, 8, 12, 13, 14];
 
@@ -212,7 +165,7 @@ pub(crate) struct Opl2 {
     pm_clock: u16,
     noise: u32,
     next_sample: u64,
-    silent_until: u64,
+    reset_tick: u64,
     timers: [Option<u64>; 2],
     status: u8,
     output: i16,
@@ -235,7 +188,7 @@ impl Default for Opl2 {
             pm_clock: 0,
             noise: 1,
             next_sample: SAMPLE_TICKS,
-            silent_until: 0,
+            reset_tick: 0,
             timers: [None; 2],
             status: 0,
             output: 0,
@@ -246,6 +199,7 @@ impl Default for Opl2 {
 impl Opl2 {
     pub fn reset(&mut self, now: u64) {
         *self = Self::default();
+        self.reset_tick = now;
         self.next_sample = now + SAMPLE_TICKS;
     }
 
@@ -270,7 +224,6 @@ impl Opl2 {
     }
 
     pub fn write(&mut self, value: u8, now: u64) {
-        self.commit_silence();
         let reg = usize::from(self.address);
         if reg == 4 {
             if value & 0x80 != 0 {
@@ -284,7 +237,8 @@ impl Opl2 {
                     self.timers[i] = None;
                 } else if self.timers[i].is_none() {
                     let shorten = if i == 1 {
-                        u64::from(self.envelope_clock & 15) * SAMPLE_TICKS
+                        // Timer B's divide-by-16 clock runs even during silence.
+                        ((now - self.reset_tick) / SAMPLE_TICKS & 15) * SAMPLE_TICKS
                     } else {
                         0
                     };
@@ -311,7 +265,6 @@ impl Opl2 {
                     let period = self.period(i);
                     self.timers[i] = Some(due + ((now - due) / period + 1) * period);
                     if i == 0 && self.registers[8] & 0x80 != 0 {
-                        self.commit_silence();
                         self.csm = true;
                         self.dirty = true;
                     }
@@ -320,54 +273,21 @@ impl Opl2 {
         }
     }
 
-    fn next_csm(&self) -> Option<u64> {
-        self.timers[0].filter(|_| self.registers[8] & 0x80 != 0)
-    }
-
     pub(super) fn silent_until_tick(&self, now: u64) -> Option<u64> {
-        (self.silent && !self.dirty && self.output == 0).then(|| {
-            self.next_csm()
-                .map_or(now, |t| now.min(t.saturating_sub(1)))
+        (self.silent && !self.dirty && self.output == 0).then(|| match self.timers[0] {
+            Some(due) if self.registers[8] & 0x80 != 0 => now.min(due.saturating_sub(1)),
+            _ => now,
         })
-    }
-
-    // Silent polls only record their endpoint. Materialize the oscillator
-    // phases at a register write or CSM key-on, when they next matter.
-    fn commit_silence(&mut self) {
-        if self.silent_until < self.next_sample {
-            return;
-        }
-        let n = (self.silent_until - self.next_sample) / SAMPLE_TICKS + 1;
-        self.next_sample = self.next_sample.saturating_add(n * SAMPLE_TICKS);
-        self.silent_until = 0;
-        let prepares = u64::from(self.prepare_count) + n;
-        if prepares >= 4097 {
-            self.prepare();
-        }
-        self.prepare_count = (prepares % 4097) as u16;
-        self.envelope_clock = self.envelope_clock.wrapping_add(n as u32);
-        self.pm_clock = self.pm_clock.wrapping_add(n as u16);
-        self.am_clock = ((u64::from(self.am_clock) + n) % (210 * 64)) as u16;
-        self.noise = skip_noise(self.noise, n);
     }
 
     pub fn advance(&mut self, now: u64) -> i16 {
         while self.next_sample <= now {
-            if self.silent && !self.dirty {
-                let end = self
-                    .next_csm()
-                    .map_or(now, |t| now.min(t.saturating_sub(1)));
-                if self.next_sample <= end {
-                    self.silent_until = end;
-                    self.output = 0;
-                    if end == now {
-                        break;
-                    }
-                    self.commit_silence();
-                    if self.next_sample > now {
-                        break;
-                    }
-                }
+            if let Some(end) = self.silent_until_tick(now)
+                && self.next_sample <= end
+            {
+                let samples = (end - self.next_sample) / SAMPLE_TICKS + 1;
+                self.next_sample += samples * SAMPLE_TICKS;
+                continue;
             }
             self.timers_until(self.next_sample);
             self.output = self.clock();
@@ -470,8 +390,12 @@ impl Opl2 {
         } else {
             self.prepare_count += 1;
         }
+        if self.silent {
+            return 0;
+        }
         self.envelope_clock = self.envelope_clock.wrapping_add(1);
-        self.noise = noise_step(self.noise);
+        let n = self.noise;
+        self.noise = (n << 1) | (((n >> 22) ^ (n >> 8) ^ (n >> 7) ^ n) & 1);
         let counter = u32::from(self.am_clock);
         self.am_clock = ((counter + 1) % (210 * 64)) as u16;
         let am = (if counter < 105 * 64 {
@@ -482,9 +406,6 @@ impl Opl2 {
         let pm = [8, 4, 0, -4, -8, -4, 0, 4][((self.pm_clock >> 10) & 7) as usize]
             >> (((self.registers[0xbd] >> 6) & 1) ^ 1);
         self.pm_clock = self.pm_clock.wrapping_add(1);
-        if self.silent {
-            return 0;
-        }
         for op in &mut self.operators {
             op.clock(self.envelope_clock, pm);
         }
@@ -609,53 +530,25 @@ const INCREMENT: [u32; 64] = [
 mod silent_tests {
     use super::*;
 
-    fn scalar(opl: &mut Opl2, now: u64) -> i16 {
-        while opl.next_sample <= now {
-            opl.timers_until(opl.next_sample);
-            opl.output = opl.clock();
-            opl.next_sample += SAMPLE_TICKS;
-        }
-        opl.timers_until(now);
-        opl.output
-    }
-
     #[test]
-    fn silent_skip_preserves_noise_lfo_and_csm_wakeup() {
-        let mut fast = Opl2::default();
-        let mut reference = Opl2::default();
-        for n in [9, 4096, 4097, 65539, 131080] {
-            let now = n * SAMPLE_TICKS + 13;
-            assert_eq!(fast.advance(now), scalar(&mut reference, now));
-            fast.commit_silence();
-            assert_eq!(
-                (
-                    fast.noise,
-                    fast.am_clock,
-                    fast.pm_clock,
-                    fast.envelope_clock,
-                    fast.prepare_count
-                ),
-                (
-                    reference.noise,
-                    reference.am_clock,
-                    reference.pm_clock,
-                    reference.envelope_clock,
-                    reference.prepare_count
-                ),
-            );
+    fn silent_chip_keeps_timer_b_phase_and_wakes_on_csm() {
+        let mut opl = Opl2::default();
+        let reset = 7 * SAMPLE_TICKS + 37;
+        opl.reset(reset);
+        let now = reset + 131080 * SAMPLE_TICKS + 13;
+        assert_eq!(opl.advance(now), 0);
+        // Timer A counts eight samples. Timer B's divider is eight samples in.
+        for (reg, value) in [(8, 0x80), (2, 0xfe), (3, 0xff), (4, 3)] {
+            opl.address(reg);
+            opl.write(value, now);
         }
-        let origin = 131081 * SAMPLE_TICKS;
-        for opl in [&mut fast, &mut reference] {
-            for (reg, value) in [(8, 0x80), (2, 0xfe), (4, 1)] {
-                opl.address(reg);
-                opl.write(value, origin - 1);
-            }
-        }
-        for i in 0..600 {
-            let now = origin + i * SAMPLE_TICKS / 3;
-            assert_eq!(fast.advance(now), scalar(&mut reference, now));
-            assert_eq!(fast.status(), reference.status());
-            assert_eq!(fast.operators[0].key, reference.operators[0].key);
-        }
+        let due = now + 8 * SAMPLE_TICKS;
+        assert_eq!(opl.advance(due - 1), 0);
+        assert_eq!(opl.status(), 6);
+        opl.advance(due);
+        assert_eq!(opl.status(), 0xe6);
+        assert!(!opl.operators[0].key);
+        opl.advance(due + SAMPLE_TICKS - 13);
+        assert!(opl.operators[0].key);
     }
 }
