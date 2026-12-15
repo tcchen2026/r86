@@ -65,6 +65,13 @@ pub fn start(logs: &Path, vm: &Vm) {
     // Usually there is none.
     let _ = std::fs::remove_file(&path);
     let exe = std::env::current_exe().map_or_else(|_| "r86".into(), |exe| file_name(&exe));
+    let resolved = if vm.jit_enabled() {
+        "JIT"
+    } else {
+        "interpreter"
+    };
+    #[cfg(whp)]
+    let resolved = if vm.use_whp() { "WHP" } else { resolved };
     let header = format!(
         "r86 {} ({exe}, {} {})\n\
          VM {}: {}, {} MiB, engine {} ({}), disk {}, CD {}, network {}\n\
@@ -76,11 +83,7 @@ pub fn start(logs: &Path, vm: &Vm) {
         vm.os,
         vm.memory,
         vm.engine,
-        if vm.jit_enabled() {
-            "JIT"
-        } else {
-            "interpreter"
-        },
+        resolved,
         file_name(&vm.disk),
         vm.iso.as_deref().map_or_else(|| "empty".into(), file_name),
         if vm.network { "on" } else { "off" },
@@ -277,7 +280,11 @@ pub fn fatal(error: &str, machine: Option<&mut Machine>, eip: Option<u32>) -> Op
         let mut text = run.head(error);
         let tail = machine.map(|machine| machine_report(&mut text, machine, eip));
         run.events_into(&mut text);
-        text.push_str(&tail.unwrap_or_default());
+        if let Some(tail) = tail {
+            text.push_str(&tail);
+            // Keep the UI error visible when sharing the tail of a long register dump.
+            let _ = writeln!(text, "\nFailure: {error}");
+        }
         run.write(&text)
     })
 }
@@ -352,7 +359,7 @@ impl Run {
 
 /// Appends the machine's state to `text`, with the code at `eip` or else
 /// the CPU's; returns the long sections that go after the events: the
-/// serial output and the whole CPU.
+/// serial output and the engine's CPU report.
 fn machine_report(text: &mut String, machine: &mut Machine, eip: Option<u32>) -> String {
     let eip = eip.unwrap_or(machine.cpu().eip);
     let _ = writeln!(
@@ -409,7 +416,7 @@ fn machine_report(text: &mut String, machine: &mut Machine, eip: Option<u32>) ->
     if !serial.is_empty() {
         let _ = writeln!(tail, "\nSerial output, the last {SERIAL} bytes:\n{serial}");
     }
-    let _ = writeln!(tail, "\nCPU:\n{:#?}", machine.cpu());
+    let _ = writeln!(tail, "\nCPU:\n{}", machine.cpu_dump());
     tail
 }
 
@@ -558,6 +565,7 @@ mod tests {
             Some(path.clone())
         );
         let fatal_text = std::fs::read_to_string(&path).unwrap();
+        assert!(fatal_text.ends_with("Failure: test failure\n"));
         end();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), fatal_text);
         std::fs::remove_file(path).unwrap();

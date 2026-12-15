@@ -19,7 +19,14 @@ pub const BIOS: &str = "bios.bin";
 // vm.toml used "interp" for the old host-dependent automatic default.
 // Explicit interpretation is stored as "interpreter"; CLI aliases are separate.
 fn stored_engine(engine: &str) -> &str {
-    if engine == "interp" { "auto" } else { engine }
+    match engine {
+        "interp" => "auto",
+        // Keep an x64 Windows VM's saved preference across builds with
+        // WHP disabled. Such builds always run the interpreter on x64.
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        "whp" => "auto",
+        _ => engine,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +235,10 @@ impl Vm {
         if !(1..=131072).contains(&self.disk_mib) {
             return Err("Disk capacity must be between 1 MiB and 128 GiB.".into());
         }
-        if !matches!(stored_engine(&self.engine), "auto" | "interpreter" | "jit") {
+        if !matches!(
+            stored_engine(&self.engine),
+            "auto" | "interpreter" | "jit" | "whp"
+        ) {
             return Err("Unknown CPU engine.".into());
         }
         if !matches!(self.boot_order.as_str(), "disk" | "cdrom") {
@@ -633,7 +643,41 @@ impl Vm {
         machine.set_jit_enabled(self.jit_enabled())?;
         machine.use_realtime_clock()?;
         machine.reset_bios();
+        #[cfg(whp)]
+        if self.use_whp() {
+            machine.enable_whp(self.whp_fxsr())?;
+        }
         Ok(machine)
+    }
+
+    // Only the NT-based Windows presets starting at Windows 2000 opt in.
+    // The OS field is the saved preset, independent of the VM name.
+    #[cfg(whp)]
+    pub fn use_whp(&self) -> bool {
+        self.engine == "whp" || (self.auto_whp() && Machine::whp_available())
+    }
+
+    // Windows 2000 can restore an uninitialized MXCSR when FXSR is
+    // advertised without SSE. Select its legacy x87 save/restore path.
+    #[cfg(whp)]
+    fn whp_fxsr(&self) -> bool {
+        self.os != "Windows 2000"
+    }
+
+    #[cfg(whp)]
+    fn auto_whp(&self) -> bool {
+        stored_engine(&self.engine) == "auto"
+            && matches!(
+                self.os.as_str(),
+                "Windows 2000"
+                    | "Windows XP"
+                    | "Windows Vista"
+                    | "Windows 7"
+                    | "Windows 8"
+                    | "Windows 8.1"
+                    | "Windows 10"
+                    | "Windows 11"
+            )
     }
 
     /// Resolve the native engine without rewriting the saved preference.
@@ -652,6 +696,40 @@ impl Vm {
 mod tests {
     use super::super::guest_os::PRESETS;
     use super::*;
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", not(whp)))]
+    #[test]
+    fn x64_interpreter_build_preserves_saved_engine_preferences() {
+        for engine in ["auto", "whp", "interpreter"] {
+            let mut vm = Vm::new(
+                Path::new("VMs"),
+                "Guest".into(),
+                super::super::guest_os::by_name("Windows 2000"),
+            );
+            vm.engine = engine.into();
+            let loaded = Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap()).unwrap();
+            assert_eq!(loaded.engine, engine);
+            assert!(!loaded.jit_enabled());
+        }
+    }
+
+    #[cfg(whp)]
+    #[test]
+    fn auto_whp_requires_an_eligible_windows_guest() {
+        for preset in PRESETS {
+            let mut vm = Vm::new(Path::new("VMs"), "Windows 2000".into(), preset);
+            let eligible = matches!(preset.id, "win2000" | "winxp");
+            assert_eq!(vm.auto_whp(), eligible, "{}", preset.name);
+            assert_eq!(vm.whp_fxsr(), preset.id != "win2000", "{}", preset.name);
+            vm.engine = "interpreter".into();
+            assert!(!vm.auto_whp());
+            assert!(!vm.use_whp());
+            vm.engine = "whp".into();
+            assert!(vm.use_whp());
+            let loaded = Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap()).unwrap();
+            assert_eq!(loaded.engine, "whp");
+        }
+    }
 
     #[test]
     fn refresh_hz_loads_auto_and_round_trips_only_supported_rates() {

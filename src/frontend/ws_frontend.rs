@@ -491,7 +491,7 @@ impl Service {
             "{{\"status\":{},\"execution\":{},\"cpu_dump\":\"{}\",\"vga_dump\":\"{}\",\"text\":\"{}\",\"serial_hex\":\"{}\",\"trace\":\"{}\",\"jit\":\"{}\",\"bus\":{},\"undefined_opcodes\":{},\"cpu_shutdown\":{}}}",
             status_json(machine, true),
             self.state(machine),
-            json_escape(&format!("{:#?}", machine.cpu())),
+            json_escape(&machine.cpu_dump()),
             json_escape(&machine.vga().register_report()),
             json_escape(&machine.text_snapshot()),
             hex_encode(&serial[serial.len().saturating_sub(16384)..]),
@@ -1832,7 +1832,7 @@ impl Remote {
             return Err(error);
         }
         let reset_count = machine.reset_count();
-        let result = machine.run_steps(budget);
+        let result = machine.run_realtime_slice(budget);
         self.service.after_run(machine, &result, reset_count);
         result
     }

@@ -1,5 +1,8 @@
 use alloc::vec::Vec;
 
+#[cfg(whp)]
+type Vram = crate::machine::Pages;
+#[cfg(not(whp))]
 type Vram = Vec<u8>;
 
 use font8x8::legacy::BASIC_LEGACY;
@@ -213,6 +216,9 @@ pub struct PcVga {
 
 impl PcVga {
     pub fn new() -> Self {
+        #[cfg(whp)]
+        let vram = Vram::new(VRAM_SIZE).expect("allocate VGA memory");
+        #[cfg(not(whp))]
         let vram = alloc::vec![0; VRAM_SIZE];
         Self::with_backing(vram)
     }

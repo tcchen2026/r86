@@ -33,6 +33,8 @@ apple = ["host", "toml/display"]
 # The Windows app (win32/, amd64 and arm64): VM library and VM windows on
 # Win32 and GDI, built with MinGW.
 win32-frontend = ["host", "toml/display"]
+# Experimental Windows x64 backend. Keep it out of regular desktop builds.
+whp = ["host", "windows/Win32_System_Hypervisor"]
 jit = ["dep:hashbrown", "dep:dlmalloc"]
 # ARM11 translation of protected-mode code with 16-bit code and stack segments.
 jit-arm32-pm16 = ["jit"]

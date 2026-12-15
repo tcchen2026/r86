@@ -2,6 +2,9 @@
 //!
 //! Discover with CPUID EAX=40000000h: EAX=40000000h and EBX:ECX:EDX contain
 //! the twelve ASCII bytes "r86r86r86r86". CPUID.1:ECX[31] remains clear.
+//! WHP advertises EAX=40000001h instead. Its user-mode tools invoke
+//! CPUID at leaf 40000001h with EDX=5286h and the same inputs and outputs.
+//! The extra leaf prevents a ring-3 port privilege fault on hardware.
 //! IN EAX,DX (EDh, 32-bit operand), DX=5286h, EAX=21363872h calls this
 //! protocol before the I/O permission check, in every CPU mode and CPL.
 //! ECX selects the command; EBX/ESI/EDI are reserved arguments. There is no

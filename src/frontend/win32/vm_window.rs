@@ -810,6 +810,10 @@ impl VmWindow {
             (false, _) | (_, State::Off) => "Powered off".to_string(),
             (_, State::Failed) => "Stopped".to_string(),
             (_, State::Paused) => "Paused".to_string(),
+            #[cfg(whp)]
+            (_, State::Running) if self.running.as_ref().is_some_and(|r| r.engine == "[WHP]") => {
+                "Running [WHP]".to_string()
+            }
             (_, State::Running) if self.ips >= 1_000_000 => {
                 format!("Running, {} MIPS", self.ips / 1_000_000)
             }

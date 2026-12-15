@@ -31,6 +31,15 @@ const ID_SHARE: i32 = 49;
 const ID_OK: i32 = IDOK.0;
 const ID_CANCEL: i32 = IDCANCEL.0;
 
+#[cfg(whp)]
+fn whp_selection(engine: &str) -> usize {
+    match engine {
+        "whp" => 1,
+        "interpreter" | "jit" => 2,
+        _ => 0,
+    }
+}
+
 struct EditVm {
     hwnd: HWND,
     vm: Vm,
@@ -121,15 +130,25 @@ impl EditVm {
         send_text(boot, CB_ADDSTRING, "CD first");
         self.select(ID_BOOT, (self.vm.boot_order == "cdrom") as usize);
         let engine = self.item(ID_ENGINE);
-        if r86::machine::DEFAULT_JIT {
-            send_text(engine, CB_ADDSTRING, "A64 JIT");
+        #[cfg(whp)]
+        {
+            for label in ["Auto", "WHP", "Interpreter"] {
+                send_text(engine, CB_ADDSTRING, label);
+            }
+            self.select(ID_ENGINE, whp_selection(&self.vm.engine));
         }
-        send_text(engine, CB_ADDSTRING, "Interpreter");
-        self.select(
-            ID_ENGINE,
-            (r86::machine::DEFAULT_JIT && !self.vm.wants_jit()) as usize,
-        );
-        enable(engine, r86::machine::DEFAULT_JIT);
+        #[cfg(not(whp))]
+        {
+            if r86::machine::DEFAULT_JIT {
+                send_text(engine, CB_ADDSTRING, "A64 JIT");
+            }
+            send_text(engine, CB_ADDSTRING, "Interpreter");
+            self.select(
+                ID_ENGINE,
+                (r86::machine::DEFAULT_JIT && !self.vm.wants_jit()) as usize,
+            );
+            enable(engine, r86::machine::DEFAULT_JIT);
+        }
         for (id, checked) in [
             (ID_NETWORK, self.vm.network),
             (ID_SHARE, self.vm.shared_folder),
@@ -227,11 +246,16 @@ impl EditVm {
         };
         let network = self.checked(ID_NETWORK);
         let shared_folder = self.checked(ID_SHARE);
-        let jit = self.selection(ID_ENGINE) == 0;
+        let selection = self.selection(ID_ENGINE);
         let vm = &mut self.vm;
         // Preserve auto and preferences copied from other hosts on unrelated edits.
-        if r86::machine::DEFAULT_JIT && jit != vm.wants_jit() {
-            vm.engine = if jit { "jit" } else { "interpreter" }.into();
+        #[cfg(whp)]
+        if selection != whp_selection(&vm.engine) {
+            vm.engine = ["auto", "whp", "interpreter"][selection].into();
+        }
+        #[cfg(not(whp))]
+        if r86::machine::DEFAULT_JIT && (selection == 0) != vm.wants_jit() {
+            vm.engine = if selection == 0 { "jit" } else { "interpreter" }.into();
         }
         vm.os = os.into();
         vm.memory = memory;

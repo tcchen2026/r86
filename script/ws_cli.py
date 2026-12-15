@@ -169,10 +169,13 @@ invalid operand forms are not recorded. These records stay in memory; a
 later fatal report includes them beside the unclaimed bus access records.
 
 ``diagnostics`` returns a read-only current snapshot and up to eight retained
-failure snapshots: complete CPU state, device status, stop/error cause, VGA text,
+failure snapshots: CPU report, device status, stop/error cause, VGA text,
 VGA register state (``vga_dump``, excluding VRAM),
 last 16 KiB of serial, the configured instruction trace and a ``jit`` report
 (empty if disabled), including native execution counts.
+On Windows x64 with WHP, the text in ``cpu_dump`` lists the build, advertised
+FXSR, active OSFXSR, general and segment registers, control registers,
+interrupt state and floating-point controls. It omits the x87 and XMM data.
 Apple builds append process-wide host instructions/cycles and guest steps to
 the trace text; zero counters mean unavailable (for example, a virtualized host).
 The macOS JIT report also includes write/execute permission transitions and their

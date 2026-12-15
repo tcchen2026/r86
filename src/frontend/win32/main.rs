@@ -62,6 +62,28 @@ mod ws_frontend;
 
 #[cfg(windows)]
 fn main() {
+    #[cfg(whp)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--whp-check")) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+        match r86::machine::Machine::whp_check() {
+            Ok(()) => {
+                ui::message_box(
+                    Default::default(),
+                    "WHP check passed. Both FNSAVE/FRSTOR and FXSAVE/FXRSTOR passed in 32-bit protected mode, along with IDE, MMIO, timer and PIC tests. No VM disks were opened.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Err(error) => {
+                ui::message_box(
+                    Default::default(),
+                    &format!("WHP check failed.\n\n{error}"),
+                    MB_OK | MB_ICONERROR,
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     library::run();
 }
 

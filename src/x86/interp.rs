@@ -470,7 +470,7 @@ const CPUID_FEATURE_EDX_MCA: u32 = 1 << 14;
 const CPUID_FEATURE_EDX_CMOV: u32 = 1 << 15;
 const CPUID_FEATURE_EDX_PSE36: u32 = 1 << 17;
 const CPUID_FEATURE_EDX_MMX: u32 = 1 << 23;
-const CPUID_FEATURE_EDX_FXSR: u32 = 1 << 24;
+pub(crate) const CPUID_FEATURE_EDX_FXSR: u32 = 1 << 24;
 const CPUID_FEATURES_EDX: u32 = CPUID_FEATURE_EDX_FPU
     | CPUID_FEATURE_EDX_VME
     | CPUID_FEATURE_EDX_DE
@@ -4314,7 +4314,7 @@ fn load_far_pointer<B: Bus>(
     Ok(())
 }
 
-fn cpuid(cpu: &mut Cpu) {
+pub(crate) fn cpuid(cpu: &mut Cpu) {
     let requested_leaf = cpu.reg(Reg32::Eax);
     let leaf = cpuid_leaf(requested_leaf, cpu.reg(Reg32::Ecx));
     if requested_leaf == 0x0000_0001 {
@@ -4478,7 +4478,7 @@ fn canonical_p6_msr_index(index: u32) -> u32 {
     index & P6_MSR_INDEX_MASK
 }
 
-fn rdmsr<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<(), StepError> {
+pub(crate) fn rdmsr<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<(), StepError> {
     control_privilege_check(cpu, eip)?;
     let index = canonical_p6_msr_index(cpu.reg(Reg32::Ecx));
     let value = match index {
@@ -4526,7 +4526,7 @@ fn rdmsr<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<(), StepError> 
     Ok(())
 }
 
-fn wrmsr<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<(), StepError> {
+pub(crate) fn wrmsr<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<(), StepError> {
     control_privilege_check(cpu, eip)?;
     let index = canonical_p6_msr_index(cpu.reg(Reg32::Ecx));
     let value = ((cpu.reg(Reg32::Edx) as u64) << 32) | cpu.reg(Reg32::Eax) as u64;

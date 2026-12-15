@@ -20,6 +20,13 @@ fn main() {
     {
         ctr_platform();
     }
+    println!("cargo::rustc-check-cfg=cfg(whp)");
+    if env::var_os("CARGO_FEATURE_WHP").is_some()
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        println!("cargo::rustc-cfg=whp");
+    }
     println!("cargo::rustc-check-cfg=cfg(a64_jit)");
     println!("cargo::rustc-check-cfg=cfg(arm32_pm16)");
     if env::var_os("CARGO_FEATURE_JIT_ARM32_PM16").is_some()

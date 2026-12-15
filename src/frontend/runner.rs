@@ -101,6 +101,8 @@ pub struct Shared {
 }
 
 pub struct Running {
+    #[cfg(whp)]
+    pub engine: &'static str,
     pub shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     #[cfg(feature = "apple")]
@@ -181,7 +183,7 @@ impl Running {
                 })();
                 match core {
                     Ok(core) => {
-                        if ready.send(Ok(())).is_ok() {
+                        if ready.send(Ok(core.machine.engine_label())).is_ok() {
                             core.run(lock_file);
                         }
                     }
@@ -195,14 +197,19 @@ impl Running {
             .map_err(|err| format!("Cannot start the VM thread: {err}"))?;
         // Preserve synchronous launch errors without constructing native state
         // on the app thread. Stop/reset/media commands already use Shared.input.
-        if let Err(error) = started
+        let _engine = match started
             .recv()
             .unwrap_or_else(|_| Err("VM thread failed during startup".into()))
         {
-            let _ = thread.join();
-            return Err(error);
-        }
+            Ok(engine) => engine,
+            Err(error) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+        };
         Ok(Self {
+            #[cfg(whp)]
+            engine: _engine,
             shared,
             thread: Some(thread),
             #[cfg(feature = "apple")]
@@ -472,7 +479,7 @@ impl Core {
             }
             let report = match &mut self.remote {
                 Some(remote) => remote.run_slice(&mut self.machine, SLICE_STEPS)?,
-                None => self.machine.run_steps(SLICE_STEPS)?,
+                None => self.machine.run_realtime_slice(SLICE_STEPS)?,
             };
             run_log::poll(&self.machine);
             self.pump_audio();

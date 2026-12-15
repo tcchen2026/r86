@@ -4,7 +4,11 @@
 mod bus_diagnostics;
 mod clock;
 mod magic;
+#[cfg(whp)]
+mod whp;
 pub use magic::{DisplayMode, DisplayResult, RECOMMENDED_CARDPUTER_MODE, RECOMMENDED_DESKTOP_MODE};
+#[cfg(whp)]
+pub(crate) use whp::Pages;
 #[cfg(test)]
 mod sound_tests;
 #[cfg(test)]
@@ -384,6 +388,9 @@ trait TraceSink {
 pub const DEBUG_MEMORY_LIMIT: usize = 64 * 1024;
 
 pub struct Machine {
+    // Drop the partition and its timer before freeing the mapped buffers.
+    #[cfg(whp)]
+    whp: Option<Box<whp::Engine>>,
     cpu: Cpu,
     bus: HostBus,
     trace: TraceStore,
@@ -475,6 +482,18 @@ impl Machine {
     pub fn cpu(&self) -> &Cpu {
         &self.cpu
     }
+
+    /// Text for diagnostics and fatal reports. Hardware owns state that
+    /// never enters the interpreter's CPU structure.
+    #[cfg(feature = "host")]
+    pub fn cpu_dump(&self) -> String {
+        #[cfg(whp)]
+        if let Some(engine) = &self.whp {
+            return engine.cpu_dump(self);
+        }
+        format!("{:#?}", self.cpu)
+    }
+
     pub fn ram(&self) -> &[u8] {
         &self.bus.ram
     }
@@ -703,6 +722,8 @@ impl Machine {
             .boot_image
             .as_ref()
             .ok_or("reset requested without a boot image")?;
+        #[cfg(whp)]
+        let whp_fxsr = self.whp.take().map(|engine| engine.advertise_fxsr);
         self.bus.reset(self.step);
         self.cpu = Cpu::new();
         for (base, bytes) in &self.roms {
@@ -742,6 +763,10 @@ impl Machine {
             }
             #[cfg(not(feature = "host"))]
             BootImage::Preloaded => unreachable!(),
+        }
+        #[cfg(whp)]
+        if let Some(advertise_fxsr) = whp_fxsr {
+            self.enable_whp(advertise_fxsr)?;
         }
         self.boots += 1;
         Ok(())
@@ -1230,6 +1255,8 @@ impl Machine {
 
     fn from_parts(cpu: Cpu, bus: HostBus, trace_mode: TraceMode, perf_mode: PerfMode) -> Self {
         let mut machine = Self {
+            #[cfg(whp)]
+            whp: None,
             cpu,
             bus,
             trace: TraceStore::None(NullTrace),
@@ -1252,6 +1279,10 @@ impl Machine {
 
     /// The engine selected for this run, including whether its backend is compiled in.
     pub fn engine_label(&self) -> &'static str {
+        #[cfg(whp)]
+        if self.whp.is_some() {
+            return "[WHP]";
+        }
         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
         if self.wasm_jit.is_some() {
             return "[WASMJIT]";
@@ -1460,6 +1491,10 @@ impl Machine {
     }
 
     pub fn step_once(&mut self) -> Result<GuestStepStatus, String> {
+        #[cfg(whp)]
+        if self.whp.is_some() {
+            return Err("WHP does not support interpreter single stepping.".into());
+        }
         self.bus.sample_device_clock(self.step);
         self.bus.sync_ioram(&mut self.cpu);
         if self.powered_off() {
@@ -1514,10 +1549,25 @@ impl Machine {
         self.run_steps_impl::<true>(budget)
     }
 
+    /// Interactive frontends may use an engine without an instruction counter.
+    /// Exact-step requests always use run_steps and remain separately checked.
+    #[cfg(feature = "host")]
+    pub fn run_realtime_slice(&mut self, budget: u64) -> Result<RunReport, String> {
+        #[cfg(whp)]
+        if self.whp.is_some() {
+            return self.run_whp_slice();
+        }
+        self.run_steps(budget)
+    }
+
     fn run_steps_impl<const YIELD_SERIAL: bool>(
         &mut self,
         budget: u64,
     ) -> Result<RunReport, String> {
+        #[cfg(whp)]
+        if self.whp.is_some() {
+            return Err("WHP does not support exact instruction budgets.".into());
+        }
         self.bus.sample_device_clock(self.step);
         let start_step = self.step;
         if self.powered_off() {
@@ -2277,7 +2327,9 @@ struct TrackedWriteStats {
     page_table_frame: u64,
 }
 
-#[cfg(all(feature = "host", not(target_os = "horizon")))]
+#[cfg(whp)]
+type MachineRam = Pages;
+#[cfg(all(feature = "host", not(target_os = "horizon"), not(whp)))]
 type MachineRam = Vec<u8>;
 #[cfg(all(feature = "host", target_os = "horizon"))]
 use crate::horizon::GuestRam as MachineRam;
@@ -2287,7 +2339,9 @@ type MachineRam = &'static mut [u8];
 fn allocate_ram(size: usize) -> Result<MachineRam, String> {
     #[cfg(all(feature = "host", target_os = "horizon"))]
     return crate::horizon::GuestRam::new(size);
-    #[cfg(all(feature = "host", not(target_os = "horizon")))]
+    #[cfg(whp)]
+    return Pages::new(size);
+    #[cfg(all(feature = "host", not(target_os = "horizon"), not(whp)))]
     {
         Ok(vec![0; size])
     }
