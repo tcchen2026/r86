@@ -2090,9 +2090,7 @@ fn page_fault<T>(
     if reserved {
         code |= PFEC_RSVD;
     }
-    if matches!(access, AccessKind::Execute) {
-        code |= PFEC_INSTR;
-    }
+    // Retro reserves I/D. An execute fault reports it only with SMEP or PAE + NXE.
     Err(Fault::Page(PageFault { linear, code }))
 }
 
@@ -3697,7 +3695,7 @@ mod tests {
     }
 
     #[test]
-    fn user_mode_instruction_fault_sets_user_pfec_bit() {
+    fn user_instruction_page_fault_reports_only_the_retro_user_bit() {
         let mut ram = Ram::new();
         ram.write_u32(0x1004, 0x2000 | PTE_PRESENT | PTE_WRITE | PTE_USER);
 
@@ -3721,8 +3719,24 @@ mod tests {
             panic!("expected page fault");
         };
         assert_eq!(page.linear.0, 0x0040_0000);
-        assert_eq!(page.code & PFEC_PRESENT, 0);
-        assert_ne!(page.code & PFEC_USER, 0);
+        assert_eq!(cpu.cr2, page.linear.0);
+        assert_eq!(page.code, PFEC_USER);
+    }
+
+    #[test]
+    fn pae_supervisor_instruction_page_fault_has_zero_error_code() {
+        let mut ram = Ram::new();
+        let mut cpu = pae_cpu();
+        let linear = LinearAddr(0x4567);
+        let page = expect_page_fault(read_linear_u8_at_cpl(
+            &mut cpu,
+            &mut ram,
+            linear,
+            AccessKind::Execute,
+            0,
+        ));
+        assert_eq!(cpu.cr2, linear.0);
+        assert_eq!(page.code, 0);
     }
 
     #[test]
@@ -3916,7 +3930,7 @@ mod tests {
     }
 
     #[test]
-    fn pse_4m_execute_permission_fault_records_user_access() {
+    fn pse_4m_execute_permission_page_fault_records_user_access() {
         let mut ram = Ram::with_size(0x0080_0000);
         ram.write_u32(PD_BASE + 4, 0x0040_0000 | PSE_PRESENT | PTE_WRITE);
 
@@ -3931,10 +3945,7 @@ mod tests {
 
         assert_eq!(page.linear.0, 0x0040_1000);
         assert_eq!(cpu.cr2, 0x0040_1000);
-        assert_eq!(
-            page.code & (PFEC_PRESENT | PFEC_USER | PFEC_WRITE),
-            PFEC_PRESENT | PFEC_USER
-        );
+        assert_eq!(page.code, PFEC_PRESENT | PFEC_USER);
         assert_eq!(ram.read_u32(PD_BASE + 4) & PTE_ACCESSED, 0);
     }
 

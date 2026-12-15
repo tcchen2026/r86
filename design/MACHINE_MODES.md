@@ -67,10 +67,9 @@ storage.
 ## Rules
 
 1. **Retro is the default** and the mode of every existing VM, seed and
-   benchmark. Nothing about Modern changes a Retro machine's guest-visible
-   behaviour, with two recorded exceptions: the page-fault error code's
-   instruction-fetch bit becomes correct on both (debt CPU-2 in
-   [IMPLEMENTATION_DEBT.md](IMPLEMENTATION_DEBT.md)), and SSE and SSE2
+   benchmark. Modern must preserve Retro guest behaviour. Retro clears the
+   instruction-fetch bit in page-fault error codes. The planned Modern mode
+   sets it on a fetch fault when SMEP or PAE with NXE is enabled. SSE and SSE2
    execute on Retro without being reported, because the interpreter is too
    slow for guests to choose SSE paths (user, 2026-11-15). Their
    floating-point exceptions always behave as masked (debt SSE-1).
