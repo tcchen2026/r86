@@ -178,7 +178,8 @@ struct SessionLifetimeCheck {
         _ = NSApplication.shared
         let machine = Machine(directory: "/unused", name: "Lifetime check", os: "Other", engine: .auto,
                               memoryMiB: 16, disk: "/unused/disk.vhd", diskMiB: 1, iso: nil,
-                              cdrom: true, bootOrder: "disk", volume: 0, network: false, notes: "")
+                              cdrom: true, bootOrder: "disk", volume: 0, network: false,
+                              sharedFolder: false, notes: "")
         let session = try Session(machine: machine)
         let view = GuestNSView(frame: .zero)
         view.session = session
