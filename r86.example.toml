@@ -11,6 +11,7 @@ clock = "realtime"
 # hdd = "/path/to/disk.vhd"
 # hdd-writable = true
 # boot-order = "cdrom"
+# skip-boot-wait = true  # Skip the 3 s SeaBIOS splash and ESC prompt in SDL2 and the web console.
 # no-cdrom = true
 
 # Optional firmware overrides; otherwise use the executable's directory.

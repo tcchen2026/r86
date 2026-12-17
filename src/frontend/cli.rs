@@ -119,13 +119,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
                 .map_err(|err| format!("failed to read VGA BIOS {}: {err}", vga_bios.display()))?;
             machine.load_option_rom(0x000c_0000, &rom)?;
         }
-        // The splash adds 3 s to every boot: only for someone watching, never
-        // for deterministic runs, tests or headless benchmarks.
-        if display == FirmwareDisplay::Vga
-            && args.vga_bios.is_some()
-            && args.realtime_clock
-            && (args.ws_listen.is_some() || args.sdl2)
-        {
+        if args.show_boot_splash() {
             machine.enable_boot_splash();
         }
         machine
@@ -857,6 +851,7 @@ struct Args {
     tools_iso: PathBuf,
     no_cdrom: bool,
     boot_order: Option<BootOrder>,
+    skip_boot_wait: bool,
     boot: BootMode,
     bios: PathBuf,
     vga_bios: Option<PathBuf>,
@@ -920,6 +915,7 @@ impl Args {
         let mut tools_iso = executable.with_file_name("r86_tools.iso");
         let mut no_cdrom = false;
         let mut boot_order = None;
+        let mut skip_boot_wait = false;
         let mut jit = DEFAULT_JIT;
         let mut realtime_clock = true;
         let mut clock_ticks_per_step = None;
@@ -980,6 +976,7 @@ impl Args {
                 "--iso" => iso = Some(take_value(&mut args, "--iso")?),
                 "--tools-iso" => tools_iso = take_value(&mut args, "--tools-iso")?.into(),
                 "--no-cdrom" => no_cdrom = true,
+                "--skip-boot-wait" => skip_boot_wait = true,
                 "--boot-order" => {
                     boot_order = Some(match take_value(&mut args, "--boot-order")?.as_str() {
                         "disk" => BootOrder::DiskFirst,
@@ -1319,6 +1316,7 @@ impl Args {
             tools_iso,
             no_cdrom,
             boot_order,
+            skip_boot_wait,
             jit,
             realtime_clock,
             #[cfg(feature = "clock-rate")]
@@ -1373,6 +1371,14 @@ impl Args {
                 FirmwareDisplay::Serial
             })
     }
+
+    fn show_boot_splash(&self) -> bool {
+        !self.skip_boot_wait
+            && self.realtime_clock
+            && (self.ws_listen.is_some() || self.sdl2)
+            && self.vga_bios.is_some()
+            && self.effective_firmware_display() == FirmwareDisplay::Vga
+    }
 }
 
 fn take_value(
@@ -1410,7 +1416,7 @@ fn bootsync_script() -> Vec<u8> {
 }
 
 fn usage() -> String {
-    "usage: cargo run --bin r86-run -- [--config FILE.toml] [--cpu-engine auto|jit|interpreter|interp] [--no-jit] [--clock realtime|deterministic] [--clock-ticks-per-step N [--clock-rate-from-step STEP]] [--iso FILE|--no-cdrom] [--tools-iso FILE] [--boot-linux-kernel FILE --boot-linux-initrd FILE] [--boot-order disk|cdrom] [--bootsector FILE] [--bios FILE] [--vga-bios FILE|--no-vga-bios] [--hdd IMAGE] [--hdd-writable|--hdd-frozen] [--audio-wav PATH] [--usb-tablet] [--net none|user] [--share-dir DIR] [--net-forward tcp:HOSTPORT:GUESTPORT] [--do-not-exit-when-poweroff] [--firmware-display serial|vga] [--mem-mib 128] [--steps N] [--measure-from-step N] [--cmdline TEXT] [--host-decompress-kernel] [--guest-decompress-initrd] [--initrd-file HOST:GUEST[:MODE]] [--initrd-tree HOST[:GUEST]] [--bootlocal-command TEXT] [--serial-input TEXT] [--serial-input-file PATH] [--serial-input-after TEXT] [--serial-command TEXT] [--expect-serial TEXT] [--dump-initrd PATH] [--dump-prepared-iso PATH] [--ws-listen ADDR] [--ws-slice-steps N] [--ws-record PATH] [--term|--sdl2] [--sdl2-slice-steps N] [--sdl2-scale N] [--refresh-hz 0|10|20|30|60] [--sdl2-grab-mouse] [--replay PATH] [--minimal-ring] [--debug-ring] [--perf-counters] [--print-frame-hash] [--expect-frame-hash HEX]\n       r86-run --create-vhd disk.vhd --size-mib 8192\n\nBoot: BIOS by default, with an empty CD-ROM drive and no hard disk.\nBIOS defaults: bios.bin and vgabios-stdvga.bin beside the executable.\nLinux boot: supply both --boot-linux-kernel and --boot-linux-initrd as external files.\n--iso inserts a CD-ROM image; --no-cdrom removes the drive.\n--tools-iso selects the web console tools disc; defaults to r86_tools.iso beside the executable, optional at startup.\nCPU: auto selects JIT whenever available; interpreter or interp forces interpretation.\n--no-jit forces the interpreter, overriding --cpu-engine.\nClock: realtime by default; deterministic uses instruction ticks for tests/replay.\n--replay FILE accepts recorded WebSocket JSON lines or STEP SET2_HEX_BYTES lines; # comments and STEP !shot NAME markers are ignored. Inputs are delivered at exact committed steps, including the final step; requires a deterministic batch run.\n--measure-from-step N reports cumulative JIT counters at N and wall/user/sys time for N..--steps (CPU time on Unix). Requires a deterministic batch run.\nHDD images: dynamic VHD or raw; --hdd-writable persists guest writes.\n--hdd-frozen requires --hdd and a read-only base; writes stay in memory across guest reboots, then are discarded on process exit. No cap beyond disk capacity; incompatible with --hdd-writable.\nUSB tablet: off by default. --usb-tablet adds PIIX3 UHCI and an absolute HID pointer.\nNetwork: off by default. --net user supplies IPv4 TCP, DHCP and DNS A; forwards bind 127.0.0.1. --share-dir DIR gives this VM read/write SMB1 access to DIR at 10.0.2.4.\nBoot splash: BIOS boots in the web console or SDL2 with the realtime clock show r86's logo for 3 s (ESC: boot menu).\nPower-off: flush disks and exit by default; --do-not-exit-when-poweroff keeps the process alive. --ws-listen always stays up.\nPrecedence: built-in defaults < TOML < CLI (regardless of --config position).\nValue options accept --name=value; flags accept --flag=true or --flag=false.\nTOML keys match long option names without --; relative paths use the working directory.\nRepeated CLI inputs replace the corresponding TOML list. See design/CONFIGURATION.md.".to_string()
+    "usage: cargo run --bin r86-run -- [--config FILE.toml] [--cpu-engine auto|jit|interpreter|interp] [--no-jit] [--clock realtime|deterministic] [--clock-ticks-per-step N [--clock-rate-from-step STEP]] [--iso FILE|--no-cdrom] [--tools-iso FILE] [--boot-linux-kernel FILE --boot-linux-initrd FILE] [--boot-order disk|cdrom] [--skip-boot-wait] [--bootsector FILE] [--bios FILE] [--vga-bios FILE|--no-vga-bios] [--hdd IMAGE] [--hdd-writable|--hdd-frozen] [--audio-wav PATH] [--usb-tablet] [--net none|user] [--share-dir DIR] [--net-forward tcp:HOSTPORT:GUESTPORT] [--do-not-exit-when-poweroff] [--firmware-display serial|vga] [--mem-mib 128] [--steps N] [--measure-from-step N] [--cmdline TEXT] [--host-decompress-kernel] [--guest-decompress-initrd] [--initrd-file HOST:GUEST[:MODE]] [--initrd-tree HOST[:GUEST]] [--bootlocal-command TEXT] [--serial-input TEXT] [--serial-input-file PATH] [--serial-input-after TEXT] [--serial-command TEXT] [--expect-serial TEXT] [--dump-initrd PATH] [--dump-prepared-iso PATH] [--ws-listen ADDR] [--ws-slice-steps N] [--ws-record PATH] [--term|--sdl2] [--sdl2-slice-steps N] [--sdl2-scale N] [--refresh-hz 0|10|20|30|60] [--sdl2-grab-mouse] [--replay PATH] [--minimal-ring] [--debug-ring] [--perf-counters] [--print-frame-hash] [--expect-frame-hash HEX]\n       r86-run --create-vhd disk.vhd --size-mib 8192\n\nBoot: BIOS by default, with an empty CD-ROM drive and no hard disk.\nBIOS defaults: bios.bin and vgabios-stdvga.bin beside the executable.\nLinux boot: supply both --boot-linux-kernel and --boot-linux-initrd as external files.\n--iso inserts a CD-ROM image; --no-cdrom removes the drive.\n--tools-iso selects the web console tools disc; defaults to r86_tools.iso beside the executable, optional at startup.\nCPU: auto selects JIT whenever available; interpreter or interp forces interpretation.\n--no-jit forces the interpreter, overriding --cpu-engine.\nClock: realtime by default; deterministic uses instruction ticks for tests/replay.\n--replay FILE accepts recorded WebSocket JSON lines or STEP SET2_HEX_BYTES lines; # comments and STEP !shot NAME markers are ignored. Inputs are delivered at exact committed steps, including the final step; requires a deterministic batch run.\n--measure-from-step N reports cumulative JIT counters at N and wall/user/sys time for N..--steps (CPU time on Unix). Requires a deterministic batch run.\nHDD images: dynamic VHD or raw; --hdd-writable persists guest writes.\n--hdd-frozen requires --hdd and a read-only base; writes stay in memory across guest reboots, then are discarded on process exit. No cap beyond disk capacity; incompatible with --hdd-writable.\nUSB tablet: off by default. --usb-tablet adds PIIX3 UHCI and an absolute HID pointer.\nNetwork: off by default. --net user supplies IPv4 TCP, DHCP and DNS A; forwards bind 127.0.0.1. --share-dir DIR gives this VM read/write SMB1 access to DIR at 10.0.2.4.\nBoot splash: BIOS boots in the web console or SDL2 with the realtime clock show r86's logo for 3 s (ESC: boot menu). --skip-boot-wait skips this prompt.\nPower-off: flush disks and exit by default; --do-not-exit-when-poweroff keeps the process alive. --ws-listen always stays up.\nPrecedence: built-in defaults < TOML < CLI (regardless of --config position).\nValue options accept --name=value; flags accept --flag=true or --flag=false.\nTOML keys match long option names without --; relative paths use the working directory.\nRepeated CLI inputs replace the corresponding TOML list. See design/CONFIGURATION.md.".to_string()
 }
 
 #[cfg(test)]
@@ -1633,6 +1639,29 @@ mod tests {
             assert!(config.parse(&[&format!("--net-forward={value}")]).is_err());
         }
         assert!(config.parse(&["--replay=unused"]).is_err());
+    }
+
+    #[test]
+    fn skip_boot_wait_only_disables_the_interactive_firmware_splash() {
+        let config = TestConfig::new("sdl2 = true\n");
+        assert!(config.parse(&[]).unwrap().show_boot_splash());
+        for arg in [
+            "--skip-boot-wait",
+            "--clock=deterministic",
+            "--firmware-display=serial",
+            "--no-vga-bios",
+            "--sdl2=false",
+        ] {
+            assert!(!config.parse(&[arg]).unwrap().show_boot_splash(), "{arg}");
+        }
+        let config = TestConfig::new("ws-listen = '127.0.0.1:8765'\nskip-boot-wait = true\n");
+        assert!(!config.parse(&[]).unwrap().show_boot_splash());
+        assert!(
+            config
+                .parse(&["--skip-boot-wait=false"])
+                .unwrap()
+                .show_boot_splash()
+        );
     }
 
     #[test]

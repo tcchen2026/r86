@@ -1,6 +1,5 @@
 """Regression checks for false endpoints and misleading benchmark reports."""
 
-import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -8,12 +7,27 @@ import unittest
 from unittest.mock import patch
 
 from common import finish_report, new_report, output_directory, qemu_identity, save_report
+from reactos_livecd_boot_to_langsel import endpoint
+from reactos_livecd_boot_to_langsel.run import prepare_no_wait_iso
 
-ROOT = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location(
-    "langsel_endpoint", ROOT / "reactos_livecd_boot_to_langsel/endpoint.py")
-endpoint = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(endpoint)
+
+class BootWaitTests(unittest.TestCase):
+    def test_only_the_timeout_digit_changes_on_the_prepared_disc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "original.iso"
+            output = Path(directory) / "prepared.iso"
+            ini = b"[FREELOADER]\r\nDefaultOS=LiveCD\r\nTimeOut=3 ; 5 was default\r\n"
+            disc = bytes(2048) + ini + b"TimeOut=3 elsewhere"
+            source.write_bytes(disc)
+            prepare_no_wait_iso(source, output)
+            self.assertEqual(output.read_bytes(), disc.replace(b"TimeOut=3", b"TimeOut=0", 1))
+            self.assertEqual(source.read_bytes(), disc)
+            with self.assertRaises(FileExistsError):
+                prepare_no_wait_iso(source, source)
+            for invalid in (b"other", b"x" + ini, ini.ljust(2048, b"\0") + ini):
+                source.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    prepare_no_wait_iso(source, output)
 
 
 class EndpointTests(unittest.TestCase):

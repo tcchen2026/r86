@@ -13,6 +13,7 @@ enum Kind {
 fn kind(key: &str) -> Option<Kind> {
     Some(match key {
         "no-cdrom"
+        | "skip-boot-wait"
         | "no-vga-bios"
         | "hdd-writable"
         | "hdd-frozen"

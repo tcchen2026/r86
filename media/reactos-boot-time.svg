@@ -1,28 +1,73 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" aria-labelledby="t d">
-<title id="t">ReactOS 0.4.15 LiveCD boot time: r86, QEMU and tiny386</title>
-<desc id="d">Seconds from power-on to the language-selection dialog, lower is better. Raspberry Pi 5 with JIT: r86 30.0 s, QEMU TCG 82.0 s. Raspberry Pi 5 interpreter only: r86 212.1 s, QEMU TCTI 424.0 s. x86_64 PC interpreter only: r86 98.4 s, tiny386 120.1 s.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="389" viewBox="0 0 820 389" role="img" aria-labelledby="title desc">
+<title id="title">ReactOS 0.4.15 LiveCD boot time on Raspberry Pi 5</title>
+<desc id="desc">Shorter is better.</desc>
 <style>
-svg { --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --muted:#898781; --grid:#e1e0d9; --axis:#c3c2b7; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-@media (prefers-color-scheme: dark) {
-  svg { --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --grid:#2c2c2a; --axis:#383835; --s1:#3987e5; --s2:#d95926; --s3:#199e70; }
+svg {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  --bg: #ffffff; --ink: #162234; --muted: #536276; --line: #dce2e9;
+  --r86: #176cd5; --qemu: #d5612b;
 }
-.bg { fill: var(--surface); }
-.title { fill: var(--ink); font-size: 18px; font-weight: 600; }
-.sub, .label { fill: var(--ink2); font-size: 13px; }
-.group { fill: var(--ink); font-size: 13px; font-weight: 600; }
-.value { fill: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
-.tick, .note { fill: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.grid { stroke: var(--grid); stroke-width: 1; }
-.axis { stroke: var(--axis); stroke-width: 1; }
-.s1 { fill: var(--s1); } .s2 { fill: var(--s2); } .s3 { fill: var(--s3); }
+@media (prefers-color-scheme: dark) {
+  svg {
+    --bg: #0d1117; --ink: #edf3fa; --muted: #afbbcb; --line: #303c4b;
+    --r86: #60a5fa; --qemu: #ff935e;
+  }
+}
+text { fill: var(--ink); font-size: 15px; }
+.heading { font-size: 22px; font-weight: 700; }
+.group { font-weight: 700; font-size: 16px; }
+.label, .median { font-weight: 600; }
+.note, .detail, .sample { fill: var(--muted); }
+.note, .sample { font-size: 14px; }
+.detail { font-size: 13px; }
+.rule { stroke: var(--line); }
+.r86 { fill: var(--r86); }
+.qemu { fill: var(--qemu); }
 </style>
-<rect class="bg" width="760" height="420" rx="12"/>
-<text class="title" x="20" y="34">ReactOS 0.4.15 LiveCD: power-on to language selection</text>
-<text class="sub" x="20" y="56">128 MiB guest. Seconds, lower is better.</text>
-<rect class="s1" x="20" y="72" width="10" height="10" rx="2"/><text class="label" x="36" y="81">r86</text>
-<rect class="s2" x="76" y="72" width="10" height="10" rx="2"/><text class="label" x="92" y="81">QEMU-UTM 10.0.2</text>
-<rect class="s3" x="214" y="72" width="10" height="10" rx="2"/><text class="label" x="230" y="81">tiny386</text>
-<line class="axis" x1="180.0" y1="100" x2="180.0" y2="362"/><text class="tick" x="180.0" y="380" text-anchor="middle">0</text><line class="grid" x1="291.1" y1="100" x2="291.1" y2="362"/><text class="tick" x="291.1" y="380" text-anchor="middle">100</text><line class="grid" x1="402.2" y1="100" x2="402.2" y2="362"/><text class="tick" x="402.2" y="380" text-anchor="middle">200</text><line class="grid" x1="513.3" y1="100" x2="513.3" y2="362"/><text class="tick" x="513.3" y="380" text-anchor="middle">300</text><line class="grid" x1="624.4" y1="100" x2="624.4" y2="362"/><text class="tick" x="624.4" y="380" text-anchor="middle">400</text>
-<text class="group" x="20" y="114">Raspberry Pi 5 with JIT: r86 is 2.7× faster than QEMU</text><g><title>r86 JIT: 30.0 s</title><path class="s1" d="M180 124H209.3A4 4 0 0 1 213.3 128V140A4 4 0 0 1 209.3 144H180Z"/><text class="label" x="170" y="138" text-anchor="end">r86 JIT</text><text class="value" x="221.3" y="138">30.0 s</text></g><g><title>QEMU TCG: 82.0 s</title><path class="s2" d="M180 150H267.1A4 4 0 0 1 271.1 154V166A4 4 0 0 1 267.1 170H180Z"/><text class="label" x="170" y="164" text-anchor="end">QEMU TCG</text><text class="value" x="279.1" y="164">82.0 s</text></g><text class="group" x="20" y="204">Raspberry Pi 5, interpreter only: r86 is 2.0× faster than QEMU</text><g><title>r86 interpreter: 212.1 s</title><path class="s1" d="M180 214H411.7A4 4 0 0 1 415.7 218V230A4 4 0 0 1 411.7 234H180Z"/><text class="label" x="170" y="228" text-anchor="end">r86 interpreter</text><text class="value" x="423.7" y="228">212.1 s</text></g><g><title>QEMU TCTI: 424.0 s</title><path class="s2" d="M180 240H647.1A4 4 0 0 1 651.1 244V256A4 4 0 0 1 647.1 260H180Z"/><text class="label" x="170" y="254" text-anchor="end">QEMU TCTI</text><text class="value" x="659.1" y="254">424.0 s</text></g><text class="group" x="20" y="294">x86_64 PC, interpreter only: r86 is 1.2× faster than tiny386</text><g><title>r86 interpreter: 98.4 s</title><path class="s1" d="M180 304H285.4A4 4 0 0 1 289.4 308V320A4 4 0 0 1 285.4 324H180Z"/><text class="label" x="170" y="318" text-anchor="end">r86 interpreter</text><text class="value" x="297.4" y="318">98.4 s</text></g><g><title>tiny386: 120.1 s</title><path class="s3" d="M180 330H309.5A4 4 0 0 1 313.5 334V346A4 4 0 0 1 309.5 350H180Z"/><text class="label" x="170" y="344" text-anchor="end">tiny386</text><text class="value" x="321.5" y="344">120.1 s</text></g>
+<rect width="820" height="389" rx="12" fill="var(--bg)"/>
+<text class="heading" x="24" y="34">ReactOS LiveCD boot</text>
+<text class="note" x="24" y="58">Power-on to language selection · ReactOS 0.4.15 · Raspberry Pi 5</text>
+<path class="rule" d="M24 76H796 M24 228H796"/>
+<text class="note" x="210" y="104">Median time · shorter is better</text>
+<text class="note" x="711" y="104" text-anchor="end">Run 1</text>
+<text class="note" x="792" y="104" text-anchor="end">Run 2</text>
+<text class="group" x="24" y="104">ARM64 JIT</text>
+<g transform="translate(0 142)">
+  <title>r86 (A64 JIT) took 22.01 s and 22.01 s</title>
+  <text class="label" x="24" y="-2">r86</text>
+  <text class="detail" x="24" y="16">A64 JIT</text>
+  <rect class="r86" x="210" y="-8" width="19.93" height="20" rx="3"/>
+  <text class="median" x="239.93" y="7">22 s</text>
+  <text class="sample" x="711" y="7" text-anchor="end">22 s</text>
+  <text class="sample" x="792" y="7" text-anchor="end">22 s</text>
+</g>
+<g transform="translate(0 193)">
+  <title>QEMU 10.0.8 (Native TCG) took 78.01 s and 78.01 s</title>
+  <text class="label" x="24" y="-2">QEMU 10.0.8</text>
+  <text class="detail" x="24" y="16">Native TCG</text>
+  <rect class="qemu" x="210" y="-8" width="70.65" height="20" rx="3"/>
+  <text class="median" x="290.65" y="7">78 s</text>
+  <text class="sample" x="711" y="7" text-anchor="end">78 s</text>
+  <text class="sample" x="792" y="7" text-anchor="end">78 s</text>
+</g>
+<text class="group" x="24" y="258">Interpreter only</text>
+<g transform="translate(0 296)">
+  <title>r86 (x86 interpreter) took 196.10 s and 196.10 s</title>
+  <text class="label" x="24" y="-2">r86</text>
+  <text class="detail" x="24" y="16">x86 interpreter</text>
+  <rect class="r86" x="210" y="-8" width="177.61" height="20" rx="3"/>
+  <text class="median" x="397.61" y="7">196 s</text>
+  <text class="sample" x="711" y="7" text-anchor="end">196 s</text>
+  <text class="sample" x="792" y="7" text-anchor="end">196 s</text>
+</g>
+<g transform="translate(0 347)">
+  <title>QEMU-UTM 10.0.2 (TCTI · used by UTM SE) took 432.02 s and 414.02 s</title>
+  <text class="label" x="24" y="-2">QEMU-UTM 10.0.2</text>
+  <text class="detail" x="24" y="16">TCTI · used by UTM SE</text>
+  <rect class="qemu" x="210" y="-8" width="383.13" height="20" rx="3"/>
+  <text class="median" x="603.13" y="7">423 s</text>
+  <text class="sample" x="711" y="7" text-anchor="end">432 s</text>
+  <text class="sample" x="792" y="7" text-anchor="end">414 s</text>
+</g>
 </svg>
