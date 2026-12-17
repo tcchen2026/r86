@@ -1,11 +1,36 @@
 //! SMB_COM_TRANSACTION2 queries used by the Windows network redirector.
-use super::files::{Info, valid_component};
+use super::files::{Info, Item};
 use super::*;
-use std::path::PathBuf;
+enum Entries {
+    Host(cap_std::fs::ReadDir, bool),
+    Virtual(std::vec::IntoIter<(String, Info)>),
+}
+
+impl Share {
+    fn entries(&self, path: &Item) -> Result<Entries> {
+        match path {
+            Item::Host(i, relative) => {
+                let root = &self.roots[*i];
+                Ok(Entries::Host(root.root.read_dir(relative)?, root.read_only))
+            }
+            Item::Root => {
+                let mut items = Vec::new();
+                for root in &self.roots {
+                    items.push((root.name.clone(), root.info(Path::new("."))?));
+                }
+                if items.is_empty() {
+                    items.push(("README.TXT".into(), self.info(&Item::Readme)?));
+                }
+                Ok(Entries::Virtual(items.into_iter()))
+            }
+            Item::Readme => Err(NOT_DIR),
+        }
+    }
+}
 
 pub(super) struct Search {
     pub tree: u16,
-    entries: cap_std::fs::ReadDir,
+    entries: Entries,
     pattern: String,
     directories: bool,
     pending: Option<(String, Info)>,
@@ -55,19 +80,34 @@ impl Search {
         if self.pending.is_some() {
             return Ok(true);
         }
-        for item in &mut self.entries {
-            let item = item?;
-            let Ok(name) = item.file_name().into_string() else {
-                continue;
-            };
-            if !valid_component(&name) || !matches_name(&self.pattern, &name) {
-                continue;
-            }
-            let Ok(meta) = item.metadata() else {
-                continue;
-            };
-            let Ok(m) = Info::from(&meta) else {
-                continue;
+        loop {
+            let (name, m) = match &mut self.entries {
+                Entries::Virtual(items) => {
+                    let Some(entry) = items.next() else {
+                        return Ok(false);
+                    };
+                    if !matches_name(&self.pattern, &entry.0) {
+                        continue;
+                    }
+                    entry
+                }
+                Entries::Host(entries, read_only) => {
+                    let Some(item) = entries.next() else {
+                        return Ok(false);
+                    };
+                    let item = item?;
+                    let Ok(name) = item.file_name().into_string() else {
+                        continue;
+                    };
+                    if !valid_component(&name) || !matches_name(&self.pattern, &name) {
+                        continue;
+                    }
+                    let Ok(meta) = item.metadata() else { continue };
+                    let Ok(m) = Info::from(&meta, *read_only) else {
+                        continue;
+                    };
+                    (name, m)
+                }
             };
             if m.dir() && !self.directories {
                 continue;
@@ -75,7 +115,6 @@ impl Search {
             self.pending = Some((name, m));
             return Ok(true);
         }
-        Ok(false)
     }
 }
 
@@ -143,7 +182,7 @@ impl Session {
             id = self.id();
             Search {
                 tree: q.tree,
-                entries: self.share.root.read_dir(path)?,
+                entries: self.share.entries(&path)?,
                 pattern: pattern.to_lowercase(),
                 directories: word(p, 0)? & 16 != 0,
                 pending: None,
@@ -308,7 +347,8 @@ impl Session {
         Ok(b)
     }
 
-    fn set_info(&mut self, level: u16, id: Option<u16>, path: PathBuf, data: &[u8]) -> Result<()> {
+    fn set_info(&mut self, level: u16, id: Option<u16>, path: Item, data: &[u8]) -> Result<()> {
+        path.writable(&self.share)?;
         match level {
             0x101 | 0x3ec => {
                 let t = quad(data, 16)?;
@@ -322,9 +362,6 @@ impl Session {
                 }
             }
             0x102 | 0x3f5 => {
-                if path == Path::new(".") {
-                    return Err(DENIED);
-                }
                 self.files
                     .get_mut(&id.ok_or(INVALID)?)
                     .ok_or(BAD_HANDLE)?
@@ -333,7 +370,9 @@ impl Session {
             0x103 | 0x3fb => {
                 let _ = quad(data, 0)?;
             } // Allocation hint
-            0x104 | 0x3fc => self.file(id.ok_or(INVALID)?)?.set_len(quad(data, 0)?)?,
+            0x104 | 0x3fc => self
+                .write_file(id.ok_or(INVALID)?)?
+                .set_len(quad(data, 0)?)?,
             1 | 2 => self.set_dos_time(&path, data.get(8..).ok_or(INVALID)?)?,
             _ => return Err(UNSUPPORTED),
         }
@@ -377,7 +416,7 @@ impl Session {
                     self.share.info(&path)?
                 };
                 let bytes = if sub % 2 == 1 {
-                    self.query_info(level, &path, info, q.wide)?
+                    self.query_info(level, &path.name(&self.share), info, q.wide)?
                 } else {
                     self.set_info(level, fid, path, data)?;
                     Vec::new()

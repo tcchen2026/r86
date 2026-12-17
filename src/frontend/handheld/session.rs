@@ -185,7 +185,8 @@ fn run_locked(
     }));
     // r86's logo and the engine label for 3 s, as in the apps (ESC: boot menu).
     machine.enable_boot_splash();
-    let network = vm.attach_network(&mut machine)?;
+    let mut share_warning = None;
+    let network = vm.attach_network(&mut machine, |error| share_warning = Some(error))?;
     let mut audio = r86::audio_output::AudioOutput::handheld();
     audio.set_volume(&mut machine, vm.volume);
     let remote = if remote {
@@ -244,6 +245,8 @@ fn run_locked(
     };
     if missing_cd {
         session.notify("The CD image is missing; the drive is empty");
+    } else if let Some(warning) = share_warning {
+        session.notify(&warning);
     } else if session.remote.is_none() {
         session.notify(&format!("{}: r86 menu", device.menu_keys()));
     }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use r86::FirmwareDisplay;
 use r86::disk::Disk;
 use r86::machine::{BootOrder, DEFAULT_JIT, Machine};
+use r86::network::SharedFolder;
 use toml::{Table, Value};
 
 use super::guest_os::OsPreset;
@@ -54,8 +55,9 @@ pub struct Vm {
     pub volume: u8,
     /// User-mode NAT networking (DHCP, DNS, outbound TCP).
     pub network: bool,
-    /// Export only this VM's Share directory, and only with networking on.
+    /// Advertise the virtual Z: drive when networking is enabled.
     pub shared_folder: bool,
+    pub shared_folders: Vec<SharedFolder>,
     pub notes: String,
 }
 
@@ -198,7 +200,8 @@ impl Vm {
             refresh_hz: 0,
             volume: 100,
             network: true,
-            shared_folder: false,
+            shared_folder: !cfg!(target_os = "horizon"),
+            shared_folders: Vec::new(),
             notes: String::new(),
         }
     }
@@ -206,28 +209,26 @@ impl Vm {
     pub fn attach_network(
         &self,
         machine: &mut Machine,
+        _warn: impl FnMut(String),
     ) -> Result<Option<r86::network::UserNetwork>, String> {
         if !self.network {
             return Ok(None);
         }
-        let directory = if self.shared_folder && !cfg!(target_os = "horizon") {
-            let path = self.directory.join("Share");
-            if let Err(err) = fs::create_dir(&path)
-                && err.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(format!("Cannot create {}: {err}", path.display()));
-            }
-            Some(path)
-        } else {
-            None
-        };
-        r86::network::UserNetwork::attach(machine, &[], directory.as_deref())
-            .map(Some)
-            .map_err(|e| format!("network: {e}"))
+        let mut net = r86::network::UserNetwork::attach(machine, &[], None)
+            .map_err(|e| format!("network: {e}"))?;
+        #[cfg(not(target_os = "horizon"))]
+        if self.shared_folder {
+            net.set_share(
+                machine,
+                Some(r86::network::Share::at_boot(&self.shared_folders, _warn)),
+            );
+        }
+        Ok(Some(net))
     }
 
     pub fn validate(&self) -> Result<(), String> {
         validate_name(&self.name)?;
+        SharedFolder::validate(&self.shared_folders)?;
         // Guest RAM ends below the VGA framebuffer at 3.5 GiB.
         if !(16..=3072).contains(&self.memory) {
             return Err("Memory must be between 16 MiB and 3 GiB.".into());
@@ -318,6 +319,44 @@ impl Vm {
                 _ => Err(format!("Invalid {key} path")),
             }
         };
+        let shared_folder = match table.get("shared-folder") {
+            None => !cfg!(target_os = "horizon"),
+            Some(value) => value.as_bool().ok_or("Invalid shared-folder setting")?,
+        };
+        let mut shared_folders = Vec::new();
+        if let Some(list) = table.get("shared-folders") {
+            for entry in list.as_array().ok_or("Invalid shared-folders list")? {
+                let entry = entry.as_table().ok_or("Invalid shared folder")?;
+                let field = |key| {
+                    entry
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .ok_or("Missing shared folder name or path")
+                };
+                shared_folders.push(SharedFolder {
+                    name: field("name")?.into(),
+                    path: field("path")?.into(),
+                    read_only: match entry.get("read-only") {
+                        Some(v) => v.as_bool().ok_or("Invalid read-only setting")?,
+                        None => true,
+                    },
+                });
+            }
+        } else if shared_folder
+            && table.contains_key("shared-folder")
+            && !directory.as_os_str().is_empty()
+        {
+            // Older opted-in VMs used a fixed Share directory. Never grant
+            // access based on the presence of a directory alone.
+            let old = directory.join("Share");
+            if old.is_dir() {
+                shared_folders.push(SharedFolder {
+                    name: "Share".into(),
+                    path: std::path::absolute(old).map_err(|e| e.to_string())?,
+                    read_only: false,
+                });
+            }
+        }
         let vm = Self {
             name: text("name")?,
             os: text("os")?,
@@ -363,10 +402,8 @@ impl Vm {
                 None => true,
                 Some(value) => value.as_bool().ok_or("Invalid network setting")?,
             },
-            shared_folder: match table.get("shared-folder") {
-                None => false,
-                Some(value) => value.as_bool().ok_or("Invalid shared-folder setting")?,
-            },
+            shared_folder,
+            shared_folders,
             notes: text("notes")?,
             directory,
         };
@@ -384,6 +421,27 @@ impl Vm {
     pub fn save_locked(&self) -> Result<(), String> {
         self.validate()?;
         self.write_config()
+    }
+
+    /// Open the new directories before committing the settings. The running
+    /// core can then revoke the old handles without a second fallible open.
+    #[cfg(feature = "apple")]
+    pub fn save_sharing_locked(
+        &mut self,
+        enabled: bool,
+        folders: Vec<SharedFolder>,
+    ) -> Result<Option<r86::network::Share>, String> {
+        let share = if enabled {
+            Some(r86::network::Share::folders(&folders)?)
+        } else {
+            None
+        };
+        let mut vm = self.clone();
+        vm.shared_folder = enabled;
+        vm.shared_folders = folders;
+        vm.save_locked()?;
+        *self = vm;
+        Ok(share)
     }
 
     fn to_toml(&self) -> Result<String, String> {
@@ -414,9 +472,19 @@ impl Vm {
         }
         table.insert("cdrom".into(), Value::Boolean(self.cdrom));
         table.insert("network".into(), Value::Boolean(self.network));
-        if self.shared_folder {
-            table.insert("shared-folder".into(), Value::Boolean(true));
+        table.insert("shared-folder".into(), Value::Boolean(self.shared_folder));
+        let mut folders = Vec::new();
+        for folder in &self.shared_folders {
+            let mut entry = Table::new();
+            entry.insert("name".into(), Value::String(folder.name.clone()));
+            entry.insert(
+                "path".into(),
+                Value::String(folder.path.to_string_lossy().into_owned()),
+            );
+            entry.insert("read-only".into(), Value::Boolean(folder.read_only));
+            folders.push(Value::Table(entry));
         }
+        table.insert("shared-folders".into(), Value::Array(folders));
         table.insert("usb-tablet".into(), Value::Boolean(self.usb_tablet));
         for (key, path) in [
             ("disk", Some(&self.disk)),
@@ -493,6 +561,7 @@ impl Vm {
         vm.iso = None;
         vm.bios = None;
         vm.vga_bios = None;
+        vm.shared_folders.clear();
         let config = vm.to_toml()?;
         match fs::symlink_metadata(disk_out) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -525,6 +594,7 @@ impl Vm {
         vm.iso = None;
         vm.bios = None;
         vm.vga_bios = None;
+        vm.shared_folders.clear();
         vm.create_directory()?;
         let result = (|| {
             let _lock = lock_vm(&vm.directory)?;
@@ -771,8 +841,7 @@ mod tests {
         vm.scale = "integer".into();
         vm.volume = 25;
         vm.network = false;
-        assert!(!vm.shared_folder);
-        vm.shared_folder = true;
+        assert!(vm.shared_folder && vm.shared_folders.is_empty());
         vm.usb_tablet = true;
         vm.create_blank().unwrap();
         let original = fs::read(&vm.disk).unwrap();
@@ -814,6 +883,41 @@ mod tests {
         vm.delete().unwrap();
         assert!(list(&root).is_empty());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn shared_drive_defaults_empty_and_preserves_explicit_opt_out() {
+        let path = std::env::temp_dir().join(format!("r86-share-settings-{}", std::process::id()));
+        let mut vm = Vm::new(&path, "Test".into(), &PRESETS[0]);
+        let mut legacy: Table = vm.to_toml().unwrap().parse().unwrap();
+        legacy.remove("shared-folder");
+        legacy.remove("shared-folders");
+        let load =
+            |t: &Table| Vm::from_toml(path.join("Test"), &toml::to_string(t).unwrap()).unwrap();
+        assert!(load(&legacy).shared_folder);
+        fs::create_dir_all(vm.directory.join("Share")).unwrap();
+        assert!(load(&legacy).shared_folders.is_empty());
+        legacy.insert("shared-folder".into(), Value::Boolean(true));
+        let old = load(&legacy);
+        assert_eq!(old.shared_folders[0].path, vm.directory.join("Share"));
+        assert!(!old.shared_folders[0].read_only);
+        vm.shared_folder = false;
+        vm.shared_folders
+            .push(SharedFolder::new(path.join("Documents")));
+        let loaded = Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap()).unwrap();
+        assert!(!loaded.shared_folder);
+        assert_eq!(loaded.shared_folders, vm.shared_folders);
+        assert!(loaded.shared_folders[0].read_only);
+        vm.shared_folder = true;
+        vm.shared_folders.clear();
+        assert!(
+            Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap())
+                .unwrap()
+                .shared_folders
+                .is_empty()
+        );
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

@@ -22,6 +22,7 @@ final class Session {
     @ObservationIgnored private var audio: AudioOutput?
     /// Security-scoped files (CD and disk images) open while the VM runs.
     @ObservationIgnored private var scoped: [URL] = []
+    @ObservationIgnored private var folderScopes: [URL] = []
     private let directory: String
     #if os(iOS)
     /// Fast mode: the page that runs this machine. It draws the screen
@@ -36,6 +37,8 @@ final class Session {
         for path in [machine.iso, machine.disk].compactMap({ $0 }) {
             if let url = Bookmarks.access(path, in: machine.directory) { scoped.append(url) }
         }
+        let folders = machine.network && machine.sharedFolder ? machine.sharedFolders : []
+        let scopes = Bookmarks.accessFolders(folders, in: machine.directory)
         var error: UnsafeMutablePointer<CChar>?
         let mode = R86.recommendedMode
         var started: OpaquePointer?
@@ -52,11 +55,13 @@ final class Session {
         }
         guard let vm = started else {
             scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+            scopes.forEach { $0.stopAccessingSecurityScopedResource() }
             throw R86Error(message: R86.take(error) ?? "Cannot start \(machine.name)")
         }
         self.vm = vm
         self.directory = machine.directory
         self.scoped = scoped
+        self.folderScopes = scopes
         #if os(iOS)
         if let url = R86.take(r86_vm_web_url(vm)).flatMap({ URL(string: $0) }) {
             // No sound in fast mode yet.
@@ -219,6 +224,13 @@ final class Session {
         return R86.take(r86_vm_log(vm)).map { URL(filePath: $0) }
     }
 
+    func setSharing(enabled: Bool, folders: [SharedFolder], scopes: [URL]) throws {
+        guard let vm else { throw R86Error(message: "The machine has stopped.") }
+        try R86.setSharing(vm, in: directory, enabled: enabled, folders: folders)
+        folderScopes.forEach { $0.stopAccessingSecurityScopedResource() }
+        folderScopes = scopes
+    }
+
     /// Turn off now: no guest shutdown. Disks are flushed.
     func close() {
         guard let vm else { return }
@@ -232,6 +244,8 @@ final class Session {
         r86_vm_free(vm)
         scoped.forEach { $0.stopAccessingSecurityScopedResource() }
         scoped = []
+        folderScopes.forEach { $0.stopAccessingSecurityScopedResource() }
+        folderScopes = []
     }
 }
 

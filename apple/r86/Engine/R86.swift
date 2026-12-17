@@ -151,6 +151,21 @@ enum R86 {
         return take(directory) ?? ""
     }
 
+    static func setSharing(_ vm: OpaquePointer?, in directory: String, enabled: Bool,
+                           folders: [SharedFolder]) throws {
+        let names = folders.map { $0.name as NSString }
+        let paths = folders.map { $0.path as NSString }
+        try withExtendedLifetime((names, paths)) {
+            let rows = folders.indices.map { i in
+                R86SharedFolder(name: names[i].utf8String, path: paths[i].utf8String,
+                                read_only: folders[i].readOnly)
+            }
+            try rows.withUnsafeBufferPointer { buffer in
+                try check(r86_set_shared_folders(vm, directory, enabled, buffer.baseAddress, buffer.count))
+            }
+        }
+    }
+
     private enum Entry: Decodable {
         case machine(Machine)
         case problem(String)
@@ -172,7 +187,7 @@ func withOptionalCString<R>(_ s: String?, _ body: (UnsafePointer<CChar>?) throws
     return try s.withCString { try body($0) }
 }
 
-/// Files the user picked outside the container (CD and disk images),
+/// Files and shared directories the user picked outside the container,
 /// remembered as security-scoped bookmarks in the VM folder's bookmarks.plist.
 enum Bookmarks {
     // iOS bookmarks of picked files carry their scope without the option.
@@ -202,6 +217,46 @@ enum Bookmarks {
         all[url.path] = bookmark
         if let data = try? PropertyListEncoder().encode(all) {
             try? data.write(to: file(directory), options: .atomic)
+        }
+    }
+
+    /// Keep folder grants separate from disk and CD bookmarks. Replace them
+    /// together so removing a share also removes its persistent access.
+    static func updateFolders(in directory: String, folders: [SharedFolder], picked: [String: URL],
+                              apply: () throws -> Void) throws {
+        let old = load(directory)
+        var updated = old.filter { !$0.key.hasPrefix("folder:") }
+        for folder in folders {
+            let key = "folder:" + folder.path
+            guard let url = picked[folder.path] else {
+                updated[key] = old[key]
+                continue
+            }
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            updated[key] = try url.bookmarkData(options: creation, includingResourceValuesForKeys: nil,
+                                                relativeTo: nil)
+        }
+        let fileURL = file(directory)
+        if old != updated { try PropertyListEncoder().encode(updated).write(to: fileURL, options: .atomic) }
+        do {
+            try apply()
+        } catch {
+            if old != updated { try PropertyListEncoder().encode(old).write(to: fileURL, options: .atomic) }
+            throw error
+        }
+    }
+
+    static func accessFolders(_ folders: [SharedFolder], in directory: String) -> [URL] {
+        guard !folders.isEmpty else { return [] }
+        let bookmarks = load(directory)
+        return folders.compactMap { folder in
+            guard let bookmark = bookmarks["folder:" + folder.path] else { return nil }
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: bookmark, options: resolution,
+                                     relativeTo: nil, bookmarkDataIsStale: &stale),
+                  url.path == folder.path, url.startAccessingSecurityScopedResource() else { return nil }
+            return url
         }
     }
 

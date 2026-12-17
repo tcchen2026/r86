@@ -1,14 +1,16 @@
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(iOS)
 import WatchConnectivity
 #endif
 
-/// Settings of a stopped machine. Running machines are locked by r86.
+/// Hardware is fixed during a session. Folder changes go through the running core.
 struct EditMachineSheet: View {
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
 
     private let original: Machine
+    private let sharingOnly: Bool
     @State private var os: String
     @State private var engine: ExecutionEngine
     @State private var memoryMiB: Int
@@ -17,11 +19,16 @@ struct EditMachineSheet: View {
     @State private var newISO: URL?
     @State private var network: Bool
     @State private var sharedFolder: Bool
+    @State private var folders: [SharedFolder]
+    @State private var picked: [String: URL] = [:]
+    @State private var folderError: String?
     @State private var volume: Int
     @State private var notes: String
     @State private var importing = false
 
-    init(machine: Machine) {
+    init(machine: Machine, sharingOnly: Bool = false) {
+        self.sharingOnly = sharingOnly
+        _folders = State(initialValue: machine.sharedFolders)
         original = machine
         _os = State(initialValue: machine.os)
         _engine = State(initialValue: machine.engine)
@@ -37,93 +44,34 @@ struct EditMachineSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Picker("System", selection: $os) {
-                        ForEach(R86.presets) { p in
-                            Text(p.name).tag(p.name)
+                if !sharingOnly {
+                    if original.isLive {
+                        Section {
+                            LabeledContent("System", value: original.os)
+                            LabeledContent("CPU engine", value: original.engine.title)
+                            LabeledContent("Memory", value: original.memoryText)
+                            LabeledContent("Disk", value: original.diskText)
+                            LabeledContent("Network", value: network ? "User (NAT)" : "Off")
+                            VolumePicker(volume: $volume)
+                        } footer: {
+                            Text("Turn off the machine to edit hardware and boot settings.")
                         }
-                    }
-                    Picker("CPU engine", selection: $engine) {
-                        ForEach(ExecutionEngine.allCases) { engine in
-                            Text(engine.title).tag(engine)
-                        }
-                    }
-                    MemoryRow(memoryMiB: $memoryMiB)
-                } footer: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Auto uses JIT whenever available. 16-bit code always uses the interpreter.")
-                        #if os(iOS)
-                        Text("JIT also requires Fast mode and at most 512 MiB of memory.")
-                        #endif
-                        Text("The disk (\(original.diskText)) can't be resized here.")
+                    } else {
+                        hardware
                     }
                 }
-
-                #if os(iOS)
-                if WCSession.isSupported() {
-                    Section {
-                        Button("Copy to Paired Watch", systemImage: "applewatch") {
-                            let saved = save()
-                            dismiss()
-                            if saved, let machine = library[original.id] {
-                                WatchLink.shared.send(machine)
-                            }
-                        }
-                        .disabled(watchCopyUnavailableReason != nil)
-                    } header: {
-                        Text("Apple Watch")
-                    } footer: {
-                        Text(watchCopyUnavailableReason ?? "Saves these settings and copies the machine to your paired Apple Watch.")
-                    }
-                }
-                #endif
-
-                Section("Drives") {
-                    LabeledContent("CD image") {
-                        HStack(spacing: 8) {
-                            Text(iso.map { URL(filePath: $0).lastPathComponent } ?? "Empty")
-                                .font(.callout.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .foregroundStyle(.secondary)
-                            if iso != nil {
-                                Button("Eject") {
-                                    iso = nil
-                                    newISO = nil
-                                }
-                            }
-                            Button("Choose…") { importing = true }
-                        }
-                    }
-                    Picker("Start from", selection: $bootFromCD) {
-                        Text("Hard disk").tag(false)
-                        Text("CD").tag(true)
-                    }
-                }
-
-                Section("Devices") {
-                    Toggle("User-mode network (NAT)", isOn: $network)
-                    Toggle("Map this VM’s Share folder as Z: (read/write)", isOn: $sharedFolder)
-                        .disabled(!network)
-                    VolumePicker(volume: $volume)
-                }
-
-                Section("Notes") {
-                    TextField("Notes", text: $notes, axis: .vertical)
-                        .lineLimit(3...6)
-                        .labelsHidden()
-                }
+                SharedFolderSection(network: network, live: original.isLive, enabled: $sharedFolder,
+                                    folders: $folders, picked: $picked, error: $folderError)
             }
             .formStyle(.grouped)
-            .navigationTitle("Edit \(original.name)")
+            .navigationTitle(sharingOnly ? "Shared Folders · \(original.name)" : "Settings · \(original.name)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        _ = save()
-                        dismiss()
+                        if save() { dismiss() }
                     }
                 }
             }
@@ -135,8 +83,86 @@ struct EditMachineSheet: View {
             }
         }
         #if os(macOS)
-        .frame(width: 520, height: 560)
+        .frame(width: 550, height: sharingOnly ? 445 : 590)
         #endif
+    }
+
+    @ViewBuilder
+    private var hardware: some View {
+        Section {
+            Picker("System", selection: $os) {
+                ForEach(R86.presets) { p in
+                    Text(p.name).tag(p.name)
+                }
+            }
+            Picker("CPU engine", selection: $engine) {
+                ForEach(ExecutionEngine.allCases) { engine in
+                    Text(engine.title).tag(engine)
+                }
+            }
+            MemoryRow(memoryMiB: $memoryMiB)
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Auto uses JIT whenever available. 16-bit code always uses the interpreter.")
+                #if os(iOS)
+                Text("JIT also requires Fast mode and at most 512 MiB of memory.")
+                #endif
+                Text("The disk (\(original.diskText)) can't be resized here.")
+            }
+        }
+
+        #if os(iOS)
+        if WCSession.isSupported() {
+            Section {
+                Button("Copy to Paired Watch", systemImage: "applewatch") {
+                    let saved = save()
+                    if saved { dismiss() }
+                    if saved, let machine = library[original.id] {
+                        WatchLink.shared.send(machine)
+                    }
+                }
+                .disabled(watchCopyUnavailableReason != nil)
+            } header: {
+                Text("Apple Watch")
+            } footer: {
+                Text(watchCopyUnavailableReason ?? "Saves these settings and copies the machine to your paired Apple Watch.")
+            }
+        }
+        #endif
+
+        Section("Drives") {
+            LabeledContent("CD image") {
+                HStack(spacing: 8) {
+                    Text(iso.map { URL(filePath: $0).lastPathComponent } ?? "Empty")
+                        .font(.callout.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                    if iso != nil {
+                        Button("Eject") {
+                            iso = nil
+                            newISO = nil
+                        }
+                    }
+                    Button("Choose…") { importing = true }
+                }
+            }
+            Picker("Start from", selection: $bootFromCD) {
+                Text("Hard disk").tag(false)
+                Text("CD").tag(true)
+            }
+        }
+
+        Section("Devices") {
+            Toggle("User-mode network (NAT)", isOn: $network)
+            VolumePicker(volume: $volume)
+        }
+
+        Section("Notes") {
+            TextField("Notes", text: $notes, axis: .vertical)
+                .lineLimit(3...6)
+                .labelsHidden()
+        }
     }
 
     #if os(iOS)
@@ -149,6 +175,19 @@ struct EditMachineSheet: View {
     #endif
 
     private func save() -> Bool {
+        if sharedFolder != original.sharedFolder || folders != original.sharedFolders || !picked.isEmpty {
+            do {
+                try library.setSharing(original.id, enabled: sharedFolder, folders: folders, picked: picked)
+            } catch {
+                folderError = error.localizedDescription
+                return false
+            }
+        }
+        if sharingOnly { return true }
+        if original.isLive {
+            if volume != original.volume { library.setVolume(original.id, volume) }
+            return true
+        }
         if let newISO {
             let accessing = newISO.startAccessingSecurityScopedResource()
             library.remember(newISO, for: original.id)
@@ -162,9 +201,83 @@ struct EditMachineSheet: View {
         let bootOrder = bootFromCD ? "cdrom" : "disk"
         if bootOrder != original.bootOrder { changes.append(("boot-order", bootOrder)) }
         if network != original.network { changes.append(("network", String(network))) }
-        if sharedFolder != original.sharedFolder { changes.append(("shared-folder", String(sharedFolder))) }
         if volume != original.volume { changes.append(("volume", String(volume))) }
         if notes != original.notes { changes.append(("notes", notes)) }
         return changes.isEmpty || library.save(original.id, changes)
+    }
+}
+
+private struct SharedFolderSection: View {
+    let network: Bool
+    let live: Bool
+    @Binding var enabled: Bool
+    @Binding var folders: [SharedFolder]
+    @Binding var picked: [String: URL]
+    @Binding var error: String?
+    @State private var choosing = false
+    @State private var replacing: String?
+
+    var body: some View {
+        Section {
+            Toggle("Map shared folders as Z:", isOn: $enabled)
+            ForEach($folders) { $folder in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Z:\\").foregroundStyle(.secondary)
+                        TextField("Windows folder name", text: $folder.name)
+                        Toggle("Read only", isOn: $folder.readOnly).fixedSize()
+                    }
+                    HStack {
+                        Text(folder.path).lineLimit(1).truncationMode(.middle)
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Change…") { replacing = folder.path; choosing = true }
+                        Button("Remove", role: .destructive) {
+                            let path = folder.path
+                            folders.removeAll { $0.path == path }
+                            picked[path] = nil
+                            error = nil
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 4)
+            }
+            Button("Add Folder…", systemImage: "folder.badge.plus") {
+                replacing = nil
+                choosing = true
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        } header: {
+            Text("Shared Folders")
+        } footer: {
+            VStack(alignment: .leading, spacing: 3) {
+                if !network { Text("Enable the user-mode network to use drive Z:.") }
+                if folders.isEmpty { Text("An empty Z: contains only README.TXT.") }
+                if live { Text("Save closes open shared files. Refresh Explorer to see changes.") }
+                Text("Install r86 Tools in Windows for automatic mapping. You can also open \\\\10.0.2.4\\Share.")
+                Text("Writable folders allow Windows to change and delete host files.")
+            }
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
+            do {
+                let url = try result.get()
+                guard !folders.contains(where: { $0.path == url.path && $0.path != replacing }) else {
+                    error = "This folder is already shared."
+                    return
+                }
+                if let replacing, let i = folders.firstIndex(where: { $0.path == replacing }) {
+                    if url.path != replacing { folders[i].readOnly = true }
+                    folders[i].path = url.path
+                    picked[replacing] = nil
+                } else {
+                    folders.append(SharedFolder(name: url.lastPathComponent, path: url.path, readOnly: true))
+                }
+                picked[url.path] = url
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }

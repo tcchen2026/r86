@@ -1,10 +1,26 @@
+import AppKit
 import SwiftUI
 
 struct MachineIDKey: FocusedValueKey {
     typealias Value = String
 }
 
+struct MachineEdit: Identifiable {
+    let machine: Machine
+    var sharingOnly = false
+    var id: String { machine.id }
+}
+
+struct MachineEditKey: FocusedValueKey {
+    typealias Value = Binding<MachineEdit?>
+}
+
 extension FocusedValues {
+    var machineEdit: Binding<MachineEdit?>? {
+        get { self[MachineEditKey.self] }
+        set { self[MachineEditKey.self] = newValue }
+    }
+
     /// The machine in the front window: a machine window, or the Library's selection.
     var machineID: String? {
         get { self[MachineIDKey.self] }
@@ -19,6 +35,7 @@ struct MachineCommands: Commands {
     @Bindable var prefs: Preferences
 
     @FocusedValue(\.machineID) private var focusedID
+    @FocusedValue(\.machineEdit) private var editing
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -37,6 +54,11 @@ struct MachineCommands: Commands {
         CommandMenu("Machine") {
             let machine = library[focusedID]
             let live = machine?.isLive ?? false
+
+            if let machine, let editing {
+                MachineSettingsMenu(machine: machine, editing: editing)
+                Divider()
+            }
 
             Button("Start") {
                 guard let id = focusedID else { return }
@@ -94,14 +116,6 @@ struct MachineCommands: Commands {
 
             Divider()
 
-            Button("Edit…") {
-                guard let id = focusedID else { return }
-                openWindow(id: "library")
-                library.requestEditID = id
-            }
-            .keyboardShortcut("i")
-            .disabled(machine == nil || live)
-
             Button("Show Window") {
                 if let id = focusedID { openWindow(id: "machine", value: id) }
             }
@@ -118,6 +132,45 @@ struct MachineCommands: Commands {
             Toggle("Smooth Scaling", isOn: $prefs.smoothScaling)
             Toggle("Speed Overlay", isOn: $prefs.showSpeed)
             Divider()
+        }
+    }
+}
+
+/// Shared by the menu bar and each VM window's Machine menu.
+struct MachineSettingsMenu: View {
+    let machine: Machine
+    @Binding var editing: MachineEdit?
+
+    var body: some View {
+        let m = machine
+        Section {
+            Text("\(m.name) · \(m.statusText)")
+            Text("\(m.os) · \(m.memoryText) · CPU \(m.engine.title)")
+            if m.displayWidth > 0 {
+                Text("\(m.displayWidth) × \(m.displayHeight) · \(Format.speed(m.instructionsPerSecond))")
+            }
+            Button("Settings…", systemImage: "slider.horizontal.3") {
+                editing = MachineEdit(machine: m)
+            }
+            .keyboardShortcut("i")
+            Button("Show in Finder", systemImage: "folder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: m.directory)])
+            }
+        }
+        Section {
+            Button("Shared Folders…", systemImage: "folder.badge.gearshape") {
+                editing = MachineEdit(machine: m, sharingOnly: true)
+            }
+            Text("\(m.network ? "NAT" : "Offline") · \(m.sharingText)")
+            if m.network && m.sharedFolder {
+                ForEach(m.sharedFolders) { folder in
+                    Text("Z:\\\(folder.name) · \(folder.readOnly ? "Read only" : "Read/write")")
+                }
+                Button("Copy Network Path", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(#"\\10.0.2.4\Share"#, forType: .string)
+                }
+            }
         }
     }
 }

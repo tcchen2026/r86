@@ -55,6 +55,14 @@ char *r86_library_import(const char *root, const char *config, const char *disk,
 // Native builds without the JIT interpret auto and jit VMs.
 // New VMs default to auto. --no-jit overrides launch without changing the file.
 char *r86_library_set(const char *directory, const char *key, const char *value);
+typedef struct {
+    const char *name;
+    const char *path;
+    bool read_only;
+} R86SharedFolder;
+// Pass NULL for a stopped VM. A live update closes all guest file handles.
+char *r86_set_shared_folders(const R86Vm *vm, const char *directory, bool enabled,
+                             const R86SharedFolder *folders, size_t count);
 char *r86_library_delete(const char *directory);
 void r86_string_free(char *s);
 

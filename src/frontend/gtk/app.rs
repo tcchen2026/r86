@@ -439,7 +439,7 @@ impl Library {
                 if !vm.network {
                     "Off"
                 } else if vm.shared_folder {
-                    "NAT · Shared folder enabled"
+                    "NAT · Z: enabled"
                 } else {
                     "NAT"
                 }

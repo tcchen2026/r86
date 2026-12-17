@@ -9,8 +9,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub(super) struct Handle {
     pub tree: u16,
-    pub path: PathBuf,
+    pub path: Item,
     pub file: Option<cap_std::fs::File>,
+    readme_pos: u64,
     pub delete: bool,
 }
 
@@ -71,7 +72,7 @@ impl Info {
         set32(b, 16, self.allocated().min(u32::MAX.into()) as u32);
         set16(b, 20, self.attrs);
     }
-    pub fn from(meta: &Metadata) -> Result<Self> {
+    pub fn from(meta: &Metadata, read_only: bool) -> Result<Self> {
         if !(meta.is_file() || meta.is_dir()) {
             return Err(DENIED);
         }
@@ -88,48 +89,120 @@ impl Info {
             attrs: if meta.is_dir() {
                 16
             } else {
-                32 | u16::from(meta.permissions().readonly())
+                32 | u16::from(read_only || meta.permissions().readonly())
             },
             modified: meta.modified().map(|t| t.into_std()).unwrap_or(UNIX_EPOCH),
         })
     }
 }
 
-pub(super) fn valid_component(s: &str) -> bool {
-    !s.is_empty()
-        && !s.ends_with(['.', ' '])
-        && s.len() <= 255
-        && !s
-            .chars()
-            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
-        && {
-            let stem = s
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim_end()
-                .to_ascii_uppercase();
-            !matches!(
-                stem.as_str(),
-                "AUX" | "CON" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
-            ) && !((stem.starts_with("LPT") || stem.starts_with("COM"))
-                && stem.len() == 4
-                && stem.as_bytes()[3].is_ascii_digit())
+const README: &[u8] = b"r86 Shared Folders\r\n\r\n\
+Open the virtual machine's Shared Folders settings in r86 on the host.\r\n\
+Add a folder and choose whether Windows may write to it.\r\n\
+Each folder appears under its name on drive Z:. Refresh this window after changes.\r\n";
+
+#[derive(Clone)]
+pub(super) enum Item {
+    Root,
+    Readme,
+    Host(usize, PathBuf),
+}
+
+impl Item {
+    pub fn name(&self, share: &Share) -> PathBuf {
+        match self {
+            Self::Root => ".".into(),
+            Self::Readme => "README.TXT".into(),
+            Self::Host(i, path) if !share.direct => {
+                Path::new(&share.roots[*i].name).join(path.strip_prefix(".").unwrap_or(path))
+            }
+            Self::Host(_, path) => path.clone(),
         }
+    }
+
+    pub fn writable<'a, 'b>(&'a self, share: &'b Share) -> Result<(&'b Dir, &'a Path)> {
+        match self {
+            Self::Host(i, path) if !share.roots[*i].read_only && path != Path::new(".") => {
+                Ok((&share.roots[*i].root, path))
+            }
+            _ => Err(DENIED),
+        }
+    }
 }
 
 impl Share {
+    pub(super) fn info(&self, item: &Item) -> Result<Info> {
+        match item {
+            Item::Host(i, path) => self.roots[*i].info(path),
+            Item::Root | Item::Readme => {
+                let dir = matches!(item, Item::Root);
+                Ok(Info {
+                    attrs: if dir { 16 } else { 33 },
+                    size: if dir { 0 } else { README.len() as u64 },
+                    modified: UNIX_EPOCH + Duration::from_secs(946684800),
+                })
+            }
+        }
+    }
+
+    pub(super) fn path(&self, name: &str) -> Result<Item> {
+        let name = name
+            .strip_prefix('\\')
+            .unwrap_or(name)
+            .trim_end_matches('\\');
+        if self.direct {
+            return self.roots[0].path(name).map(|p| Item::Host(0, p));
+        }
+        if name.is_empty() || name == "." {
+            return Ok(Item::Root);
+        }
+        if self.roots.is_empty() && name.eq_ignore_ascii_case("README.TXT") {
+            return Ok(Item::Readme);
+        }
+        let (first, rest) = name.split_once('\\').unwrap_or((name, ""));
+        let folded = first.to_lowercase();
+        let Some(i) = self
+            .roots
+            .iter()
+            .position(|r| r.name.to_lowercase() == folded)
+        else {
+            return Err(if rest.is_empty() { NOT_FOUND } else { BAD_PATH });
+        };
+        self.roots[i].path(rest).map(|p| Item::Host(i, p))
+    }
+
+    pub(super) fn remove(&self, item: &Item, dir: bool) -> Result<()> {
+        let (root, path) = item.writable(self)?;
+        if dir {
+            root.remove_dir(path)?;
+        } else {
+            root.remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn rename(&self, src: &Item, dst: &Item) -> Result<()> {
+        let (root, from) = src.writable(self)?;
+        let (target, to) = dst.writable(self)?;
+        if !std::ptr::eq(root, target) {
+            return Err(DENIED);
+        }
+        if from != to && root.try_exists(to)? {
+            return Err(EXISTS);
+        }
+        root.rename(from, root, to)?;
+        Ok(())
+    }
+}
+
+impl Root {
     pub(super) fn info(&self, path: &Path) -> Result<Info> {
-        Info::from(&self.root.symlink_metadata(path)?)
+        Info::from(&self.root.symlink_metadata(path)?, self.read_only)
     }
 
     // Win9x often uppercases names. Use the host spelling when it exists.
     pub(super) fn path(&self, name: &str) -> Result<PathBuf> {
         let mut path = PathBuf::from(".");
-        let name = name
-            .strip_prefix('\\')
-            .unwrap_or(name)
-            .trim_end_matches('\\');
         if name.is_empty() || name == "." {
             return Ok(path);
         }
@@ -164,45 +237,22 @@ impl Share {
         }
         Ok(path)
     }
-    pub(super) fn remove(&self, path: &Path, dir: bool) -> Result<()> {
-        if path == Path::new(".") {
-            return Err(DENIED);
-        }
-        if dir {
-            self.root.remove_dir(path)?;
-        } else {
-            self.root.remove_file(path)?;
-        }
-        Ok(())
-    }
-    pub(super) fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
-        if src == Path::new(".") || dst == Path::new(".") {
-            return Err(DENIED);
-        }
-        if src != dst && self.root.try_exists(dst)? {
-            return Err(EXISTS);
-        }
-        self.root.rename(src, &self.root, dst)?;
-        Ok(())
-    }
 }
 
 impl Session {
     pub(super) fn handle_info(&self, id: u16) -> Result<Info> {
         let h = self.files.get(&id).ok_or(BAD_HANDLE)?;
         match &h.file {
-            Some(f) => Info::from(&f.metadata()?),
+            Some(f) => Info::from(&f.metadata()?, h.path.writable(&self.share).is_err()),
             None => self.share.info(&h.path),
         }
     }
-    pub(super) fn file(&mut self, id: u16) -> Result<&mut cap_std::fs::File> {
-        self.files
-            .get_mut(&id)
-            .ok_or(BAD_HANDLE)?
-            .file
-            .as_mut()
-            .ok_or(IS_DIR)
+    pub(super) fn write_file(&mut self, id: u16) -> Result<&mut cap_std::fs::File> {
+        let handle = self.files.get_mut(&id).ok_or(BAD_HANDLE)?;
+        handle.path.writable(&self.share)?;
+        handle.file.as_mut().ok_or(IS_DIR)
     }
+
     // NT create dispositions cover the equivalent legacy open functions.
     fn open(
         &mut self,
@@ -239,18 +289,22 @@ impl Session {
             1
         };
         let dir = meta.map_or(opts & 1 != 0, Info::dir);
+        if write || replace || meta.is_none() || opts & 0x1000 != 0 {
+            path.writable(&self.share)?;
+        }
         let h = if dir {
             if opts & 0x40 != 0 || replace {
                 return Err(IS_DIR);
             }
             if meta.is_none() {
-                self.share.root.create_dir(&path)?;
+                let (root, path) = path.writable(&self.share)?;
+                root.create_dir(path)?;
             }
             None
-        } else {
-            if opts & 1 != 0 {
-                return Err(NOT_DIR);
-            }
+        } else if opts & 1 != 0 {
+            return Err(NOT_DIR);
+        } else if let Item::Host(index, relative) = &path {
+            let root = &self.share.roots[*index];
             let mut options = OpenOptions::new();
             options
                 .read(true)
@@ -261,12 +315,14 @@ impl Session {
                 &mut options,
                 libc::O_NONBLOCK | libc::O_NOFOLLOW,
             );
-            let file = self.share.root.open_with(&path, &options)?;
-            Info::from(&file.metadata()?)?;
+            let file = root.root.open_with(relative, &options)?;
+            Info::from(&file.metadata()?, root.read_only)?;
             if replace {
                 file.set_len(0)?;
             }
             Some(file)
+        } else {
+            None
         };
         let info = self.share.info(&path)?;
         let id = self.id();
@@ -276,6 +332,7 @@ impl Session {
                 tree,
                 path,
                 file: h,
+                readme_pos: 0,
                 delete: opts & 0x1000 != 0,
             },
         );
@@ -289,32 +346,46 @@ impl Session {
         Ok(())
     }
     fn read(&mut self, id: u16, off: u64, n: usize, r: &mut Reply) -> Result<usize> {
-        let f = self.file(id)?;
-        f.seek(SeekFrom::Start(off))?;
+        let h = self.files.get_mut(&id).ok_or(BAD_HANDLE)?;
         let start = r.data.len();
-        f.take(n.min(MAX_IO) as u64).read_to_end(&mut r.data)?;
+        if matches!(h.path, Item::Readme) {
+            let at = off.min(README.len() as u64) as usize;
+            let end = (at + n.min(MAX_IO)).min(README.len());
+            r.data.extend_from_slice(&README[at..end]);
+            h.readme_pos = off.saturating_add((end - at) as u64);
+        } else {
+            let f = h.file.as_mut().ok_or(IS_DIR)?;
+            f.seek(SeekFrom::Start(off))?;
+            f.take(n.min(MAX_IO) as u64).read_to_end(&mut r.data)?;
+        }
         Ok(r.data.len() - start)
     }
     fn write(&mut self, id: u16, off: u64, bytes: &[u8]) -> Result<()> {
-        let f = self.file(id)?;
+        let f = self.write_file(id)?;
         f.seek(SeekFrom::Start(off))?;
         f.write_all(bytes)?;
         Ok(())
     }
-    pub(super) fn set_modified(&self, path: &Path, modified: SystemTime) -> Result<()> {
+    pub(super) fn set_modified(&self, path: &Item, modified: SystemTime) -> Result<()> {
+        let (root, relative) = path.writable(&self.share)?;
         if !self.share.info(path)?.dir() {
-            let f = self
-                .share
-                .root
-                .open_with(path, OpenOptions::new().write(true))?
-                .into_std();
-            f.set_modified(modified)?;
+            let mut options = OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            cap_std::fs::OpenOptionsExt::custom_flags(
+                &mut options,
+                libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            );
+            let f = root.open_with(relative, &options)?;
+            Info::from(&f.metadata()?, false)?;
+            f.into_std().set_modified(modified)?;
         }
         Ok(())
     }
 
     // SMB uses the same DOS date/time layout as the directory entries.
-    pub(super) fn set_dos_time(&self, path: &Path, data: &[u8]) -> Result<()> {
+    pub(super) fn set_dos_time(&self, path: &Item, data: &[u8]) -> Result<()> {
+        path.writable(&self.share)?;
         let (date, time) = (word(data, 0)?, word(data, 2)?);
         if date == 0 || date == 0xffff {
             return Ok(());
@@ -353,7 +424,10 @@ impl Session {
             0x00 | 0x01 | 0x06 | 0x08 | 0x09 | 0x10 => {
                 let path = self.share.path(&q.path()?)?;
                 match q.cmd {
-                    0x00 => self.share.root.create_dir(&path)?,
+                    0x00 => {
+                        let (root, relative) = path.writable(&self.share)?;
+                        root.create_dir(relative)?;
+                    }
                     0x01 | 0x06 => self.share.remove(&path, q.cmd == 0x01)?,
                     0x08 => {
                         let m = self.share.info(&path)?;
@@ -364,6 +438,7 @@ impl Session {
                         return Ok(r);
                     }
                     0x09 => {
+                        path.writable(&self.share)?;
                         let stamp = dword(w, 2)?;
                         if stamp != 0 && stamp != u32::MAX {
                             self.set_modified(
@@ -447,7 +522,7 @@ impl Session {
                     q.tree,
                     &name,
                     dword(w, 35)?,
-                    access & 0x50000106 != 0,
+                    access & 0x500d0156 != 0,
                     dword(w, 39)?,
                 )?;
                 let mut r = Reply::andx(34);
@@ -518,7 +593,7 @@ impl Session {
                     let start = if q.cmd == 0x0b { 3 } else { 1 };
                     let bytes = q.data.get(start..start + n as usize).ok_or(INVALID)?;
                     if n == 0 {
-                        self.file(fid)?.set_len(off)?;
+                        self.write_file(fid)?.set_len(off)?;
                     } else {
                         self.write(fid, off, bytes)?;
                     }
@@ -538,7 +613,15 @@ impl Session {
                     2 => SeekFrom::End(offset),
                     _ => return Err(INVALID),
                 };
-                let at = self.file(id()?)?.seek(pos)?;
+                let h = self.files.get_mut(&id()?).ok_or(BAD_HANDLE)?;
+                let at = if matches!(h.path, Item::Readme) {
+                    let mut cursor = std::io::Cursor::new(README);
+                    cursor.set_position(h.readme_pos);
+                    h.readme_pos = cursor.seek(pos)?;
+                    h.readme_pos
+                } else {
+                    h.file.as_mut().ok_or(IS_DIR)?.seek(pos)?
+                };
                 let mut r = Reply::new(2);
                 set32(&mut r.words, 0, at as u32);
                 Ok(r)

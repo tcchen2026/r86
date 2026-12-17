@@ -165,6 +165,16 @@ func probeImport(_ root: UnsafePointer<CChar>?, _ config: UnsafePointer<CChar>?,
 func probeSet(_ directory: UnsafePointer<CChar>?, _ key: UnsafePointer<CChar>?,
               _ value: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { fatalError() }
 
+@_cdecl("r86_set_shared_folders")
+func probeFolders(_ vm: OpaquePointer?, _ directory: UnsafePointer<CChar>?, _ enabled: Bool,
+                  _ folders: UnsafePointer<R86SharedFolder>?, _ count: Int) -> UnsafeMutablePointer<CChar>? {
+    VMProbe.check(vm)
+    precondition(enabled && count == 1 && folders![0].read_only)
+    precondition(String(cString: folders![0].name) == "Docs")
+    precondition(String(cString: folders![0].path) == "/unused/docs")
+    return nil
+}
+
 @_cdecl("r86_library_delete")
 func probeDelete(_ directory: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { fatalError() }
 
@@ -188,6 +198,9 @@ struct SessionLifetimeCheck {
         precondition(session.pointerActive)
         session.pointer(x: 0, y: 0, buttons: 0, wheel: 0)
         session.setRemote(false)
+        try session.setSharing(enabled: true, folders: [
+            SharedFolder(name: "Docs", path: "/unused/docs", readOnly: true)
+        ], scopes: [])
         precondition(session.remoteURL() == nil)
         precondition(session.log() == nil)
         _ = session.newImage() // First call allocates the frame buffer.

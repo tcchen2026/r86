@@ -18,6 +18,10 @@ use crate::media::ImageKind;
 use crate::vm_store::{self, Vm};
 use crate::ws_frontend::Import;
 
+#[cfg(not(target_os = "horizon"))]
+#[path = "sharing.rs"]
+mod sharing;
+
 pub struct Ctx {
     pub library: PathBuf,
     /// Where a VM's fatal error report goes (run_log.rs).
@@ -37,6 +41,8 @@ pub struct Ctx {
 
 pub enum Reply {
     Path(PathBuf),
+    #[cfg(not(target_os = "horizon"))]
+    Folders(bool, Vec<r86::network::SharedFolder>),
     NoFile,
     Text(String),
     Value(u64),
@@ -431,12 +437,14 @@ impl Settings {
             Item::new("Sound").detail(volume_label(vm.volume)),
             Item::new("Network").detail(if vm.network { "on" } else { "off" }),
             #[cfg(not(target_os = "horizon"))]
-            Item::new("Share folder").detail(if !vm.network {
-                "Network off"
-            } else if vm.shared_folder {
-                "Z: read/write"
+            Item::new("Shared folders").detail(if !vm.network {
+                "Network off".into()
+            } else if !vm.shared_folder {
+                "off".into()
+            } else if vm.shared_folders.is_empty() {
+                "Z: README.TXT".into()
             } else {
-                "off"
+                format!("Z: ({})", vm.shared_folders.len())
             }),
         ];
         let selected = self.menu.selected;
@@ -512,13 +520,7 @@ impl View for Settings {
                 self.save()
             }
             #[cfg(not(target_os = "horizon"))]
-            Field::SharedFolder => {
-                if !self.vm.network {
-                    return message("Share folder", "Turn on Network first.");
-                }
-                self.vm.shared_folder = !self.vm.shared_folder;
-                self.save()
-            }
+            Field::SharedFolder => Nav::Push(Box::new(sharing::Folders::new(&self.vm))),
         }
     }
 
@@ -533,6 +535,11 @@ impl View for Settings {
                 self.vm.iso = Some(path);
             }
             (Field::Cd, Some(Reply::NoFile)) => self.vm.iso = None,
+            #[cfg(not(target_os = "horizon"))]
+            (Field::SharedFolder, Some(Reply::Folders(enabled, folders))) => {
+                self.vm.shared_folder = enabled;
+                self.vm.shared_folders = folders;
+            }
             _ => return Nav::Stay,
         }
         self.save()
@@ -1042,10 +1049,10 @@ enum Entry {
     /// Receive the image from a browser on the same Wi-Fi.
     Import,
     Directory(PathBuf),
-    File(PathBuf),
+    Select(PathBuf),
 }
 
-/// Pick a file with one of `extensions`; pops `Reply::Path` (or `NoFile`).
+/// Pick a file with one of the extensions, or a directory for an empty filter.
 pub struct Browser {
     title: String,
     directory: PathBuf,
@@ -1109,6 +1116,10 @@ impl Browser {
         files.sort_by_key(|(name, ..)| name.to_lowercase());
         let mut items = Vec::new();
         self.entries.clear();
+        if self.extensions.is_empty() {
+            items.push(Item::new("Use this folder").color(GOOD));
+            self.entries.push(Entry::Select(self.directory.clone()));
+        }
         if self.import.is_some() {
             items.push(Item::new("Upload over Wi-Fi").color(GOOD));
             self.entries.push(Entry::Import);
@@ -1127,7 +1138,7 @@ impl Browser {
         }
         for (name, path, size) in files {
             items.push(Item::new(name).detail(megabytes((size + (1 << 19)) >> 20)));
-            self.entries.push(Entry::File(path));
+            self.entries.push(Entry::Select(path));
         }
         let selected = self.menu.selected;
         self.menu = Menu::new(items).select(selected);
@@ -1154,7 +1165,7 @@ impl View for Browser {
         };
         c.text(6, area.y + 3, &shown, MUTED, Font::Small);
         // The note gets its own line below the list instead of covering it.
-        let empty = !self.entries.iter().any(|e| matches!(e, Entry::File(_)));
+        let empty = !self.entries.iter().any(|e| matches!(e, Entry::Select(_)));
         let list = Rect {
             y: area.y + 12,
             h: area.h - if empty { 24 } else { 12 },
@@ -1187,7 +1198,7 @@ impl View for Browser {
                     self.load();
                     Nav::Stay
                 }
-                Some(Entry::File(path)) => Nav::Pop(Some(Reply::Path(path.clone()))),
+                Some(Entry::Select(path)) => Nav::Pop(Some(Reply::Path(path.clone()))),
                 None => Nav::Stay,
             },
             _ => Nav::Stay,

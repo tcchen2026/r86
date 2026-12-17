@@ -51,6 +51,12 @@ pub enum Command {
     Pointer(u16, u16, u8, i16),
     Cd(Option<PathBuf>),
     Volume(u8),
+    #[cfg(feature = "apple")]
+    Sharing(
+        bool,
+        Vec<r86::network::SharedFolder>,
+        std::sync::mpsc::Sender<Result<(), String>>,
+    ),
     /// Start or stop remote management: the web console, for this computer
     /// only, at Status::remote. It ends with the VM.
     Remote(bool),
@@ -164,7 +170,9 @@ impl Running {
                     set_core_qos()?;
                     let mut machine = config.machine(&firmware, "vgabios-stdvga.bin")?;
                     vm_control::prepare(&mut machine, recommended_mode);
-                    let network = vm.attach_network(&mut machine)?;
+                    let network = vm.attach_network(&mut machine, |warning| {
+                        lock(&thread_shared.status).messages.push_back(warning);
+                    })?;
                     if vm.volume > 0 {
                         machine.enable_audio();
                     }
@@ -265,6 +273,30 @@ impl Running {
         }
     }
 
+    /// Return only after the core has revoked the old directory handles.
+    #[cfg(feature = "apple")]
+    pub fn set_sharing(
+        &self,
+        enabled: bool,
+        folders: Vec<r86::network::SharedFolder>,
+    ) -> Result<(), String> {
+        if self.web.is_some() {
+            return Err("Shared folders require a native session.".into());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        {
+            let mut input = lock(&self.shared.input);
+            if input.stop {
+                return Err("The machine has stopped.".into());
+            }
+            input
+                .commands
+                .push(Command::Sharing(enabled, folders, send));
+        }
+        self.shared.wake.notify_one();
+        receive.recv().map_err(|_| "The machine has stopped.")?
+    }
+
     /// Turn off now: stop the core thread, which flushes disks and unlocks.
     pub fn stop(&mut self) {
         lock(&self.shared.input).stop = true;
@@ -315,6 +347,64 @@ impl Drop for Running {
 mod tests {
     use super::super::guest_os;
     use super::*;
+
+    #[cfg(feature = "apple")]
+    fn paused_vm(vm: Vm, prepare: impl FnOnce(&mut Machine) + Send + 'static) -> Running {
+        let guard = super::super::vm_store::lock_vm(&vm.directory).unwrap();
+        let shared = Shared::new();
+        let thread_shared = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let mut machine = Machine::new_firmware(2 << 20, r86::FirmwareDisplay::Vga).unwrap();
+            prepare(&mut machine);
+            let network = vm.attach_network(&mut machine, |_| unreachable!()).unwrap();
+            let mut input = vm_control::Input::default();
+            input.paused = true;
+            Core {
+                vm,
+                machine,
+                network,
+                input,
+                shared: thread_shared,
+                remote: None,
+                tools_iso: PathBuf::new(),
+                boots: 0,
+                display: None,
+                samples: Vec::new(),
+            }
+            .run(guard);
+        });
+        Running {
+            #[cfg(whp)]
+            engine: "interpreter",
+            shared,
+            thread: Some(thread),
+            web: None,
+        }
+    }
+
+    #[cfg(feature = "apple")]
+    #[test]
+    fn sharing_while_paused_updates_the_locked_vm_and_returns_on_stop() {
+        use r86::network::SharedFolder;
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("r86-paused-share-{}", std::process::id()));
+        let folder = SharedFolder::new(root.join("Docs"));
+        let vm = Vm::new(&root, "VM".into(), guest_os::by_name("Windows 2000"));
+        let dir = vm.directory.clone();
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&folder.path).unwrap();
+        vm.save().unwrap();
+        let mut running = paused_vm(vm, |_| {});
+        running.set_sharing(true, vec![folder.clone()]).unwrap();
+        let missing = SharedFolder::new(root.join("missing"));
+        assert!(running.set_sharing(true, vec![missing]).is_err());
+        assert_eq!(Vm::load(dir.clone()).unwrap().shared_folders, [folder]);
+        running.set_sharing(false, vec![]).unwrap();
+        running.stop();
+        assert!(running.set_sharing(true, vec![]).is_err());
+        assert!(!Vm::load(dir).unwrap().shared_folder);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn engine_override_preserves_the_saved_preference() {
@@ -378,6 +468,12 @@ impl Core {
     fn run(mut self, lock_file: File) {
         let shared = self.shared.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute()));
+        #[cfg(feature = "apple")]
+        {
+            let mut input = lock(&shared.input);
+            input.stop = true;
+            input.commands.clear();
+        }
         let (state, message) = match result {
             Ok(Ok(())) => (State::Off, None),
             Ok(Err(err)) => (State::Failed, Some(err)),
@@ -603,6 +699,17 @@ impl Core {
                         }
                     };
                 lock(&self.shared.status).messages.push_back(message);
+            }
+            #[cfg(feature = "apple")]
+            Command::Sharing(enabled, folders, reply) => {
+                let result = (|| {
+                    let share = self.vm.save_sharing_locked(enabled, folders)?;
+                    if let Some(net) = &mut self.network {
+                        net.set_share(&mut self.machine, share);
+                    }
+                    Ok(())
+                })();
+                let _ = reply.send(result);
             }
             Command::Volume(volume) => {
                 let was = self.vm.volume > 0;

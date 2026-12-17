@@ -2,6 +2,7 @@
 use super::{Library, Vm, action, engine_name, error, guest_os, label, muted, vm_store};
 use gtk::prelude::*;
 use gtk::{ComboBoxText, Orientation, ResponseType, gio, glib};
+use r86::network::SharedFolder;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -71,6 +72,73 @@ fn combo(options: &[(&str, &str)], value: &str) -> ComboBoxText {
     field
 }
 
+fn choose_folder(dialog: &gtk::Dialog) -> Option<PathBuf> {
+    let picker = gtk::FileChooserNative::new(
+        Some("Choose Shared Folder"),
+        Some(dialog),
+        gtk::FileChooserAction::SelectFolder,
+        Some("Choose"),
+        Some("Cancel"),
+    );
+    (picker.run() == ResponseType::Accept)
+        .then(|| picker.filename())
+        .flatten()
+}
+
+type Folders = Rc<RefCell<Vec<SharedFolder>>>;
+
+fn list_folders(dialog: &gtk::Dialog, list: &gtk::Box, folders: &Folders) {
+    for row in list.children() {
+        list.remove(&row);
+    }
+    if folders.borrow().is_empty() {
+        list.add(&muted(
+            "Z: contains only README.TXT until you add a folder.",
+        ));
+    }
+    for (i, folder) in folders.borrow().iter().enumerate() {
+        let row = gtk::Box::new(Orientation::Vertical, 4);
+        let fields = gtk::Box::new(Orientation::Horizontal, 6);
+        let name = gtk::Entry::new();
+        name.set_text(&folder.name);
+        name.connect_changed(glib::clone!(@strong folders => move |entry| {
+            folders.borrow_mut()[i].name = entry.text().into();
+        }));
+        let read_only = gtk::CheckButton::with_label("Read only");
+        read_only.set_active(folder.read_only);
+        read_only.connect_toggled(glib::clone!(@strong folders => move |b| {
+            folders.borrow_mut()[i].read_only = b.is_active();
+        }));
+        fields.add(&label("Z:\\"));
+        fields.pack_start(&name, true, true, 0);
+        fields.add(&read_only);
+        fields.add(&action(
+            "Change…",
+            glib::clone!(@weak dialog, @weak list, @strong folders => move || {
+                if let Some(path) = choose_folder(&dialog) {
+                    folders.borrow_mut()[i].change_path(path);
+                    list_folders(&dialog, &list, &folders);
+                }
+            }),
+        ));
+        fields.add(&action(
+            "Remove",
+            glib::clone!(@weak dialog, @weak list, @strong folders => move || {
+                folders.borrow_mut().remove(i);
+                list_folders(&dialog, &list, &folders);
+            }),
+        ));
+        row.add(&fields);
+        let path = muted(&folder.path.to_string_lossy());
+        path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        path.set_xalign(0.);
+        path.set_tooltip_text(Some(&folder.path.to_string_lossy()));
+        row.add(&path);
+        list.add(&row);
+    }
+    list.show_all();
+}
+
 struct Form {
     source: ComboBoxText,
     media: RefCell<Option<PathBuf>>,
@@ -84,6 +152,7 @@ struct Form {
     volume: gtk::Scale,
     network: gtk::CheckButton,
     shared: gtk::CheckButton,
+    folders: Folders,
     notes: gtk::TextBuffer,
     hint: gtk::Label,
 }
@@ -164,14 +233,43 @@ impl Form {
         row(&devices, 0, "Boot first", &boot);
         let network = gtk::CheckButton::with_label("User-mode network (NAT)");
         network.set_active(vm.is_none_or(|v| v.network));
-        let shared = gtk::CheckButton::with_label("Map the Share folder as drive Z: (read/write)");
-        shared.set_active(vm.is_some_and(|v| v.shared_folder));
+        let sharing = page(&book, "Shared Folders");
+        let shared = gtk::CheckButton::with_label("Map shared folders as Z:");
+        shared.set_active(vm.is_none_or(|v| v.shared_folder));
         shared.set_sensitive(network.is_active());
         network.connect_toggled(
             glib::clone!(@weak shared => move |b| shared.set_sensitive(b.is_active())),
         );
         devices.attach(&network, 0, 1, 2, 1);
-        devices.attach(&shared, 0, 2, 2, 1);
+        sharing.attach(&shared, 0, 0, 1, 1);
+        let folders = Rc::new(RefCell::new(
+            vm.map(|v| v.shared_folders.clone()).unwrap_or_default(),
+        ));
+        let list = gtk::Box::new(Orientation::Vertical, 12);
+        list.set_border_width(8);
+        list_folders(dialog, &list, &folders);
+        let add = action(
+            "Add Folder…",
+            glib::clone!(@weak dialog, @weak list, @strong folders => move || {
+                if let Some(path) = choose_folder(&dialog) {
+                    folders.borrow_mut().push(SharedFolder::new(path));
+                    list_folders(&dialog, &list, &folders);
+                }
+            }),
+        );
+        sharing.attach(&add, 1, 0, 1, 1);
+        let scroll = super::scroll(&list);
+        scroll.set_vexpand(true);
+        scroll.set_hexpand(true);
+        scroll.set_min_content_height(155);
+        scroll.set_shadow_type(gtk::ShadowType::In);
+        sharing.attach(&scroll, 0, 1, 2, 1);
+        let help = muted(
+            "Enable networking and install r86 Tools in Windows to map \\\\10.0.2.4\\Share. Writable folders allow Windows to change and delete host files.",
+        );
+        help.set_line_wrap(true);
+        help.set_max_width_chars(52);
+        sharing.attach(&help, 0, 2, 2, 1);
         let volume = gtk::Scale::with_range(Orientation::Horizontal, 0., 100., 1.);
         volume.set_value(vm.map_or(100, |v| v.volume) as f64);
         volume.set_digits(0);
@@ -199,6 +297,7 @@ impl Form {
             volume,
             network,
             shared,
+            folders,
             notes: buffer,
             hint,
         });
@@ -312,6 +411,12 @@ impl Form {
         vm.volume = self.volume.value() as u8;
         vm.network = self.network.is_active();
         vm.shared_folder = self.shared.is_active();
+        vm.shared_folders = self.folders.borrow().clone();
+        if vm.shared_folder
+            && original.is_none_or(|v| !v.shared_folder || v.shared_folders != vm.shared_folders)
+        {
+            r86::network::Share::folders(&vm.shared_folders)?;
+        }
         vm.notes = self
             .notes
             .text(&self.notes.start_iter(), &self.notes.end_iter(), false)

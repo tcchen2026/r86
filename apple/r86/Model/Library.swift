@@ -31,7 +31,6 @@ final class Library {
 
     /// Menu requests for the Library window.
     var requestNewMachine = false
-    var requestEditID: Machine.ID?
 
     @ObservationIgnored private var poller: Task<Void, Never>?
 
@@ -247,6 +246,27 @@ final class Library {
         }
         reload()
         return saved
+    }
+
+    func setSharing(_ id: Machine.ID, enabled: Bool, folders: [SharedFolder], picked: [String: URL]) throws {
+        try Bookmarks.updateFolders(in: id, folders: folders, picked: picked) {
+            let scopes = Bookmarks.accessFolders(enabled ? folders : [], in: id)
+            if let session = sessions[id] {
+                do {
+                    try session.setSharing(enabled: enabled, folders: folders, scopes: scopes)
+                } catch {
+                    scopes.forEach { $0.stopAccessingSecurityScopedResource() }
+                    throw error
+                }
+            } else {
+                defer { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
+                try R86.setSharing(nil, in: id, enabled: enabled, folders: folders)
+            }
+        }
+        update(id) { machine in
+            machine.sharedFolder = enabled
+            machine.sharedFolders = folders
+        }
     }
 
     func remember(_ url: URL, for id: Machine.ID) {

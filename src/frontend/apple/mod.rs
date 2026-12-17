@@ -102,11 +102,24 @@ fn path_json(path: Option<&Path>) -> String {
 }
 
 fn vm_json(vm: &Vm) -> String {
+    let folders = vm
+        .shared_folders
+        .iter()
+        .map(|folder| {
+            format!(
+                r#"{{"name":{},"path":{},"readOnly":{}}}"#,
+                json(&folder.name),
+                json(&folder.path.to_string_lossy()),
+                folder.read_only
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         concat!(
             "{{\"directory\":{},\"name\":{},\"os\":{},\"memoryMiB\":{},\"disk\":{},",
             "\"diskMiB\":{},\"iso\":{},\"cdrom\":{},\"bootOrder\":{},\"scale\":{},",
-            "\"volume\":{},\"network\":{},\"sharedFolder\":{},\"notes\":{},\"engine\":{}}}"
+            "\"volume\":{},\"network\":{},\"sharedFolder\":{},\"sharedFolders\":[{}],\"notes\":{},\"engine\":{}}}"
         ),
         json(&vm.directory.to_string_lossy()),
         json(&vm.name),
@@ -121,6 +134,7 @@ fn vm_json(vm: &Vm) -> String {
         vm.volume,
         vm.network,
         vm.shared_folder,
+        folders,
         json(&vm.notes),
         json(&vm.engine),
     )
@@ -415,6 +429,53 @@ pub unsafe extern "C" fn r86_library_set(
             vm.save()
         }),
     )
+}
+
+#[repr(C)]
+pub struct R86SharedFolder {
+    pub name: *const c_char,
+    pub path: *const c_char,
+    pub read_only: bool,
+}
+
+/// Apply the entire list atomically with the drive switch.
+///
+/// # Safety
+/// The VM is live or null. All strings are valid UTF-8 C strings. The
+/// caller holds count folder records until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn r86_set_shared_folders(
+    running: *const R86Vm,
+    directory: *const c_char,
+    enabled: bool,
+    folders: *const R86SharedFolder,
+    count: usize,
+) -> *mut c_char {
+    result((|| {
+        // SAFETY: the caller holds the records and strings for this call.
+        let entries = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(folders, count) }
+        };
+        let mut list = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (name, path) = unsafe { (text(entry.name), text(entry.path)) };
+            list.push(r86::network::SharedFolder {
+                name: name.ok_or("Missing folder name")?,
+                path: path.ok_or("Missing folder path")?.into(),
+                read_only: entry.read_only,
+            });
+        }
+        if let Some(vm) = unsafe { running.as_ref() } {
+            return vm.0.set_sharing(enabled, list);
+        }
+        let directory = unsafe { text(directory) }.ok_or("Missing VM directory")?;
+        let directory = PathBuf::from(directory);
+        let _lock = vm_store::lock_vm(&directory)?;
+        Vm::load(directory)?.save_sharing_locked(enabled, list)?;
+        Ok(())
+    })())
 }
 
 /// Delete a stopped VM's directory, including a disk stored inside it.
@@ -803,6 +864,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_folders_round_trip_and_reject_invalid_replacements() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("r86-share-api-{}", std::process::id()));
+        let host = root.join("Host Data");
+        fs::create_dir_all(&host).unwrap();
+        let mut vm = Vm::new(&root, "VM".into(), guest_os::by_name("Windows 2000"));
+        vm.disk_mib = 1;
+        vm.create_blank().unwrap();
+        let directory = CString::new(vm.directory.to_str().unwrap()).unwrap();
+        let path = CString::new(host.to_str().unwrap()).unwrap();
+        let mut entry = R86SharedFolder {
+            name: c"Documents".as_ptr(),
+            path: path.as_ptr(),
+            read_only: true,
+        };
+        let apply = |folder: &R86SharedFolder| {
+            // SAFETY: the directory, record and both strings outlive the call.
+            unsafe { r86_set_shared_folders(std::ptr::null(), directory.as_ptr(), true, folder, 1) }
+        };
+        assert!(apply(&entry).is_null());
+        let saved = Vm::load(vm.directory.clone()).unwrap();
+        assert!(saved.shared_folder);
+        assert_eq!(saved.shared_folders[0].path, host);
+        assert!(vm_json(&saved).contains(r#""sharedFolders":[{"name":"Documents""#));
+        assert!(vm_json(&saved).contains(r#""readOnly":true"#));
+        entry.name = c"..".as_ptr();
+        entry.read_only = false;
+        let error = apply(&entry);
+        assert!(!error.is_null());
+        // SAFETY: free the API error once, then disable with a zero-length list.
+        unsafe {
+            r86_string_free(error);
+            assert_eq!(
+                Vm::load(vm.directory.clone()).unwrap().shared_folders,
+                saved.shared_folders
+            );
+            assert!(
+                r86_set_shared_folders(
+                    std::ptr::null(),
+                    directory.as_ptr(),
+                    false,
+                    std::ptr::null(),
+                    0
+                )
+                .is_null()
+            );
+        }
+        let off = Vm::load(vm.directory).unwrap();
+        assert!(!off.shared_folder && off.shared_folders.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn web_selection_and_null_pixel_size_query() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("r86-web-api-{}", std::process::id()));
@@ -927,6 +1041,8 @@ mod tests {
         vm.network = false;
         vm.volume = 35;
         vm.notes = "Transferred VM".into();
+        vm.shared_folders
+            .push(r86::network::SharedFolder::new(root.join("private")));
         vm.create_blank().unwrap();
         let bytes = fs::read(&vm.disk).unwrap();
         let original = fs::read(vm.directory.join(vm_store::CONFIG)).unwrap();
@@ -958,6 +1074,7 @@ mod tests {
             let config = CString::from_raw(config);
             let portable: toml::Table = config.to_str().unwrap().parse().unwrap();
             assert_eq!(portable["disk"].as_str(), Some("copy.vhd"));
+            assert!(portable["shared-folders"].as_array().unwrap().is_empty());
             for key in ["iso", "bios", "vga-bios"] {
                 assert!(!portable.contains_key(key));
             }
@@ -990,6 +1107,7 @@ mod tests {
                 assert!(!outgoing.exists());
                 let received = Vm::load(directory.clone()).unwrap();
                 assert_eq!(received.name, name);
+                assert!(received.shared_folders.is_empty());
                 assert_eq!(received.disk, directory.join("copy.vhd"));
                 assert_eq!(fs::read(&received.disk).unwrap(), bytes);
                 assert!(

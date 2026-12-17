@@ -56,7 +56,7 @@ static int nt; /* Windows NT, 2000 or XP */
 #define MAGIC_CAP_REQUESTS 4
 #define MAGIC_CAP_RECOMMENDED_MODE 8
 #define MAGIC_CAP_SHARE 16
-#define TOOL_VERSION 6
+#define TOOL_VERSION 7
 
 static int cpuid_tools;
 
@@ -1888,11 +1888,12 @@ static DWORD WINAPI map_share(void *unused)
     struct sockaddr_in addr = {0};
     NETRESOURCEA nr = {0};
     char remote[MAX_PATH];
-    int attempt;
+    unsigned attempts = 0;
 
     (void)unused;
-    if (GetLogicalDrives() & (1UL << 25))
-        return 0;
+    /* Sharing can also be enabled from a running VM's settings. */
+    while (!(magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
+        Sleep(10000);
     mpr = LoadLibraryA("mpr.dll");
     if (!mpr)
         return 0;
@@ -1906,8 +1907,7 @@ static DWORD WINAPI map_share(void *unused)
     open_socket = (void *)GetProcAddress(ws, "socket");
     probe = (void *)GetProcAddress(ws, "connect");
     close_socket = (void *)GetProcAddress(ws, "closesocket");
-    if (!start || !cleanup || !open_socket || !probe || !close_socket ||
-        start(MAKEWORD(1, 1), &data))
+    if (!start || !cleanup || !open_socket || !probe || !close_socket)
         goto done;
 
     addr.sin_family = AF_INET;
@@ -1916,32 +1916,50 @@ static DWORD WINAPI map_share(void *unused)
     nr.dwType = RESOURCETYPE_DISK;
     nr.lpLocalName = "Z:";
     nr.lpRemoteName = "\\\\10.0.2.4\\Share";
-    for (attempt = 0; attempt < 15; ++attempt) {
+    /* TCP/IP, DHCP and the Windows redirector become ready independently.
+     * Back off after logon, but keep trying on slow boots. */
+    for (;;) {
         DWORD size = sizeof(remote), code;
         SOCKET s;
-        int connected;
-        if (attempt)
-            Sleep(2000);
+        int connected = 0;
+        if (attempts)
+            Sleep(attempts < 30 ? 2000 : 15000);
+        if (attempts < 30)
+            ++attempts;
+        if (!(magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
+            continue;
+        remote[0] = 0;
+        code = get_mapping(nr.lpLocalName, remote, &size);
+        if (code == ERROR_CONNECTION_UNAVAIL && !remote[0])
+            continue;
+        if (code == NO_ERROR || code == ERROR_CONNECTION_UNAVAIL) {
+            /* Accessing our disconnected drive lets Windows reconnect it.
+             * Never replace another mapping or store credentials. */
+            if (lstrcmpiA(remote, nr.lpRemoteName) ||
+                GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES)
+                break;
+            continue;
+        }
+        if (code == ERROR_MORE_DATA)
+            break;
+        if (code != ERROR_NOT_CONNECTED)
+            continue;
         if (GetLogicalDrives() & (1UL << 25))
             break;
-        code = get_mapping(nr.lpLocalName, remote, &size);
-        if (code == ERROR_NO_NETWORK)
+        if (start(MAKEWORD(1, 1), &data))
             continue;
-        if (code != ERROR_NOT_CONNECTED)
-            break; /* Includes existing, remembered and busy mappings. */
         s = open_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET)
-            continue;
-        connected = !probe(s, (const struct sockaddr *)&addr, sizeof(addr));
-        close_socket(s);
-        if (!connected)
-            continue;
-        code = add_mapping(&nr, "", "", 0);
-        if (code != ERROR_NO_NETWORK && code != ERROR_BAD_NETPATH &&
-            code != ERROR_NETWORK_UNREACHABLE)
+        if (s != INVALID_SOCKET) {
+            connected = !probe(s, (const struct sockaddr *)&addr, sizeof(addr));
+            close_socket(s);
+        }
+        if (connected && !(GetLogicalDrives() & (1UL << 25)) &&
+            (magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
+            code = add_mapping(&nr, "", "", 0);
+        cleanup();
+        if (code == NO_ERROR)
             break;
     }
-    cleanup();
 done:
     if (ws) FreeLibrary(ws);
     FreeLibrary(mpr);
@@ -2006,10 +2024,8 @@ static int helper(int with_icon, int show_settings)
         window_class(custom_class, custom_proc);
         if (with_icon) {
             make_tray();
-            if (r.b & MAGIC_CAP_SHARE) {
-                thread = CreateThread(NULL, 0, map_share, NULL, 0, &id);
-                if (thread) CloseHandle(thread);
-            }
+            thread = CreateThread(NULL, 0, map_share, NULL, 0, &id);
+            if (thread) CloseHandle(thread);
         }
         if (show_settings)
             open_settings();

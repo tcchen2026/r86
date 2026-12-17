@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::guest_os::{self, MEMORY_CHOICES, PRESETS};
 use crate::ui::{
     enable, instance, item, message_box, open_file, resource, send_text, set_icons, set_text,
-    size_text, with,
+    size_text, text_of, with,
 };
 use crate::vm_store::Vm;
 
@@ -28,6 +28,12 @@ const ID_NETWORK: i32 = 46;
 const ID_DISK: i32 = 47;
 const ID_ENGINE: i32 = 48;
 const ID_SHARE: i32 = 49;
+const ID_FOLDERS: i32 = 50;
+const ID_ADD: i32 = 51;
+const ID_CHANGE: i32 = 52;
+const ID_REMOVE: i32 = 53;
+const ID_ALIAS: i32 = 54;
+const ID_READ_ONLY: i32 = 55;
 const ID_OK: i32 = IDOK.0;
 const ID_CANCEL: i32 = IDCANCEL.0;
 
@@ -37,6 +43,39 @@ fn whp_selection(engine: &str) -> usize {
         "whp" => 1,
         "interpreter" | "jit" => 2,
         _ => 0,
+    }
+}
+
+fn choose_folder(owner: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    // SAFETY: the dialog lives on this UI thread inside the COM apartment.
+    // Release the shell's string and all interfaces before uninitializing COM.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let chosen = (|| {
+            let picker: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            picker
+                .SetOptions(picker.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .ok()?;
+            picker.Show(Some(owner)).ok()?;
+            let path = picker
+                .GetResult()
+                .ok()?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .ok()?;
+            let value = path.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(path.0.cast()));
+            value
+        })();
+        CoUninitialize();
+        chosen
     }
 }
 
@@ -165,6 +204,7 @@ impl EditVm {
             };
         }
         enable(self.item(ID_SHARE), self.vm.network);
+        self.show_folders(0);
         set_text(
             self.item(ID_DISK),
             &format!("Hard disk: {}", self.vm.disk.display()),
@@ -199,6 +239,49 @@ impl EditVm {
         set_text(self.item(ID_CD), &text);
     }
 
+    fn show_folders(&self, index: usize) {
+        let list = self.item(ID_FOLDERS);
+        // SAFETY: reset and repopulate the folder combo box.
+        unsafe { SendMessageW(list, CB_RESETCONTENT, None, None) };
+        if self.vm.shared_folders.is_empty() {
+            send_text(
+                list,
+                CB_ADDSTRING,
+                "No folders. Z: contains only README.TXT.",
+            );
+        }
+        for folder in &self.vm.shared_folders {
+            send_text(list, CB_ADDSTRING, &folder.path.to_string_lossy());
+        }
+        self.select(
+            ID_FOLDERS,
+            index.min(self.vm.shared_folders.len().saturating_sub(1)),
+        );
+        self.show_folder();
+    }
+
+    fn show_folder(&self) {
+        let selected = self.vm.shared_folders.get(self.selection(ID_FOLDERS));
+        for id in [ID_FOLDERS, ID_ALIAS, ID_READ_ONLY, ID_CHANGE, ID_REMOVE] {
+            enable(self.item(id), selected.is_some());
+        }
+        set_text(self.item(ID_ALIAS), selected.map_or("", |f| &f.name));
+        let check = if selected.is_none_or(|f| f.read_only) {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        // SAFETY: set the selected folder's check box.
+        unsafe {
+            SendMessageW(
+                self.item(ID_READ_ONLY),
+                BM_SETCHECK,
+                Some(WPARAM(check.0 as usize)),
+                None,
+            )
+        };
+    }
+
     fn checked(&self, id: i32) -> bool {
         // SAFETY: a check box of this dialog.
         unsafe { SendMessageW(self.item(id), BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
@@ -220,6 +303,37 @@ impl EditVm {
                 self.fill_memory(memory);
             }
             ID_NETWORK => enable(self.item(ID_SHARE), self.checked(ID_NETWORK)),
+            ID_FOLDERS if code == CBN_SELCHANGE => self.show_folder(),
+            ID_ADD | ID_CHANGE => {
+                if let Some(path) = choose_folder(self.hwnd) {
+                    let index = self.selection(ID_FOLDERS);
+                    if id == ID_ADD {
+                        self.vm
+                            .shared_folders
+                            .push(r86::network::SharedFolder::new(path));
+                        self.show_folders(self.vm.shared_folders.len() - 1);
+                    } else if let Some(folder) = self.vm.shared_folders.get_mut(index) {
+                        folder.change_path(path);
+                        self.show_folders(index);
+                    }
+                }
+            }
+            ID_REMOVE => {
+                let index = self.selection(ID_FOLDERS);
+                if index < self.vm.shared_folders.len() {
+                    self.vm.shared_folders.remove(index);
+                    self.show_folders(index);
+                }
+            }
+            ID_ALIAS | ID_READ_ONLY => {
+                let index = self.selection(ID_FOLDERS);
+                let alias = text_of(self.item(ID_ALIAS));
+                let read_only = self.checked(ID_READ_ONLY);
+                if let Some(folder) = self.vm.shared_folders.get_mut(index) {
+                    folder.name = alias;
+                    folder.read_only = read_only;
+                }
+            }
             ID_CHOOSE => {
                 let filter = [("CD images (*.iso)", "*.iso"), ("All files", "*.*")];
                 if let Some(path) = open_file(self.hwnd, "Choose a CD image", &filter) {
@@ -266,6 +380,10 @@ impl EditVm {
         vm.boot_order = boot.into();
         vm.network = network;
         vm.shared_folder = shared_folder;
+        if shared_folder && let Err(err) = r86::network::Share::folders(&vm.shared_folders) {
+            message_box(self.hwnd, &err, MB_ICONERROR);
+            return;
+        }
         match vm.save() {
             Ok(()) => {
                 self.saved = true;

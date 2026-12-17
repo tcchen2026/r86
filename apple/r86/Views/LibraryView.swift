@@ -9,7 +9,7 @@ struct LibraryView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var selection: Machine.ID?
-    @State private var editing: Machine?
+    @State private var editing: MachineEdit?
     @State private var pendingDelete: Machine?
     @State private var showDelete = false
 
@@ -63,20 +63,15 @@ struct LibraryView: View {
             }
             .environment(library)
         }
-        .sheet(item: $editing) { m in
-            EditMachineSheet(machine: m)
+        .focusedSceneValue(\.machineEdit, $editing)
+        .sheet(item: $editing) { request in
+            EditMachineSheet(machine: request.machine, sharingOnly: request.sharingOnly)
                 .environment(library)
         }
         .confirmationDialog("Delete this machine?", isPresented: $showDelete, presenting: pendingDelete) { m in
             Button("Delete \(m.name)", role: .destructive) { library.delete(m.id) }
         } message: { m in
             Text("Its folder, including a disk stored there, is deleted. CD images stay where they are.")
-        }
-        .onChange(of: library.requestEditID) { _, id in
-            guard let id, let m = library[id] else { return }
-            selection = id
-            editing = m
-            library.requestEditID = nil
         }
         .onAppear {
             if selection == nil { selection = library.machines.first?.id }
@@ -86,8 +81,8 @@ struct LibraryView: View {
     @ViewBuilder
     private func rowMenu(_ m: Machine) -> some View {
         Button(m.isLive ? "Show Window" : "Start") { runOrShow(m.id) }
-        Button("Edit…") { editing = m }
-            .disabled(m.isLive)
+        Button("Settings…") { editing = MachineEdit(machine: m) }
+        Button("Shared Folders…") { editing = MachineEdit(machine: m, sharingOnly: true) }
         Button("Show in Finder") {
             NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: m.directory)])
         }
@@ -111,8 +106,7 @@ struct LibraryView: View {
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("Edit", systemImage: "slider.horizontal.3") { editing = m }
-                .disabled(m.isLive)
+            Button("Settings", systemImage: "slider.horizontal.3") { editing = MachineEdit(machine: m) }
             Button("Delete", systemImage: "trash") {
                 pendingDelete = m
                 showDelete = true

@@ -18,6 +18,13 @@ enum ExecutionEngine: String, CaseIterable, Identifiable, Decodable {
     }
 }
 
+struct SharedFolder: Identifiable, Equatable, Decodable {
+    var name: String
+    var path: String
+    var readOnly: Bool
+    var id: String { path }
+}
+
 /// A VM in the library: its vm.toml settings (decoded from r86_library_list)
 /// plus the state of its running session.
 struct Machine: Identifiable, Equatable, Decodable {
@@ -35,6 +42,7 @@ struct Machine: Identifiable, Equatable, Decodable {
     var network: Bool
     var sharedFolder: Bool
     var notes: String
+    var sharedFolders: [SharedFolder] = []
 
     var status: MachineStatus = .stopped
     /// Guest instructions per second while running.
@@ -63,6 +71,16 @@ struct Machine: Identifiable, Equatable, Decodable {
         }
     }
 
+    var sharingText: String {
+        if !network { return "Network off" }
+        if !sharedFolder { return "Off" }
+        switch sharedFolders.count {
+        case 0: return "Z: · README.TXT"
+        case 1: return "Z: · 1 folder"
+        default: return "Z: · \(sharedFolders.count) folders"
+        }
+    }
+
     var specRows: [(String, String)] {
         [
             ("System", os),
@@ -72,12 +90,13 @@ struct Machine: Identifiable, Equatable, Decodable {
             ("CD", cdrom ? (isoName ?? "Empty") : "None"),
             ("Boot", bootOrder == "cdrom" ? "CD first" : "Hard disk first"),
             ("Network", network ? "User (NAT)" : "None"),
+            ("Shared folders", sharingText),
             ("Sound", Format.volume(volume)),
         ]
     }
 
     enum CodingKeys: String, CodingKey {
-        case directory, name, os, engine, memoryMiB, disk, diskMiB, iso, cdrom, bootOrder, volume, network, sharedFolder, notes
+        case directory, name, os, engine, memoryMiB, disk, diskMiB, iso, cdrom, bootOrder, volume, network, sharedFolder, sharedFolders, notes
     }
 }
 

@@ -1,5 +1,5 @@
 //! Guest-only SMB1 disk service. One guest session per TCP connection, with
-//! one outstanding request. The guest has access to the designated directory.
+//! one outstanding request. The guest sees only the selected directories.
 //! No host user database, host sockets, password storage or IPC pipe service.
 //! Wire formats follow MS-CIFS, MS-FSCC and RFC 1002.
 use super::packet::ROUTER_MAC;
@@ -194,13 +194,105 @@ pub(super) fn node_status(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-pub(super) struct Share {
-    root: Dir,
-    #[cfg(windows)]
-    path: std::path::PathBuf,
+pub(super) fn valid_component(s: &str) -> bool {
+    !s.is_empty()
+        && !s.ends_with(['.', ' '])
+        && s.len() <= 255
+        && !s
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        && {
+            let stem = s
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .to_ascii_uppercase();
+            !matches!(
+                stem.as_str(),
+                "AUX" | "CON" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !((stem.starts_with("LPT") || stem.starts_with("COM"))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit())
+        }
 }
+
+/// CLI shares expose one directory directly. A managed drive lists only
+/// the selected folders and never maps its virtual root to the host.
+#[derive(Default)]
+pub struct Share {
+    roots: Vec<Root>,
+    direct: bool,
+}
+
 impl Share {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            roots: vec![Root::open(path, "", false)?],
+            direct: true,
+        })
+    }
+
+    pub fn folders(folders: &[super::SharedFolder]) -> std::result::Result<Self, String> {
+        Self::open_folders(folders, Err)
+    }
+
+    /// A missing removable disk must not prevent boot. Keep other folders
+    /// available, but never mount an ambiguous or overlapping namespace.
+    pub fn at_boot(folders: &[super::SharedFolder], mut warn: impl FnMut(String)) -> Self {
+        Self::open_folders(folders, |error| {
+            warn(error);
+            Ok(())
+        })
+        .unwrap_or_else(|error| {
+            warn(format!("Shared folders unavailable. {error}"));
+            Self::default()
+        })
+    }
+
+    fn open_folders(
+        folders: &[super::SharedFolder],
+        mut unavailable: impl FnMut(String) -> std::result::Result<(), String>,
+    ) -> std::result::Result<Self, String> {
+        super::SharedFolder::validate(folders)?;
+        let mut roots: Vec<Root> = Vec::with_capacity(folders.len());
+        for f in folders {
+            let root = match Root::open(&f.path, &f.name, f.read_only) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    unavailable(format!("Cannot share {}: {e}", f.path.display()))?;
+                    continue;
+                }
+            };
+            if roots.iter().any(|r| {
+                r.canonical.starts_with(&root.canonical) || root.canonical.starts_with(&r.canonical)
+            }) {
+                return Err("Shared folders must not overlap.".into());
+            }
+            roots.push(root);
+        }
+        Ok(Self {
+            roots,
+            direct: false,
+        })
+    }
+
+    fn space(&self) -> io::Result<(u64, u64)> {
+        match self.roots.iter().find(|r| !r.read_only) {
+            Some(root) => root.space(),
+            None => Ok((1, 0)),
+        }
+    }
+}
+
+struct Root {
+    root: Dir,
+    name: String,
+    read_only: bool,
+    canonical: std::path::PathBuf,
+}
+impl Root {
+    fn open(path: &Path, name: &str, read_only: bool) -> io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
         #[cfg(windows)]
         if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
@@ -216,9 +308,10 @@ impl Share {
             ));
         }
         Ok(Self {
+            name: name.into(),
+            read_only,
             root: Dir::open_ambient_dir(path, cap_std::ambient_authority())?,
-            #[cfg(windows)]
-            path: path.canonicalize()?,
+            canonical: path.canonicalize()?,
         })
     }
 
@@ -245,7 +338,7 @@ impl Share {
         // SAFETY: the path is NUL-terminated and both outputs are writable.
         unsafe {
             GetDiskFreeSpaceExW(
-                &HSTRING::from(self.path.as_path()),
+                &HSTRING::from(self.canonical.as_path()),
                 Some(&mut free),
                 Some(&mut total),
                 None,
@@ -332,6 +425,13 @@ impl Reply {
 }
 
 impl Session {
+    pub(super) fn replace_share(&mut self, share: Arc<Share>) {
+        // Revocation includes existing writable handles and pending deletes.
+        self.files.clear();
+        self.searches.clear();
+        self.share = share;
+    }
+
     pub(super) fn new(share: Arc<Share>, port: u16) -> Self {
         Self {
             share,

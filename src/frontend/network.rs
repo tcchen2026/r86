@@ -9,6 +9,8 @@ mod packet;
 mod smb;
 use crate::machine::Machine;
 use packet::*;
+#[cfg(not(target_os = "horizon"))]
+pub use smb::Share;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -25,6 +27,59 @@ const MAX_QUEUED: usize = 256;
 const FLIGHT: usize = 4;
 // Below this threshold a dispatch can queue a windowful plus a separate ACK.
 const OUTPUT_LIMIT: usize = MAX_QUEUED - FLIGHT;
+
+/// A single named directory below the guest's Z: drive.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedFolder {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub read_only: bool,
+}
+
+impl SharedFolder {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            name,
+            path,
+            read_only: true,
+        }
+    }
+
+    /// Write access belongs to the directory the user approved.
+    pub fn change_path(&mut self, path: std::path::PathBuf) {
+        if self.path != path {
+            self.path = path;
+            self.read_only = true;
+        }
+    }
+
+    pub fn validate(folders: &[Self]) -> Result<(), String> {
+        for (i, folder) in folders.iter().enumerate() {
+            #[cfg(not(target_os = "horizon"))]
+            if !smb::valid_component(&folder.name) {
+                return Err(format!("Invalid Windows folder name: {}", folder.name));
+            }
+            if !folder.path.is_absolute() || folder.path.to_str().is_none() {
+                return Err("Choose a local folder with an absolute UTF-8 path.".into());
+            }
+            if folders[..i]
+                .iter()
+                .any(|other| other.name.to_lowercase() == folder.name.to_lowercase())
+            {
+                return Err(format!("Duplicate shared folder name: {}", folder.name));
+            }
+            if folders[..i].iter().any(|other| other.path == folder.path) {
+                return Err(format!("Folder already shared: {}", folder.path.display()));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortForward {
@@ -105,6 +160,24 @@ pub fn halted_wait(machine: &Machine, network: Option<&UserNetwork>) -> Option<D
 }
 
 impl UserNetwork {
+    /// Replace the SMB namespace without restarting the NIC or interrupting NAT.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn set_share(&mut self, machine: &mut Machine, share: Option<Share>) {
+        self.share = share.map(std::sync::Arc::new);
+        machine.set_shared_folder_available(self.share.is_some());
+        self.connections.retain_mut(|conn| {
+            let Some(session) = &mut conn.smb else {
+                return true;
+            };
+            let Some(share) = &self.share else {
+                conn.reset(&mut self.output);
+                return false;
+            };
+            session.replace_share(share.clone());
+            true
+        });
+    }
+
     /// Advertise the share to guest tools only after opening it and attaching the NIC.
     pub fn attach(
         machine: &mut Machine,

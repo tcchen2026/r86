@@ -11,6 +11,7 @@ struct MachineWindow: View {
 
     @State private var confirmStop = false
     @State private var choosingCD = false
+    @State private var editing: MachineEdit?
 
     var body: some View {
         Group {
@@ -49,6 +50,11 @@ struct MachineWindow: View {
         .navigationSubtitle(subtitle(m))
         .toolbar { windowToolbar(m) }
         .focusedSceneValue(\.machineID, m.id)
+        .focusedSceneValue(\.machineEdit, $editing)
+        .sheet(item: $editing) { request in
+            EditMachineSheet(machine: request.machine, sharingOnly: request.sharingOnly)
+                .environment(library)
+        }
         .confirmationDialog("Shut down \(m.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Shut Down") { library.shutDown(m.id) }
             Button("Turn Off Now", role: .destructive) { library.shutDown(m.id, force: true) }
@@ -88,6 +94,7 @@ struct MachineWindow: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Menu("CD", systemImage: "opticaldisc") {
+                Text(m.isoName ?? "Empty")
                 Button("Insert CD Image…") { choosingCD = true }
                 Button("Eject") { library.changeCD(m.id, nil) }
                     .disabled(m.iso == nil)
@@ -101,19 +108,23 @@ struct MachineWindow: View {
                 }
                 .pickerStyle(.inline)
             }
-            // The handheld's in-VM menu, less what the toolbar has.
-            Menu("Tools", systemImage: "ellipsis.circle") {
+            Menu("Machine", systemImage: "ellipsis.circle") {
+                MachineSettingsMenu(machine: m, editing: $editing)
+                Divider()
+                Text("Disk · \(m.diskText)   CD · \(m.isoName ?? "Empty")")
                 Button("Send Ctrl+Alt+Del") { library.ctrlAltDel(m.id) }
                     .disabled(m.status != .running)
                 Button("Install r86 Tools…") { library.insertTools(m.id) }
-                    .disabled(Library.toolsISO == nil)
+                    .disabled(!m.isLive || Library.toolsISO == nil)
                 Divider()
                 Toggle("Remote Management", isOn: Binding(get: { m.remoteURL != nil },
                                                          set: { library.setRemote(m.id, $0) }))
+                    .disabled(!m.isLive)
+                if let url = m.remoteURL { Text(url.absoluteString) }
                 Button("Open Web Console") { library.openConsole(m.id) }
                     .disabled(m.remoteURL == nil)
             }
-            .disabled(!m.isLive)
+            .help("Machine settings, shared folders and guest tools")
         }
     }
 }
