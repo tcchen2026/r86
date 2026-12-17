@@ -18,7 +18,7 @@ export R86_VERSION
 version=$(echo "$R86_VERSION" | sed 's/^v\([0-9]*\)\.0*\([0-9][0-9]*\)\.0*\([0-9][0-9]*\)-.*/\1.\2.\3/')
 build=$version
 
-[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "build_macos.sh: needs an Apple silicon Mac" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || { echo "build_macos.sh: needs macOS" >&2; exit 1; }
 for tool in swiftc cargo plutil; do
     command -v "$tool" >/dev/null || { echo "build_macos.sh: $tool not found" >&2; exit 1; }
 done

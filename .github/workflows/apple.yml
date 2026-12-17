@@ -93,7 +93,8 @@ jobs:
     needs: guest-assets
     if: >-
       !cancelled() && (inputs.guest_assets != '' || needs.guest-assets.result == 'success')
-    runs-on: macos-26
+    # Cross-compile the app on Intel. Only the native JIT checks need Apple silicon.
+    runs-on: macos-26-intel
     timeout-minutes: 70
     environment: release
     env:
