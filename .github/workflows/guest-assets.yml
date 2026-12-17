@@ -102,7 +102,7 @@ jobs:
           gh release download "freedos-kit-${sha256:0:8}" --pattern "$name" --dir tmp/guest-assets/tmp/freedos/share
           echo "$sha256  tmp/guest-assets/tmp/freedos/share/dos.zip" | sha256sum -c -
 
-      # Preserve the paths used by both desktop packaging scripts.
+      # Preserve the paths used by the desktop packaging scripts.
       - uses: actions/upload-artifact@v7
         with:
           name: guest-assets

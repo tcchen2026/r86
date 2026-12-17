@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=r86
+Comment=Create and run x86 virtual machines
+Exec=r86-gtk
+Icon=r86
+Categories=System;Emulator;
+Terminal=false

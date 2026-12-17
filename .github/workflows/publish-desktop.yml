@@ -10,6 +10,8 @@ on:
         type: boolean
       macos:
         type: boolean
+      linux:
+        type: boolean
       prerelease:
         type: boolean
         required: true
@@ -43,6 +45,18 @@ jobs:
           name: r86-macOS-arm64.dmg
           skip-decompress: true
 
+      - uses: actions/download-artifact@v8
+        if: inputs.linux
+        with:
+          name: r86-linux-arm64.AppImage
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        if: inputs.linux
+        with:
+          name: r86-linux-arm64.deb
+          skip-decompress: true
+
       - name: Verify packages and publish
         shell: bash
         env:
@@ -51,6 +65,7 @@ jobs:
           WINDOWS: ${{ inputs.windows }}
           ARM64: ${{ inputs.arm64 }}
           MACOS: ${{ inputs.macos }}
+          LINUX: ${{ inputs.linux }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           version=$(script/current-tree-version.sh)
@@ -68,6 +83,12 @@ jobs:
             test -s r86-macOS-arm64.dmg
             files+=(r86-macOS-arm64.dmg)
           fi
+          if [[ "$LINUX" == true ]]; then
+            readelf -h r86-linux-arm64.AppImage | grep -E 'Machine: +AArch64$'
+            test "$(dpkg-deb -f r86-linux-arm64.deb Package)" = r86
+            test "$(dpkg-deb -f r86-linux-arm64.deb Architecture)" = arm64
+            files+=(r86-linux-arm64.AppImage r86-linux-arm64.deb)
+          fi
           test "${#files[@]}" -gt 0
 
           if draft=$(gh release view "$version" --json isDraft --jq .isDraft); then
@@ -80,7 +101,7 @@ jobs:
             fi
             gh release upload "$version" "${files[@]}" --clobber
             # A standalone repair must not publish an incomplete desktop draft.
-            if [[ "$draft" != true || "$WINDOWS" != true || "$MACOS" != true ]]; then
+            if [[ "$draft" != true || "$WINDOWS" != true || "$MACOS" != true || "$LINUX" != true ]]; then
               exit 0
             fi
           else

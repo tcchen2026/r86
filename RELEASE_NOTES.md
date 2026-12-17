@@ -1,2 +1,5 @@
 - **Windows** — Extract the ZIP for your PC (x64 or ARM64) and run `r86-win.exe`.
 - **macOS 26 or later (Apple silicon)** — Open the DMG and drag `r86.app` to Applications.
+- **Linux ARM64** — Both packages use system GTK 3 (3.22+) and glibc 2.27+.
+  - On UOS, Debian or Ubuntu, install `r86-linux-arm64.deb` and launch r86 from the applications menu. The package does not install missing libraries.
+  - For portable use, make `r86-linux-arm64.AppImage` executable and run it. Without FUSE, add `--appimage-extract-and-run`.

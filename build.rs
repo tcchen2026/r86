@@ -10,6 +10,12 @@ fn main() {
     let version = env::var("R86_VERSION")
         .unwrap_or_else(|_| format!("v{}-dev", env::var("CARGO_PKG_VERSION").unwrap()));
     println!("cargo::rustc-env=R86_VERSION={version}");
+    if env::var_os("CARGO_FEATURE_GTK_FRONTEND").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        // Both Linux packages keep SDL audio private, alongside the system GTK search path.
+        println!("cargo::rustc-link-arg-bin=r86-gtk=-Wl,-rpath,$ORIGIN/../lib/r86-gtk");
+    }
     if env::var_os("CARGO_FEATURE_WIN32_FRONTEND").is_some()
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
     {

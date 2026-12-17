@@ -2,7 +2,7 @@
 name: Mac app
 
 on:
-  # Release supplies the guest assets and publishes both platforms together.
+  # Release supplies the guest assets and publishes all platforms together.
   workflow_call:
     inputs:
       guest_assets:

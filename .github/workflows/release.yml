@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Publish both desktop apps or only build the packages
+        description: Publish Windows, macOS and Linux ARM64 or only build the packages
         type: choice
         default: release
         options:
@@ -46,12 +46,19 @@ jobs:
     with:
       guest_assets: guest-assets
 
+  linux:
+    needs: guest-assets
+    uses: ./.github/workflows/linux.yml
+    with:
+      guest_assets: guest-assets
+
   publish:
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     if: inputs.mode == 'release' || inputs.mode == 'prerelease'
     uses: ./.github/workflows/publish-desktop.yml
     with:
       windows: true
       arm64: ${{ inputs.arm64 }}
       macos: true
+      linux: true
       prerelease: ${{ inputs.mode == 'prerelease' }}
