@@ -110,10 +110,24 @@ jobs:
         with:
           name: ${{ inputs.guest_assets || 'guest-assets' }}
 
-      - name: Build the arm64 app
+      - name: Set up Xcode and Rust
+        id: rust
         run: |
           xcodebuild -version
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo downloads and build outputs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ${{ env.CARGO_TARGET_DIR }}
+          key: macos-${{ runner.arch }}-arm64-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'apple/build-rust.sh') }}
+
+      - name: Build the arm64 app
+        run: |
           R86_VERSION="$(script/current-tree-version.sh)" script/build_macos.sh --app-only
           resources=apple/build/r86.app/Contents/Resources
           cmp assets/r86_tools.iso "$resources/r86_tools.iso"
