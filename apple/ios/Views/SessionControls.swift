@@ -84,7 +84,7 @@ struct PowerMenu: View {
             case .paused:
                 Button("Continue", systemImage: "play") { library.resume(machine.id) }
                 Button("Turn Off Now", systemImage: "bolt.slash", role: .destructive) { turnOff() }
-            case .stopped:
+            case .stopped, .managedOff:
                 Button("Start", systemImage: "power") { library.start(machine.id) }
             }
         } label: {
@@ -125,6 +125,7 @@ struct MoreMenu: View {
         Menu {
             if machine.isLive {
                 Button("Send Ctrl+Alt+Del", systemImage: "command") { library.ctrlAltDel(machine.id) }
+                    .disabled(!machine.isPoweredOn)
                 Menu("CD", systemImage: "opticaldisc") {
                     Button("Choose Image…") { stage.importingCD = true }
                     Button("Install r86 Tools") { library.insertTools(machine.id) }

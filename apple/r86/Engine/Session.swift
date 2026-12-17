@@ -9,7 +9,7 @@ import Observation
 @Observable
 final class Session {
     enum Command: UInt32 {
-        case pause = 0, resume, reset, powerButton, ctrlAltDel, releaseInput
+        case pause = 0, resume, reset, powerButton, ctrlAltDel, releaseInput, powerOn
     }
 
     /// SwiftUI can retain this session until its stopped screen is dismantled.
@@ -205,8 +205,8 @@ final class Session {
         r86_vm_set_volume(vm, UInt32(percent))
     }
 
-    /// Remote management: the web console, for this Mac only, until the VM
-    /// turns off. The outcome arrives as a message.
+    /// Web shutdown leaves the console available for offline disk access.
+    /// Stopping management while off releases the session.
     func setRemote(_ on: Bool) {
         guard let vm else { return }
         r86_vm_set_remote(vm, on)

@@ -1,7 +1,7 @@
 import Foundation
 
 enum MachineStatus: Equatable {
-    case stopped, running, paused
+    case stopped, running, paused, managedOff
 }
 
 /// Saved CPU engine preference; the host resolves Auto when the VM starts.
@@ -58,7 +58,9 @@ struct Machine: Identifiable, Equatable, Decodable {
     var log: URL?
 
     var id: String { directory }
+    /// A live console still holds the VM lock when its guest is off.
     var isLive: Bool { status != .stopped }
+    var isPoweredOn: Bool { status == .running || status == .paused }
     var memoryText: String { Format.size(mib: memoryMiB) }
     var diskText: String { Format.size(mib: diskMiB) }
     var isoName: String? { iso.map { URL(filePath: $0).lastPathComponent } }
@@ -68,6 +70,7 @@ struct Machine: Identifiable, Equatable, Decodable {
         case .running: return "Running"
         case .paused: return "Paused"
         case .stopped: return "Off"
+        case .managedOff: return "Off · Remote Management"
         }
     }
 

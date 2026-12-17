@@ -101,6 +101,7 @@ struct LibraryView: View {
                 Button("Pause", systemImage: "pause.fill") { library.pause(m.id) }
             } else {
                 Button(m.status == .paused ? "Continue" : "Start", systemImage: "play.fill") {
+                    if m.status == .managedOff { library.start(m.id) }
                     runOrShow(m.id)
                 }
             }

@@ -13,9 +13,9 @@ final class Native {
 
     // Commands for command().
     static final int PAUSE = 0, RESUME = 1, RESET = 2, POWER_BUTTON = 3, CTRL_ALT_DEL = 4,
-            RELEASE_INPUT = 5;
+            RELEASE_INPUT = 5, POWER_ON = 6;
     // status() states.
-    static final int RUNNING = 0, PAUSED = 1, OFF = 2, FAILED = 3;
+    static final int RUNNING = 0, PAUSED = 1, OFF = 2, FAILED = 3, MANAGED_OFF = 4;
 
     // Library: JSON text; mutators return null or an error message.
     static String libraryList(String root) { return str(nLibraryList(b(root))); }

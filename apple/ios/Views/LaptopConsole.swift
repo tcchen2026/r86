@@ -32,7 +32,7 @@ struct LaptopConsole: View {
     private var upper: some View {
         ZStack(alignment: .top) {
             Color.black
-            if let session = library.session(machine.id) {
+            if machine.isPoweredOn, let session = library.session(machine.id) {
                 GuestScreen(session: session, keys: stage.keys, scaling: prefs.scaling,
                             smooth: prefs.smoothScaling,
                             touches: running ? stage.inputMode : nil,
@@ -59,7 +59,7 @@ struct LaptopConsole: View {
             DeckView(session: session, keys: stage.keys, trackpadMode: $stage.deckTrackpad,
                      speed: stage.pointerSpeed, haptics: stage.haptics,
                      onCtrlAltDel: { library.ctrlAltDel(machine.id) })
-        } else if machine.status == .stopped {
+        } else if !machine.isPoweredOn {
             OffDetails(machine: machine)
                 .padding(10)
         } else {

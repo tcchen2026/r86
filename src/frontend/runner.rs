@@ -40,6 +40,8 @@ const REMOTE_POLL: Duration = Duration::from_millis(20);
 pub enum Command {
     Pause(bool),
     Reset,
+    /// Boot the machine held by a powered-off web console.
+    PowerOn,
     PowerButton,
     CtrlAltDel,
     /// Release held keys and buttons, as when the window loses focus.
@@ -57,18 +59,19 @@ pub enum Command {
         Vec<r86::network::SharedFolder>,
         std::sync::mpsc::Sender<Result<(), String>>,
     ),
-    /// Start or stop remote management: the web console, for this computer
-    /// only, at Status::remote. It ends with the VM.
+    /// Start or stop the web console at Status::remote.
     Remote(bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum State {
     Running = 0,
     Paused = 1,
     Off = 2,
     Failed = 3,
+    /// Guest off, console and disk lock still live.
+    ManagedOff = 4,
 }
 
 #[derive(Default)]
@@ -406,6 +409,121 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(all(feature = "apple", not(target_os = "ios")))]
+    #[test]
+    fn web_shutdown_keeps_disk_access_until_local_shutdown_or_console_close() {
+        use super::super::{vm_store, ws_frontend::import_tests::Browser};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("r86-managed-off-{}", std::process::id()));
+        let vm = Vm::new(&root, "VM".into(), guest_os::by_name("DOS"));
+        fs::create_dir_all(&vm.directory).unwrap();
+        vm.save().unwrap();
+
+        // The ACPI fixture waits for a power button and enters S5. All disk
+        // edits below go to a separate FAT volume in memory.
+        let start = || {
+            let running = paused_vm(vm.clone(), |m| {
+                let mut image = vec![0; 8 << 20];
+                fatfs::format_volume(
+                    std::io::Cursor::new(&mut image),
+                    fatfs::FormatVolumeOptions::new(),
+                )
+                .unwrap();
+                m.attach_hdd(image, true);
+                m.load_bootsector(include_bytes!("../../tests/bootsectors/acpi_button.bin"))
+                    .unwrap();
+                m.enter_bootsector();
+                m.use_realtime_clock().unwrap();
+            });
+            running.send(Command::Remote(true));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let port = loop {
+                if let Some(url) = &lock(&running.shared.status).remote {
+                    break url
+                        .trim_end_matches('/')
+                        .rsplit(':')
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                }
+                assert!(Instant::now() < deadline, "console did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            (running, port)
+        };
+        let wait = |running: &Running, state| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&running.shared.status).state != state {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {state:?}, got {:?}",
+                    lock(&running.shared.status).state
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let connect = |port| {
+            let mut client = Browser::connect(port);
+            assert!(client.recv().contains("\"type\":\"hello\""));
+            client
+        };
+        let ok = |client: &mut Browser, command: &str| {
+            let reply = client.call(1, command.as_bytes());
+            assert!(reply.contains("\"ok\":true"), "{reply}");
+            reply
+        };
+        let (running, port) = start();
+        let mut client = connect(port);
+        let list = br#"{"cmd":"files-drives"}"#;
+        assert!(client.call(1, list).contains("\"ok\":false")); // Paused still owns its filesystem.
+        ok(&mut client, r#"{"cmd":"power-off"}"#);
+        wait(&running, State::ManagedOff);
+        assert!(vm_store::lock_vm(&vm.directory).is_err());
+        let put = r#"{"cmd":"files-put","path":"C:/HELLO.TXT","size":5}"#;
+        ok(&mut client, put);
+        assert!(client.call(2, b"hello").contains("\"saved\":true"));
+        drop(client);
+        let mut client = connect(port);
+        ok(&mut client, r#"{"cmd":"files-get","path":"C:/HELLO.TXT"}"#);
+        assert_eq!(client.recv(), "hello");
+        ok(&mut client, r#"{"cmd":"power-on"}"#);
+        wait(&running, State::Running);
+        assert!(client.call(1, list).contains("\"ok\":false"));
+        let status = ok(&mut client, r#"{"cmd":"status"}"#);
+        assert!(status.contains("\"halted\":true"), "{status}");
+        ok(&mut client, r#"{"cmd":"power-button"}"#);
+        wait(&running, State::ManagedOff);
+        assert!(client.call(1, list).contains("\"fat\":true"));
+        running.send(Command::PowerOn);
+        wait(&running, State::Running);
+        let status = ok(&mut client, r#"{"cmd":"status"}"#);
+        assert!(status.contains("\"halted\":true"), "{status}");
+        running.send(Command::PowerButton);
+        wait(&running, State::Off);
+        assert!(lock(&running.shared.status).remote.is_none());
+        drop(running);
+
+        let (running, port) = start();
+        let mut client = connect(port);
+        ok(&mut client, r#"{"cmd":"power-off"}"#);
+        wait(&running, State::ManagedOff);
+        // A reset interrupts an upload without leaving a partial guest file.
+        ok(&mut client, put);
+        client.call(2, b"he");
+        ok(&mut client, r#"{"cmd":"reset"}"#);
+        wait(&running, State::Paused);
+        ok(&mut client, r#"{"cmd":"power-off"}"#);
+        wait(&running, State::ManagedOff);
+        let files = ok(&mut client, r#"{"cmd":"files-list","path":"C:/"}"#);
+        assert!(!files.contains("HELLO.TXT"));
+        running.send(Command::Remote(false));
+        wait(&running, State::Off);
+        assert!(vm_store::lock_vm(&vm.directory).is_ok());
+        drop(running);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn engine_override_preserves_the_saved_preference() {
         let mut vm = Vm::new(
@@ -486,6 +604,9 @@ impl Core {
                 (State::Failed, Some(format!("r86 internal error: {text}")))
             }
         };
+        if let Some(remote) = self.remote.take() {
+            remote.close(&mut self.machine);
+        }
         run_log::poll(&self.machine);
         let flushed =
             (self.machine.flush_disks().err()).map(|err| format!("Disk flush failed: {err}"));
@@ -513,6 +634,7 @@ impl Core {
             )),
         );
         let mut second = (Instant::now(), self.machine.step_count());
+        let mut managed_off = false;
         loop {
             let commands = {
                 let mut input = lock(&self.shared.input);
@@ -524,6 +646,16 @@ impl Core {
             for command in commands {
                 self.apply(command)?;
             }
+            // Only a web request keeps an off guest in this session. Check
+            // before serving more requests after S5 or a local console close.
+            if self.machine.powered_off()
+                && !self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.requested_shutdown(&self.machine))
+            {
+                return Ok(());
+            }
             if let Some(remote) = &mut self.remote {
                 remote.poll(&mut self.machine);
                 if let Some(iso) = remote.take_disc_change() {
@@ -532,24 +664,44 @@ impl Core {
                     self.event(&format!("CD from the web console: {name}"));
                     Self::save_cd(&mut self.vm, &self.tools_iso, iso)?;
                 }
-                // The console's Power off ends the session, like the app's.
-                if self.machine.powered_off() {
-                    self.event("powered off from the web console");
-                    return Ok(());
+            }
+            if self.machine.powered_off() {
+                if !managed_off {
+                    self.event("powered off for remote disk access");
+                    self.input = vm_control::Input::default();
+                    self.shared.pointer.store(false, Ordering::Relaxed);
+                    lock(&self.shared.audio).clear();
+                    self.publish_state(State::ManagedOff, 0);
+                    managed_off = true;
                 }
+                // The same core owns the disk, even between browser connections.
+                // No guest slices, timers, network polling or frames while off.
+                self.wait(Duration::from_millis(250));
+                continue;
+            }
+            if managed_off {
+                self.event("powered on from remote management");
+                self.boots = self.machine.reset_count();
+                second = (Instant::now(), self.machine.step_count());
+                self.publish_state(State::Running, 0);
+                managed_off = false;
+            }
+            if let Some(remote) = &self.remote {
                 // Its Pause and Resume are the app's.
-                let paused = !self.remote.as_ref().is_some_and(Remote::running);
+                let paused = !remote.running();
                 if paused != self.input.paused {
                     self.event(if paused {
                         "paused from the web console"
                     } else {
                         "resumed from the web console"
                     });
+                    if paused {
+                        self.release_input();
+                    } else {
+                        self.publish_state(State::Running, 0);
+                    }
+                    self.input.paused = paused;
                 }
-                if paused && !self.input.paused {
-                    self.release_input();
-                }
-                self.input.paused = paused;
             }
             if display_clock.tick(Instant::now()) {
                 self.publish_frame();
@@ -557,11 +709,7 @@ impl Core {
             }
             if self.input.paused {
                 self.publish_state(State::Paused, 0);
-                let wait = self.remote_wait(display_clock.until_next(Instant::now()));
-                let input = lock(&self.shared.input);
-                if input.commands.is_empty() && !input.stop {
-                    drop(self.shared.wake.wait_timeout(input, wait));
-                }
+                self.wait(display_clock.until_next(Instant::now()));
                 second = (Instant::now(), self.machine.step_count());
                 continue;
             }
@@ -595,16 +743,9 @@ impl Core {
                     else {
                         continue;
                     };
-                    let wait = self.remote_wait(wait);
-                    let input = lock(&self.shared.input);
-                    if input.commands.is_empty() && !input.stop {
-                        drop(self.shared.wake.wait_timeout(input, wait));
-                    }
+                    self.wait(wait);
                 }
-                Some(GuestStepStatus::PoweredOff) => {
-                    self.event("powered off by the guest");
-                    return Ok(());
-                }
+                Some(GuestStepStatus::PoweredOff) => self.event("powered off by the guest"),
                 Some(GuestStepStatus::Stopped { message, eip }) => {
                     let at = eip.map_or(String::new(), |eip| format!(" at EIP {eip:#010x}"));
                     let error = format!("The VM stopped{at}: {message}");
@@ -626,6 +767,21 @@ impl Core {
     }
 
     fn apply(&mut self, command: Command) -> Result<(), String> {
+        // A window can still have input or controls queued during shutdown.
+        if self.machine.powered_off()
+            && matches!(
+                command,
+                Command::Key(..)
+                    | Command::Mouse(..)
+                    | Command::Pointer(..)
+                    | Command::CtrlAltDel
+                    | Command::ReleaseInput
+                    | Command::Pause(_)
+                    | Command::Reset
+            )
+        {
+            return Ok(());
+        }
         match command {
             Command::Pause(paused) => {
                 if paused != self.input.paused {
@@ -650,9 +806,20 @@ impl Core {
                 }
                 self.boots = self.machine.reset_count();
             }
+            Command::PowerOn => {
+                if self.machine.powered_off()
+                    && let Some(remote) = &mut self.remote
+                {
+                    remote.power_on(&mut self.machine)?;
+                }
+            }
             Command::PowerButton => {
                 self.event("power button");
-                self.input.control(&mut self.machine, 3)?;
+                if let Some(remote) = &mut self.remote {
+                    remote.local_power_button(&mut self.machine);
+                } else {
+                    self.input.control(&mut self.machine, 3)?;
+                }
             }
             Command::CtrlAltDel => {
                 self.event("Ctrl+Alt+Del");
@@ -789,10 +956,14 @@ impl Core {
 
     /// `wait`, cut short while a browser is connected so that its requests
     /// are answered promptly.
-    fn remote_wait(&self, wait: Duration) -> Duration {
-        match &self.remote {
+    fn wait(&self, wait: Duration) {
+        let wait = match &self.remote {
             Some(remote) if remote.clients() > 0 => wait.min(REMOTE_POLL),
             _ => wait,
+        };
+        let input = lock(&self.shared.input);
+        if input.commands.is_empty() && !input.stop {
+            drop(self.shared.wake.wait_timeout(input, wait));
         }
     }
 

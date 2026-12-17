@@ -447,8 +447,9 @@ def power_off(binary, root, directory):
     # reaches S5. The server outlives the guest, like a BMC.
     for command in ({'cmd': 'resume'}, {'cmd': 'run-steps', 'steps': 10000}):
         with server(binary, bootsector, directory) as (url, _, process), client(url) as c:
-            result = c.request({'cmd': 'run-steps', 'steps': 2000})
-            assert result['stop']['kind'] == 'halted', result
+            # The deterministic clock spends the rest of the budget idle at HLT.
+            result = ok(c, 'run-steps', steps=2000)
+            assert result['ran'] == 2000 and result['stop'] is None, result
             assert ok(c, 'status')['cpu']['halted']
             ok(c, 'power-button')
             ok(c, **command)
@@ -485,8 +486,9 @@ def power_off(binary, root, directory):
         assert process.poll() is None
         ok(c, 'reset')
         assert not ok(c, 'status')['powered_off']
-        result = c.request({'cmd': 'run-steps', 'steps': 2000})
-        assert result['ran'] > 0 and result['stop']['kind'] == 'halted', result
+        result = ok(c, 'run-steps', steps=2000)
+        assert result['ran'] == 2000 and result['stop'] is None, result
+        assert ok(c, 'status')['cpu']['halted']
     print('PASS retained power-off keeps diagnostics, freezes execution, and permits reset')
 
 

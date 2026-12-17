@@ -17,6 +17,7 @@ struct StatusDot: View {
         case .running: return .green
         case .paused: return .orange
         case .stopped: return Color.secondary.opacity(0.6)
+        case .managedOff: return .blue
         }
     }
 }
@@ -69,7 +70,7 @@ struct MachineThumbnail: View {
     var body: some View {
         ZStack {
             Color.black
-            if let image = library.session(machine.id)?.thumbnail {
+            if machine.isPoweredOn, let image = library.session(machine.id)?.thumbnail {
                 Image(decorative: image, scale: 1)
                     .resizable()
                     .interpolation(.medium)
@@ -133,7 +134,7 @@ struct PowerOverlay: View {
 
     var body: some View {
         switch machine.status {
-        case .stopped:
+        case .stopped, .managedOff:
             VStack(spacing: 10) {
                 Button {
                     library.start(machine.id)
@@ -152,6 +153,9 @@ struct PowerOverlay: View {
                 Text("\(machine.os) · \(machine.memoryText) · \(machine.diskText)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                if machine.status == .managedOff {
+                    Text("Remote Management is on").foregroundStyle(.secondary)
+                }
                 if let failure = machine.failure {
                     Text(failure)
                         .font(.callout)

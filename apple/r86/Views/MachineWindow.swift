@@ -29,7 +29,7 @@ struct MachineWindow: View {
     private func session(_ m: Machine) -> some View {
         ZStack {
             Color.black
-            if let session = library.session(m.id) {
+            if m.isPoweredOn, let session = library.session(m.id) {
                 GuestScreen(session: session, scaling: prefs.scaling, smooth: prefs.smoothScaling,
                             sendCommandKeys: prefs.sendCommandKeys) { captured in
                     if captured {
@@ -88,9 +88,9 @@ struct MachineWindow: View {
             Button("Shut Down", systemImage: "power") {
                 if prefs.confirmStop { confirmStop = true } else { library.shutDown(m.id) }
             }
-            .disabled(!m.isLive)
+            .disabled(!m.isPoweredOn)
             Button("Restart", systemImage: "arrow.clockwise") { library.restart(m.id) }
-                .disabled(!m.isLive)
+                .disabled(!m.isPoweredOn)
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Menu("CD", systemImage: "opticaldisc") {

@@ -74,7 +74,11 @@ final class Library {
     // MARK: Lifecycle
 
     func start(_ id: Machine.ID) {
-        guard let m = self[id], sessions[id] == nil else { return }
+        guard let m = self[id] else { return }
+        if let session = sessions[id] {
+            if m.status == .managedOff { session.send(.powerOn) }
+            return
+        }
         do {
             #if os(iOS)
             sessions[id] = try Session(machine: m, fast: Preferences.shared.fastMode && !fastUnavailable)
@@ -97,7 +101,7 @@ final class Library {
     }
 
     func resume(_ id: Machine.ID) {
-        guard sessions[id] != nil else { return start(id) }
+        guard self[id]?.isPoweredOn == true else { return start(id) }
         sessions[id]?.send(.resume)
         update(id) { $0.status = .running }
     }
@@ -365,6 +369,16 @@ final class Library {
                     }
                 } else if let m = self[id] {
                     show("\(m.name) is off", systemImage: "power")
+                }
+            case 4:
+                let url = session.remoteURL()
+                update(id) { m in
+                    m.status = .managedOff
+                    m.remoteURL = url
+                    m.instructionsPerSecond = 0
+                    m.displayWidth = 0
+                    m.displayHeight = 0
+                    m.pointerActive = false
                 }
             default:
                 session.refreshThumbnail()

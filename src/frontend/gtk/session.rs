@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Session {
     pub window: gtk::Window,
     pub screen: Screen,
+    display: gtk::Stack,
     lib: Weak<Library>,
     directory: PathBuf,
     core: RefCell<Option<Running>>,
@@ -67,7 +68,14 @@ impl Session {
         window.add(&body);
         let screen = Screen::default();
         screen.area.set_size_request(320, 200);
-        body.pack_start(&screen.area, true, true, 0);
+        let display = gtk::Stack::new();
+        display.add_named(&screen.area, "guest");
+        let off = gtk::Label::new(Some(
+            "Powered off\nMachine → Open Web Console to edit disk files",
+        ));
+        off.set_justify(gtk::Justification::Center);
+        display.add_named(&off, "off");
+        body.pack_start(&display, true, true, 0);
         let status = label("");
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
         status.set_margin_start(12);
@@ -76,6 +84,7 @@ impl Session {
         let session = Rc::new(Self {
             window,
             screen,
+            display,
             lib: Rc::downgrade(lib),
             directory: directory.into(),
             core: RefCell::new(Some(core)),
@@ -122,9 +131,9 @@ impl Session {
     fn power_menu(self: &Rc<Self>) -> gtk::Menu {
         let power = gtk::Menu::new();
         self.pause
-            .connect_activate(glib::clone!(@weak self as s => move |_| s.pause()));
+            .connect_activate(glib::clone!(@weak self as s => move |_| s.toggle_run()));
         power.append(&self.pause);
-        item(
+        let restart = item(
             &power,
             "Restart…",
             glib::clone!(@weak self as s => move || {
@@ -134,12 +143,12 @@ impl Session {
             }),
         );
         power.append(&gtk::SeparatorMenuItem::new());
-        item(
+        let shutdown = item(
             &power,
             "Shut Down…",
             glib::clone!(@weak self as s => move || s.power()),
         );
-        item(
+        let turn_off = item(
             &power,
             "Turn Off Now…",
             glib::clone!(@weak self as s => move || {
@@ -148,16 +157,24 @@ impl Session {
                 }
             }),
         );
+        power.connect_map(glib::clone!(@weak self as s => move |_| {
+            for command in [&restart, &shutdown, &turn_off] {
+                command.set_sensitive(s.state() != State::ManagedOff);
+            }
+        }));
         power
     }
 
     fn machine_menu(self: &Rc<Self>, volume: u8, tools: PathBuf) -> gtk::Menu {
         let machine = gtk::Menu::new();
-        item(
+        let ctrl_alt_del = item(
             &machine,
             "Send Ctrl+Alt+Del",
             glib::clone!(@weak self as s => move || s.send(Command::CtrlAltDel)),
         );
+        machine.connect_map(glib::clone!(@weak self as s => move |_| {
+            ctrl_alt_del.set_sensitive(s.state() == State::Running);
+        }));
 
         machine.append(&gtk::SeparatorMenuItem::new());
         item(
@@ -256,12 +273,28 @@ impl Session {
         }
     }
 
-    pub fn pause(&self) {
+    pub fn run_label(&self) -> &'static str {
+        match self.state() {
+            State::ManagedOff => "Power On",
+            State::Paused => "Continue",
+            _ => "Pause",
+        }
+    }
+
+    pub fn toggle_run(&self) {
+        if self.state() == State::ManagedOff {
+            self.send(Command::PowerOn);
+            return;
+        }
         self.send(Command::Pause(self.state() != State::Paused));
         self.screen.area.grab_focus();
     }
 
     pub fn power(&self) {
+        if self.state() == State::ManagedOff {
+            self.send(Command::Remote(false));
+            return;
+        }
         if self
             .lib
             .upgrade()
@@ -367,15 +400,21 @@ impl Session {
             }
             return glib::ControlFlow::Break;
         }
-        if state != self.state.replace(state) {
-            self.pause.set_label(if state == State::Paused {
-                "Continue"
-            } else {
-                "Pause"
-            });
-            if state == State::Paused {
+        let previous_state = self.state.replace(state);
+        if state != previous_state {
+            self.pause.set_label(self.run_label());
+            if state != State::Running {
                 self.release_input();
             }
+            if state == State::ManagedOff {
+                self.audio.take();
+                self.display.set_visible_child_name("off");
+                self.header.set_subtitle(Some("Powered off"));
+            } else if previous_state == State::ManagedOff {
+                self.display.set_visible_child_name("guest");
+                self.screen.area.grab_focus();
+            }
+            self.notice.set(None);
             if let Some(lib) = self.lib.upgrade() {
                 lib.refresh(None);
             }
@@ -403,12 +442,14 @@ impl Session {
             self.message(&e);
         }
         let size = self.screen.size.get();
-        if size != before {
+        if state != State::ManagedOff && (size != before || previous_state == State::ManagedOff) {
             self.header
                 .set_subtitle(Some(&format!("{} × {}", size.0, size.1)));
         }
         if self.notice.get().is_none_or(|t| Instant::now() >= t) {
-            let help = if state == State::Paused {
+            let help = if state == State::ManagedOff {
+                "Remote Management"
+            } else if state == State::Paused {
                 "Paused"
             } else if absolute {
                 "Mouse integration active"

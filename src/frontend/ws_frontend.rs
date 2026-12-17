@@ -77,18 +77,6 @@ impl WsSession {
         message: &str,
     ) -> Result<bool, String> {
         match cmd {
-            "power-button" => {
-                machine.press_power_button();
-                self.record_line(&format!(
-                    "{{\"step\":{},\"cmd\":\"power-button\"}}",
-                    machine.step_count()
-                ))?;
-                reply.text = format!(
-                    "{{\"type\":\"ack\",\"ok\":true,\"cmd\":\"power-button\",\"step\":{},\"applied_step\":{}}}",
-                    machine.step_count(),
-                    machine.step_count()
-                );
-            }
             "guest-bytes" => reply.text = guest_bytes_json(machine, true),
             "send-scancodes" => {
                 let hex = json_string(message, "hex")?
@@ -196,6 +184,9 @@ struct Service {
     clients: BTreeMap<usize, Client>,
     tablet_position: (u16, u16),
     running: bool,
+    // The browser's ACPI request may complete many slices later. A reset
+    // starts a new boot and must not inherit the request.
+    shutdown_boot: Option<u64>,
     job: Option<Job>,
     #[cfg(debug_assertions)]
     profile: Option<Profile>,
@@ -297,6 +288,7 @@ impl Service {
             clients: BTreeMap::new(),
             tablet_position: (0, 0),
             running: false,
+            shutdown_boot: None,
             job: None,
             #[cfg(debug_assertions)]
             profile: None,
@@ -768,6 +760,7 @@ impl Service {
                 self.state(machine)
             }
             "reset" => {
+                self.cancel_file_put(machine);
                 self.running = false;
                 self.cancel_job(machine, "cancelled by reset");
                 self.cancel_text(machine, None, "reset");
@@ -995,6 +988,23 @@ impl Service {
             | "media-insert" | "media-eject" | "media-remote" | "media-tools" => {
                 self.media(machine, id, &cmd, message)?
             }
+            "power-button" => {
+                self.shutdown_boot = Some(machine.reset_count());
+                machine.press_power_button();
+                self.clients
+                    .get_mut(&id)
+                    .unwrap()
+                    .session
+                    .record_line(&format!(
+                        "{{\"step\":{},\"cmd\":\"power-button\"}}",
+                        machine.step_count()
+                    ))?;
+                format!(
+                    "{{\"type\":\"ack\",\"ok\":true,\"cmd\":\"power-button\",\"step\":{},\"applied_step\":{}}}",
+                    machine.step_count(),
+                    machine.step_count()
+                )
+            }
             "power-on" => {
                 self.power_on(machine)?;
                 self.clients
@@ -1009,6 +1019,7 @@ impl Service {
             }
             "power-off" => {
                 self.power_off(machine)?;
+                self.shutdown_boot = Some(machine.reset_count());
                 self.clients
                     .get_mut(&id)
                     .unwrap()
@@ -1383,16 +1394,21 @@ impl Service {
         ))
     }
 
-    fn power_on(&mut self, machine: &mut Machine) -> Result<(), String> {
-        if !machine.powered_off() {
-            return Err("The VM is already on.".into());
-        }
-        // A copy cut short by power-on leaves no partial file in the guest.
+    // A restart or session close can precede the socket's Disconnect event.
+    fn cancel_file_put(&mut self, machine: &mut Machine) {
         if let Some(put) = self.file_put.take()
+            && machine.powered_off()
             && let Some(disk) = machine.hdd_mut()
         {
             let _ = disk_files::delete(disk, &put.path);
         }
+    }
+
+    fn power_on(&mut self, machine: &mut Machine) -> Result<(), String> {
+        if !machine.powered_off() {
+            return Err("The VM is already on.".into());
+        }
+        self.cancel_file_put(machine);
         machine.reboot()?;
 
         self.last_stop = "null".into();
@@ -1745,16 +1761,25 @@ impl Remote {
         self.service.power_on(machine)
     }
 
-    /// Cuts power, as the console's Power off does.
+    /// Only a shutdown requested from the browser keeps an embedded VM
+    /// available for offline disk access. The standalone server always stays.
     #[allow(dead_code)]
-    pub fn power_off(&mut self, machine: &mut Machine) -> Result<(), String> {
-        self.service.power_off(machine)
+    pub fn requested_shutdown(&self, machine: &Machine) -> bool {
+        self.service.shutdown_boot == Some(machine.reset_count())
+    }
+
+    /// A local shutdown supersedes an earlier web power-button request.
+    #[allow(dead_code)]
+    pub fn local_power_button(&mut self, machine: &mut Machine) {
+        self.service.shutdown_boot = None;
+        machine.press_power_button();
     }
 
     /// Reboots from the device's own menu, as the console's reset does, but
     /// keeps the VM running.
     #[allow(dead_code)]
     pub fn reset(&mut self, machine: &mut Machine) -> Result<(), String> {
+        self.service.cancel_file_put(machine);
         self.service.cancel_text(machine, None, "reset");
         machine.reboot()?;
 
@@ -1785,6 +1810,7 @@ impl Remote {
     /// Stops serving, first releasing keys and buttons browsers still hold.
     #[allow(dead_code)]
     pub fn close(mut self, machine: &mut Machine) {
+        self.service.cancel_file_put(machine);
         #[cfg(debug_assertions)]
         if let Some(profile) = self.service.profile.take() {
             profile.cancel(machine);
@@ -1875,11 +1901,8 @@ impl Remote {
                     service.upload = None;
                 }
                 // An unfinished copy leaves no partial file behind.
-                if let Some(put) = service.file_put.take_if(|put| put.owner == id)
-                    && machine.powered_off()
-                    && let Some(disk) = machine.hdd_mut()
-                {
-                    let _ = disk_files::delete(disk, &put.path);
+                if service.file_put.as_ref().is_some_and(|put| put.owner == id) {
+                    service.cancel_file_put(machine);
                 }
                 service.clients.remove(&id);
             }
@@ -2400,7 +2423,7 @@ fn connection(
 }
 
 #[cfg(test)]
-mod import_tests {
+pub(super) mod import_tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpStream;
@@ -2743,12 +2766,15 @@ mod import_tests {
         fs::remove_file(path).unwrap();
     }
 
-    /// A browser reduced to what the import page sends.
-    struct Browser(TcpStream);
+    /// A minimal WebSocket client for the console and import tests.
+    pub(crate) struct Browser(TcpStream);
 
     impl Browser {
-        fn connect(port: u16) -> Self {
+        pub(crate) fn connect(port: u16) -> Self {
             let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             socket
                 .write_all(
                     b"GET /ws HTTP/1.1\r\nHost: r86\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -2780,12 +2806,12 @@ mod import_tests {
             self.0.write_all(&frame).unwrap();
         }
 
-        fn call(&mut self, opcode: u8, payload: &[u8]) -> String {
+        pub(crate) fn call(&mut self, opcode: u8, payload: &[u8]) -> String {
             self.send(opcode, payload);
             self.recv()
         }
 
-        fn recv(&mut self) -> String {
+        pub(crate) fn recv(&mut self) -> String {
             let mut head = [0; 2];
             self.0.read_exact(&mut head).unwrap();
             let len = match head[1] & 0x7f {

@@ -14,7 +14,7 @@ struct FullScreenSession: View {
         ZStack(alignment: .top) {
             Color.black
 
-            if let session = library.session(machine.id) {
+            if machine.isPoweredOn, let session = library.session(machine.id) {
                 GuestScreen(session: session, keys: stage.keys, scaling: prefs.scaling,
                             smooth: prefs.smoothScaling,
                             touches: machine.status == .running ? stage.inputMode : nil,

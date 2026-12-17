@@ -564,6 +564,15 @@ impl VmWindow {
             }
             self.set_note(message);
         }
+        if state != self.state && (state == State::ManagedOff || self.state == State::ManagedOff) {
+            if state == State::ManagedOff {
+                self.release_mouse();
+                self.audio = None;
+            } else if matches!(state, State::Running | State::Paused) {
+                self.audio = Some(Audio::start(shared.clone()));
+            }
+            self.invalidate_screen();
+        }
         if state != self.state || mips != self.mips {
             self.state = state;
             self.mips = mips;
@@ -606,6 +615,9 @@ impl VmWindow {
 
     fn power_on(&mut self) -> Result<(), String> {
         if self.running.is_some() {
+            if self.state == State::ManagedOff {
+                self.send(Command::PowerOn);
+            }
             return Ok(());
         }
         let vm = Vm::load(self.directory.clone())?;
@@ -821,6 +833,10 @@ impl VmWindow {
                 "Powered off".to_string(),
                 "Power > Power on starts it again.".to_string(),
             ),
+            (None, true) if self.state == State::ManagedOff => (
+                "Powered off".to_string(),
+                "Remote Management is on. Open the web console to edit disk files.".to_string(),
+            ),
             (None, true) => ("Starting".to_string(), String::new()),
         };
         // The icon's sharp pixel-art sizes.
@@ -883,7 +899,7 @@ impl VmWindow {
 
     fn status_text(&self) -> String {
         let state = match (self.running.is_some(), self.state) {
-            (false, _) | (_, State::Off) => "Powered off".to_string(),
+            (false, _) | (_, State::Off | State::ManagedOff) => "Powered off".to_string(),
             (_, State::Failed) => "Stopped".to_string(),
             (_, State::Paused) => "Paused".to_string(),
             #[cfg(whp)]
@@ -1146,7 +1162,7 @@ impl VmWindow {
                 EnableMenuItem(self.menu, id, if enabled { MF_ENABLED } else { MF_GRAYED })
             };
         };
-        enable(ID_POWER_ON, self.running.is_none());
+        enable(ID_POWER_ON, !on);
         for id in [
             ID_SHUT_DOWN,
             ID_RESET,
@@ -1158,7 +1174,7 @@ impl VmWindow {
             enable(id, on);
         }
         enable(ID_TOOLS, on && self.tools_iso.is_file());
-        enable(ID_REMOTE, on);
+        enable(ID_REMOTE, self.running.is_some());
         enable(ID_CONSOLE, self.remote.is_some());
         for id in (ID_SOUND..).take(SOUND_LEVELS.len()) {
             enable(id, on);

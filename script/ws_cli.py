@@ -106,6 +106,10 @@ guest OS (graceful shutdown): run the guest to let it save data and enter S5.
 ``power-off`` cuts power from the host at once, without warning the guest, and
 flushes disks. Replay applies recorded power-off/power-on events.
 
+In native app sessions, a console shutdown (either power command) keeps
+remote management available for disk files and power-on. Local shutdown
+ends the session. Disabling remote management while off releases the disk.
+
 Interactive operation and multiple debuggers
 ============================================
 
@@ -303,7 +307,8 @@ its bytes as binary frames (one request each, at most 1 MiB), answered by
 ``saved: true``: the file is written (missing folders are created) and the disk
 flushed. ``files-delete`` removes folders recursively; ``files-rename`` renames
 within the same folder. Each command mounts the drive, does one operation and
-unmounts it.
+unmounts it. Power-on, reset or disconnect cancels an unfinished file upload
+and removes the partial file.
 
 Virtual media
 =============

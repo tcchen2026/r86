@@ -54,6 +54,7 @@ struct MachineCommands: Commands {
         CommandMenu("Machine") {
             let machine = library[focusedID]
             let live = machine?.isLive ?? false
+            let powered = machine?.isPoweredOn ?? false
 
             if let machine, let editing {
                 MachineSettingsMenu(machine: machine, editing: editing)
@@ -66,30 +67,30 @@ struct MachineCommands: Commands {
                 if library.session(id) != nil { openWindow(id: "machine", value: id) }
             }
             .keyboardShortcut("r")
-            .disabled(machine == nil || live)
+            .disabled(machine == nil || powered)
 
             Button(machine?.status == .paused ? "Continue" : "Pause") {
                 guard let m = machine else { return }
                 if m.status == .paused { library.resume(m.id) } else { library.pause(m.id) }
             }
             .keyboardShortcut(".")
-            .disabled(!live)
+            .disabled(!powered)
 
             Button("Shut Down") {
                 if let id = focusedID { library.shutDown(id) }
             }
-            .disabled(!live)
+            .disabled(!powered)
 
             Button("Turn Off Now") {
                 if let id = focusedID { library.shutDown(id, force: true) }
             }
             .keyboardShortcut(".", modifiers: [.command, .option])
-            .disabled(!live)
+            .disabled(!powered)
 
             Button("Restart") {
                 if let id = focusedID { library.restart(id) }
             }
-            .disabled(!live)
+            .disabled(!powered)
 
             Divider()
 

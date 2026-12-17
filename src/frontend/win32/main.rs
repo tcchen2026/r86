@@ -248,7 +248,7 @@ mod library {
                 for vm in &self.vms {
                     let text = match vm {
                         Ok(vm) if self.window_of(&vm.directory).is_some() => {
-                            format!("{}  (running)", vm.name)
+                            format!("{}  (open)", vm.name)
                         }
                         Ok(vm) => vm.name.clone(),
                         Err(err) => format!("(cannot read) {err}"),
@@ -301,7 +301,7 @@ mod library {
                         .and_then(|p| p.file_name())
                         .map_or("none".into(), |n| n.to_string_lossy());
                     let state = if self.window_of(&vm.directory).is_some() {
-                        "Running"
+                        "Window open"
                     } else {
                         "Off"
                     };
@@ -344,7 +344,7 @@ mod library {
         fn delete(&mut self) {
             let Some(vm) = self.selected() else { return };
             if self.window_of(&vm.directory).is_some() {
-                let text = format!("{} is running. Turn it off first.", vm.name);
+                let text = format!("Close the window for {} before deleting it.", vm.name);
                 message_box(self.hwnd, &text, MB_OK | MB_ICONINFORMATION);
                 return;
             }
@@ -392,7 +392,10 @@ mod library {
         fn edit(&mut self) {
             let Some(vm) = self.selected() else { return };
             if self.window_of(&vm.directory).is_some() {
-                let text = format!("{} is running. Turn it off to edit it.", vm.name);
+                let text = format!(
+                    "Close the window for {} before editing its settings.",
+                    vm.name
+                );
                 message_box(self.hwnd, &text, MB_OK | MB_ICONINFORMATION);
                 return;
             }
@@ -413,14 +416,8 @@ mod library {
         fn quit(&mut self) {
             self.windows.retain(|&(_, hwnd)| is_window(hwnd));
             if !self.windows.is_empty() {
-                let question = match self.windows.len() {
-                    1 => "A VM is still running. Turn it off and quit? Unsaved work in it is lost."
-                        .to_string(),
-                    n => format!(
-                        "{n} VMs are still running. Turn them off and quit? Unsaved work in them is lost."
-                    ),
-                };
-                if message_box(self.hwnd, &question, MB_YESNO | MB_ICONWARNING) != IDYES {
+                let question = "Close VM windows and quit? This stops remote management and turns off running guests. Unsaved work will be lost.";
+                if message_box(self.hwnd, question, MB_YESNO | MB_ICONWARNING) != IDYES {
                     return;
                 }
                 for &(_, hwnd) in &self.windows {

@@ -12,7 +12,7 @@
 typedef struct R86Vm R86Vm;
 
 typedef struct {
-    uint32_t state;  // 0 running, 1 paused, 2 off, 3 failed
+    uint32_t state;  // 0 running, 1 paused, 2 off, 3 failed, 4 off with remote management
     uint64_t instructions_per_second;
 } R86Status;
 
@@ -86,7 +86,8 @@ uint32_t r86_vm_web_state(const R86Vm *vm);
 // size/serial only and return false (NULL pixels, capacity 0 is safe); audio
 // reads return 0, volume is ignored. CD change/remote report unavailable once.
 void r86_vm_free(R86Vm *vm);  // turn off now, flush disks
-// 0 pause, 1 resume, 2 reset, 3 power button, 4 Ctrl+Alt+Del, 5 release input
+// 0 pause, 1 resume, 2 reset, 3 power button, 4 Ctrl+Alt+Del, 5 release input,
+// 6 power on a guest held by the web console (state 4).
 void r86_vm_command(const R86Vm *vm, uint32_t command);
 void r86_vm_key(const R86Vm *vm, uint16_t mac_key_code, bool down);
 // USB HID keyboard page 7 usage (UIKeyboardHIDUsage); unknown usages ignored.
@@ -99,7 +100,7 @@ bool r86_vm_pointer_active(const R86Vm *vm);
 void r86_vm_change_cd(const R86Vm *vm, const char *path);  // NULL ejects
 void r86_vm_set_volume(const R86Vm *vm, uint32_t percent);
 void r86_vm_set_remote(const R86Vm *vm, bool on);  // iOS LAN with code; macOS loopback
-char *r86_vm_remote_url(const R86Vm *vm);  // includes code when needed; NULL while off
+char *r86_vm_remote_url(const R86Vm *vm);  // includes the access code, NULL when the console is disabled
 char *r86_vm_log(const R86Vm *vm);  // the fatal error report, NULL without one
 void r86_vm_status(const R86Vm *vm, R86Status *status);
 char *r86_vm_take_message(const R86Vm *vm);  // NULL when none

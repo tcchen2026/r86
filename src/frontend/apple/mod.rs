@@ -50,7 +50,7 @@ pub struct R86Vm(Running);
 
 #[repr(C)]
 pub struct R86Status {
-    /// 0 running, 1 paused, 2 off, 3 failed.
+    /// 0 running, 1 paused, 2 off, 3 failed, 4 off with a live web console.
     pub state: u32,
     pub instructions_per_second: u64,
 }
@@ -614,7 +614,7 @@ pub unsafe extern "C" fn r86_vm_free(vm: *mut R86Vm) {
 }
 
 /// 0 pause, 1 resume, 2 reset, 3 power button, 4 Ctrl+Alt+Del,
-/// 5 release held keys and buttons.
+/// 5 release held keys and buttons, 6 power on from the offline console.
 ///
 /// # Safety
 /// `vm` is a live handle.
@@ -627,6 +627,7 @@ pub unsafe extern "C" fn r86_vm_command(vm: *const R86Vm, command: u32) {
         3 => Command::PowerButton,
         4 => Command::CtrlAltDel,
         5 => Command::ReleaseInput,
+        6 => Command::PowerOn,
         _ => return,
     };
     // SAFETY: caller contract.
@@ -729,7 +730,7 @@ pub unsafe extern "C" fn r86_vm_set_volume(vm: *const R86Vm, percent: u32) {
 }
 
 /// Start or stop the web console: iOS LAN with an access code, macOS loopback.
-/// The outcome arrives as a message; it ends when the VM turns off.
+/// Web shutdown keeps the console online. Local shutdown ends the session.
 ///
 /// # Safety
 /// `vm` is a live handle.

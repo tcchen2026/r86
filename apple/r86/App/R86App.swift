@@ -42,8 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Running machines are turned off (disks flushed) only after asking.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            let running = Library.shared.sessions.count
-            guard running > 0 else { return .terminateNow }
+            let running = Library.shared.sessions.values.filter { $0.status().state != 4 }.count
+            guard running > 0 else {
+                Library.shared.stopAll()
+                return .terminateNow
+            }
             let alert = NSAlert()
             alert.messageText = running == 1 ? "A machine is running." : "\(running) machines are running."
             alert.informativeText = "Quitting turns them off without shutting down their guests. Unsaved work in them is lost."

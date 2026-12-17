@@ -239,11 +239,12 @@ public final class MainActivity extends Activity implements GuestView.Host {
         if (session != null && !session.directory.equals(directory)) {
             Library.Machine running = library.find(session.directory);
             String name = running != null ? running.name : "the running machine";
+            boolean offline = state == Native.MANAGED_OFF;
             new AlertDialog.Builder(this)
-                    .setTitle("Turn off " + name + "?")
-                    .setMessage("r86 cannot save a running machine. The guest does not shut down "
-                            + "first; anything it has not saved is lost.")
-                    .setPositiveButton("Turn Off and Switch", (d, w) -> stop(show))
+                    .setTitle(offline ? "Stop Remote Management?" : "Turn off " + name + "?")
+                    .setMessage(offline ? "Switching disconnects the web console for " + name + "."
+                            : "The guest does not shut down first. Unsaved work will be lost.")
+                    .setPositiveButton(offline ? "Stop and Switch" : "Turn Off and Switch", (d, w) -> stop(show))
                     .setNegativeButton("Cancel", null)
                     .show();
         } else {
@@ -252,6 +253,10 @@ public final class MainActivity extends Activity implements GuestView.Host {
     }
 
     void start(Library.Machine m) {
+        if (session != null && state == Native.MANAGED_OFF && session.directory.equals(m.directory)) {
+            session.command(Native.POWER_ON);
+            return;
+        }
         if (starting || session != null) return;
         starting = true;
         refresh();
@@ -313,7 +318,14 @@ public final class MainActivity extends Activity implements GuestView.Host {
             } else if (now == Native.OFF) {
                 stop(null);
             } else if (now != state) {
+                int previous = state;
                 state = now;
+                if (now == Native.MANAGED_OFF) {
+                    keys.attach(null);
+                    setKeyboard(false);
+                } else if (previous == Native.MANAGED_OFF) {
+                    keys.attach(session);
+                }
                 refresh();
             } else if (speed != null && prefs.getBoolean("showSpeed", false)) {
                 speed.setText(mips());
@@ -627,7 +639,10 @@ public final class MainActivity extends Activity implements GuestView.Host {
             speed.setVisibility(show ? View.VISIBLE : View.GONE);
             if (show) speed.setText(mips());
         }
-        if (guest != null) guest.setAlpha(shown == Native.PAUSED ? 0.5f : 1f);
+        if (guest != null) {
+            guest.setVisibility(shown == Native.MANAGED_OFF ? View.INVISIBLE : View.VISIBLE);
+            guest.setAlpha(shown == Native.PAUSED ? 0.5f : 1f);
+        }
         if (overlay == null || m == null) return;
         overlay.removeAllViews();
         if (running) {
@@ -646,8 +661,9 @@ public final class MainActivity extends Activity implements GuestView.Host {
             column.addView(resume, gap());
         } else {
             column.addView(Ui.bold(this, m.name, 22));
-            column.addView(Ui.text(this, m.os + " · " + Library.size(m.memoryMiB), 15,
-                    Ui.MUTED));
+            String detail = shown == Native.MANAGED_OFF ? "Off · Remote Management"
+                    : m.os + " · " + Library.size(m.memoryMiB);
+            column.addView(Ui.text(this, detail, 15, Ui.MUTED));
             View start = Ui.action(this, "Start", true);
             start.setOnClickListener(v -> start(m));
             column.addView(start, gap());
@@ -670,7 +686,7 @@ public final class MainActivity extends Activity implements GuestView.Host {
         if (m == null) return;
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu items = menu.getMenu();
-        if (session == null) {
+        if (session == null || state == Native.MANAGED_OFF) {
             items.add("Start").setOnMenuItemClickListener(i -> { start(m); return true; });
         } else if (state == Native.PAUSED) {
             items.add("Continue").setOnMenuItemClickListener(i -> command(Native.RESUME));
@@ -704,8 +720,7 @@ public final class MainActivity extends Activity implements GuestView.Host {
         if (m == null) return;
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu items = menu.getMenu();
-        boolean running = session != null;
-        if (running) {
+        if (session != null && state == Native.RUNNING) {
             items.add("Send Ctrl+Alt+Del").setOnMenuItemClickListener(
                     i -> command(Native.CTRL_ALT_DEL));
         }
@@ -724,8 +739,14 @@ public final class MainActivity extends Activity implements GuestView.Host {
             changeCd(m, null);
             return true;
         });
-        if (running) {
+        if (session != null) {
             boolean remote = session.remoteUrl() != null;
+            if (remote) {
+                items.add("Web Console Address").setOnMenuItemClickListener(i -> {
+                    showRemote();
+                    return true;
+                });
+            }
             items.add(remote ? "Remote Management: On" : "Remote Management")
                     .setOnMenuItemClickListener(i -> {
                         session.setRemote(!remote);
@@ -778,7 +799,8 @@ public final class MainActivity extends Activity implements GuestView.Host {
         for (int i = 0; i < all.size(); i++) {
             Library.Machine m = all.get(i);
             boolean on = session != null && session.directory.equals(m.directory);
-            names[i] = m.name + (on ? "  ●" : "") + "\n" + m.os;
+            String status = !on ? "" : state == Native.MANAGED_OFF ? " · Remote Management" : "  ●";
+            names[i] = m.name + status + "\n" + m.os;
         }
         names[all.size()] = "New Machine…";
         names[all.size() + 1] = "Settings…";

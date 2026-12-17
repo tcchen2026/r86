@@ -251,6 +251,9 @@ fn run_locked(
         session.notify(&format!("{}: r86 menu", device.menu_keys()));
     }
     let result = session.run(device, canvas);
+    if let Some(remote) = session.remote.take() {
+        remote.close(&mut session.machine);
+    }
     run_log::poll(&session.machine);
     let display_closed = device.set_display(VmDisplay::Lcd, &session.vm.name);
     let flushed = session.machine.flush_disks();
@@ -382,8 +385,14 @@ impl Session<'_> {
                 Some(GuestStepStatus::Halted) => {
                     idle = r86::network::halted_wait(&self.machine, self.network.as_ref());
                 }
-                // Remote management keeps a powered-off VM; see held_by_remote.
-                Some(GuestStepStatus::PoweredOff) if self.remote.is_some() => self.redraw = true,
+                Some(GuestStepStatus::PoweredOff)
+                    if self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.requested_shutdown(&self.machine)) =>
+                {
+                    self.redraw = true;
+                }
                 Some(GuestStepStatus::PoweredOff) => return Ok(End::PoweredOff),
                 Some(GuestStepStatus::Stopped { message, eip }) => {
                     let at = eip.map_or(String::new(), |eip| format!(" at EIP {eip:#010x}"));
@@ -997,7 +1006,11 @@ impl Session<'_> {
             }
             Action::PowerButton => {
                 self.event("power button");
-                self.machine.press_power_button();
+                if let Some(remote) = &mut self.remote {
+                    remote.local_power_button(&mut self.machine);
+                } else {
+                    self.machine.press_power_button();
+                }
                 self.notify("Power button pressed");
             }
             Action::Reset => {
@@ -1009,11 +1022,7 @@ impl Session<'_> {
                 self.reset_count = self.machine.reset_count();
                 self.forget_input();
             }
-            // Under remote management the VM stays, off, for the browser.
-            Action::TurnOff => match &mut self.remote {
-                Some(remote) => remote.power_off(&mut self.machine)?,
-                None => return Ok(Some(End::TurnedOff)),
-            },
+            Action::TurnOff => return Ok(Some(End::TurnedOff)),
             Action::Remote => {
                 if let Some(remote) = self.remote.take() {
                     remote.close(&mut self.machine);

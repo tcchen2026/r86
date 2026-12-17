@@ -17,7 +17,7 @@ struct PortraitConsole: View {
 
             ZStack {
                 Color.black
-                if let session = library.session(machine.id) {
+                if machine.isPoweredOn, let session = library.session(machine.id) {
                     GuestScreen(session: session, keys: stage.keys, scaling: prefs.scaling,
                                 smooth: prefs.smoothScaling,
                                 touches: running && stage.inputMode == .touch ? .touch : nil,
@@ -59,7 +59,7 @@ struct PortraitConsole: View {
                                     .allowsHitTesting(false)
                             }
                     }
-                } else if machine.status == .stopped {
+                } else if !machine.isPoweredOn {
                     OffDetails(machine: machine)
                 } else {
                     Spacer()

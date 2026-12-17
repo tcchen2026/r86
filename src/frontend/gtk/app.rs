@@ -306,6 +306,7 @@ impl Library {
             row.set_border_width(14);
             let state = self.live(vm).map(|s| s.state());
             let (icon, subtitle) = match state {
+                Some(State::ManagedOff) => ("network-server-symbolic", "Off · Remote Management"),
                 Some(State::Paused) => ("media-playback-pause-symbolic", "Paused"),
                 Some(_) => ("media-playback-start-symbolic", "Running"),
                 None => ("computer-symbolic", vm.os.as_str()),
@@ -387,15 +388,15 @@ impl Library {
         actions.add(&start);
         if let Some(session) = live.as_ref() {
             actions.add(&action(
-                if session.state() == State::Paused {
-                    "Continue"
-                } else {
-                    "Pause"
-                },
-                glib::clone!(@weak session => move || session.pause()),
+                session.run_label(),
+                glib::clone!(@weak session => move || session.toggle_run()),
             ));
             actions.add(&action(
-                "Shut Down…",
+                if session.state() == State::ManagedOff {
+                    "Stop Remote Management"
+                } else {
+                    "Shut Down…"
+                },
                 glib::clone!(@weak session => move || session.power()),
             ));
         } else {
