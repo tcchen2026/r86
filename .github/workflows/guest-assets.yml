@@ -1,0 +1,116 @@
+name: Guest Assets
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Standalone desktop runs on one commit share the same build caches.
+    concurrency: r86-guest-assets-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Git trees include filenames. Each ROM has its own config and cache.
+      - name: Identify guest asset inputs
+        id: inputs
+        shell: bash
+        run: |
+          asset_key() {
+            git ls-tree HEAD -- .github/workflows/guest-assets.yml "$@" | sha256sum | cut -d' ' -f1
+          }
+          bios=$(asset_key vendor/seabios script/build_seabios.py firmware/seabios/bios.config firmware/seabios/bios.bin)
+          vga=$(asset_key vendor/seabios script/build_seabios.py firmware/seabios/vga.config firmware/seabios/vgabios-stdvga.bin)
+          disc=$(asset_key LICENSE r86-tools script/build_tools_iso.py)
+          printf 'bios=%s\nvga=%s\ndisc=%s\n' "$bios" "$vga" "$disc" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        id: bios
+        with:
+          key: r86-bios-${{ steps.inputs.outputs.bios }}
+          path: tmp/guest-assets/firmware/seabios/bios.bin
+
+      - uses: actions/cache@v6
+        id: vga
+        with:
+          key: r86-vga-${{ steps.inputs.outputs.vga }}
+          path: tmp/guest-assets/firmware/seabios/vgabios-stdvga.bin
+
+      # SeaBIOS embeds the compiler and binutils versions in both ROMs.
+      - name: Rebuild missing ROMs with the Debian 13 toolchain
+        if: steps.bios.outputs.cache-hit != 'true' || steps.vga.outputs.cache-hit != 'true'
+        env:
+          BUILD_BIOS: ${{ steps.bios.outputs.cache-hit != 'true' }}
+          BUILD_VGA: ${{ steps.vga.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p tmp/guest-assets/firmware/seabios
+          docker run --rm -e BUILD_BIOS -e BUILD_VGA \
+            -v "$PWD:/src:ro" -v "$PWD/tmp/guest-assets/firmware/seabios:/src/tmp" -w /src \
+            debian:trixie@sha256:bfc36aecdece0387418759dba474aa856c026ca8087da3606b41b90ab0509c99 \
+            sh -ec '
+              apt-get update -qq -eany
+              apt-get install -y --no-install-recommends gcc gcc-14=14.2.0-19 binutils=2.44-3 libc6-dev make python3
+              if [ "$BUILD_BIOS" = true ]; then
+                python3 script/build_seabios.py --rom bios --output-dir tmp
+              fi
+              if [ "$BUILD_VGA" = true ]; then
+                python3 script/build_seabios.py --rom vga --output-dir tmp
+              fi
+            '
+
+      - name: Compare both ROMs with the tested firmware
+        run: |
+          (cd firmware/seabios && sha256sum -c SHA256SUMS)
+          for rom in bios.bin vgabios-stdvga.bin; do
+            cmp "firmware/seabios/$rom" "tmp/guest-assets/firmware/seabios/$rom"
+          done
+
+      - uses: actions/cache@v6
+        id: disc
+        with:
+          key: r86-tools-${{ steps.inputs.outputs.disc }}
+          path: |
+            assets/r86_tools.iso
+            assets/r86_tools.sha256
+
+      - name: Build the public tools disc
+        if: steps.disc.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686
+          python3 -m pip install --target tmp/iso-tools pycdlib==1.22.0
+          PYTHONPATH=tmp/iso-tools python3 script/build_tools_iso.py
+
+      - name: Verify the public tools disc
+        working-directory: assets
+        run: sha256sum -c r86_tools.sha256
+
+      - name: Stage the public disc and the pinned FreeDOS kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p tmp/guest-assets/assets tmp/guest-assets/tmp/freedos/share
+          cp assets/r86_tools.iso tmp/guest-assets/assets/
+          read -r sha256 name < assets/freedos-kit.sha256
+          gh release download "freedos-kit-${sha256:0:8}" --pattern "$name" --dir tmp/guest-assets/tmp/freedos/share
+          echo "$sha256  tmp/guest-assets/tmp/freedos/share/dos.zip" | sha256sum -c -
+
+      # Preserve the paths used by both desktop packaging scripts.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest-assets
+          path: |
+            tmp/guest-assets/firmware/seabios/bios.bin
+            tmp/guest-assets/firmware/seabios/vgabios-stdvga.bin
+            tmp/guest-assets/assets/r86_tools.iso
+            tmp/guest-assets/tmp/freedos/share/dos.zip
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true

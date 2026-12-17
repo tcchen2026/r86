@@ -4,6 +4,7 @@ temporary copy, leaving the source tree free of build output.
 
 Requires GNU make, GCC with x86 -m32/-m16 support, binutils and Python 3.
 The default output is firmware/seabios; --output-dir allows a comparison build.
+Use --rom for a single output. Only a complete build writes SHA256SUMS.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ VERSION = "rel-1.17.0"
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "firmware/seabios")
+    parser.add_argument("--rom", choices=("bios", "vga"), help="Build only this ROM")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 8))
     args = parser.parse_args()
     if args.jobs < 1:
@@ -42,6 +44,8 @@ def main() -> None:
             ("bios", "bios.bin", "bios.bin"),
             ("vga", "vgabios.bin", "vgabios-stdvga.bin"),
         ):
+            if args.rom and args.rom != config:
+                continue
             name = Path(filename).stem
             build = source / f"out-{name}"
             build.mkdir()
@@ -58,7 +62,8 @@ def main() -> None:
             shutil.copyfile(rom, output / filename)
             digest = hashlib.sha256(rom.read_bytes()).hexdigest()
             hashes.append(f"{digest}  {filename}\n")
-    (output / "SHA256SUMS").write_text("".join(hashes), encoding="ascii")
+    if not args.rom:
+        (output / "SHA256SUMS").write_text("".join(hashes), encoding="ascii")
     print("".join(hashes), end="")
 
 

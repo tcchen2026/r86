@@ -2,6 +2,12 @@
 name: Mac app
 
 on:
+  # Release supplies the guest assets and publishes both platforms together.
+  workflow_call:
+    inputs:
+      guest_assets:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       mode:
@@ -79,8 +85,14 @@ jobs:
             tmp/apple-jit-ci/*.ppm
             tmp/apple-jit-ci/*.plist
 
+  guest-assets:
+    if: inputs.mode != 'jit-checks' && !inputs.guest_assets
+    uses: ./.github/workflows/guest-assets.yml
+
   build:
-    if: inputs.mode != 'jit-checks'
+    needs: guest-assets
+    if: >-
+      !cancelled() && (inputs.guest_assets != '' || needs.guest-assets.result == 'success')
     runs-on: macos-26
     timeout-minutes: 70
     environment: release
@@ -88,35 +100,24 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
       CARGO_TARGET_DIR: tmp/target-intern
       RUSTUP_TOOLCHAIN: stable
-    outputs:
-      version: ${{ steps.build.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Download and verify the pinned DOS kit and public tools disc
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          mkdir -p tmp/freedos/share
-          for asset in freedos-kit tools-disc; do
-            read -r sha256 name < "assets/$asset.sha256"
-            dir=assets
-            if [ "$asset" = freedos-kit ]; then dir=tmp/freedos/share; fi
-            gh release download "$asset-${sha256:0:8}" --pattern "$name" --dir "$dir"
-            echo "$sha256  $dir/$name" | shasum -a 256 -c -
-          done
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.guest_assets || 'guest-assets' }}
 
       - name: Build the arm64 app
-        id: build
         run: |
           xcodebuild -version
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
-          version=$(script/current-tree-version.sh)
-          R86_VERSION="$version" script/build_macos.sh --app-only
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          R86_VERSION="$(script/current-tree-version.sh)" script/build_macos.sh --app-only
+          resources=apple/build/r86.app/Contents/Resources
+          cmp assets/r86_tools.iso "$resources/r86_tools.iso"
+          cmp tmp/freedos/share/dos.zip "$resources/dos.zip"
+          (cd "$resources" && shasum -a 256 -c "$GITHUB_WORKSPACE/firmware/seabios/SHA256SUMS")
 
       - name: Swift session lifecycle
         run: sh script/apple_session_check.sh
@@ -137,33 +138,12 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.mode == 'prerelease' || inputs.mode == 'release'
     needs: build
-    runs-on: ubuntu-24.04
+    if: >-
+      !inputs.guest_assets && (inputs.mode == 'release' || inputs.mode == 'prerelease')
     permissions:
       contents: write
-    concurrency: desktop-release-${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          sparse-checkout: /RELEASE_NOTES.md
-          sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: r86-macOS-arm64.dmg
-      - name: Publish the verified DMG
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
-          PRERELEASE: ${{ inputs.mode == 'prerelease' }}
-        run: |
-          file=r86-macOS-arm64.dmg
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            test "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"
-            gh release upload "$VERSION" "$file" --clobber
-          else
-            gh release create "$VERSION" "$file" --target "$GITHUB_SHA" --title "r86 $VERSION" \
-              --prerelease="$PRERELEASE" --notes-file RELEASE_NOTES.md
-          fi
+    uses: ./.github/workflows/publish-desktop.yml
+    with:
+      macos: true
+      prerelease: ${{ inputs.mode == 'prerelease' }}

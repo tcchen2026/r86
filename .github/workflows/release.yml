@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish both desktop apps or only build the packages
+        type: choice
+        default: release
+        options:
+          - release
+          - prerelease
+          - build
+      arm64:
+        description: Also build the Windows ARM64 app with the A64 JIT
+        type: boolean
+        default: true
+      test_arm64:
+        description: Test the Windows ARM64 app and JIT when building ARM64
+        type: boolean
+        default: false
+
+# The platform workflows also support standalone publication. They restrict
+# their build jobs to read access and skip their publishers in this run.
+permissions:
+  contents: write
+
+jobs:
+  guest-assets:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/guest-assets.yml
+
+  windows:
+    needs: guest-assets
+    uses: ./.github/workflows/windows.yml
+    with:
+      guest_assets: guest-assets
+      arm64: ${{ inputs.arm64 }}
+      test_arm64: ${{ inputs.test_arm64 }}
+
+  macos:
+    needs: guest-assets
+    uses: ./.github/workflows/apple.yml
+    secrets: inherit
+    with:
+      guest_assets: guest-assets
+
+  publish:
+    needs: [windows, macos]
+    if: inputs.mode == 'release' || inputs.mode == 'prerelease'
+    uses: ./.github/workflows/publish-desktop.yml
+    with:
+      windows: true
+      arm64: ${{ inputs.arm64 }}
+      macos: true
+      prerelease: ${{ inputs.mode == 'prerelease' }}
