@@ -2,8 +2,9 @@
 //! guest PC keys. The CardputerZero keyboard driver resolves its Fn and Sym
 //! layers in the kernel, so arrows, F-keys and symbols arrive as ordinary
 //! codes; Fn and Sym themselves report KEY_DVD and KEY_CD.
+use super::evdev::LETTERS;
+pub use super::evdev::guest_key;
 use super::ui::UiKey;
-use crate::keys::{InputKey, parse_named_key};
 
 pub const ESC: u16 = 1;
 pub const BACKSPACE: u16 = 14;
@@ -36,85 +37,6 @@ pub const PAGE_DOWN: u16 = 109;
 pub const SYM: u16 = 383;
 /// CardputerZero Fn key.
 pub const FN: u16 = 389;
-
-const LETTERS: [(u16, &str); 3] = [(16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm")];
-
-/// The PC key name (as in script/ws_cli.py) for an evdev code.
-fn guest_name(code: u16) -> Option<&'static str> {
-    const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
-    const FKEYS: [&str; 10] = ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10"];
-    const LETTER_NAMES: &str = "abcdefghijklmnopqrstuvwxyz";
-    for (first, row) in LETTERS {
-        if let Some(ch) = row.chars().nth(code.wrapping_sub(first) as usize) {
-            let index = LETTER_NAMES.find(ch).unwrap();
-            return Some(&LETTER_NAMES[index..index + 1]);
-        }
-    }
-    Some(match code {
-        1 => "escape",
-        2..=11 => DIGITS[usize::from(code - 2)],
-        12 => "minus",
-        13 => "equal",
-        14 => "backspace",
-        15 => "tab",
-        26 => "leftbracket",
-        27 => "rightbracket",
-        28 => "enter",
-        29 => "controlleft",
-        39 => "semicolon",
-        40 => "apostrophe",
-        41 => "grave",
-        42 => "leftshift",
-        43 => "backslash",
-        51 => "comma",
-        52 => "dot",
-        53 => "slash",
-        54 => "rightshift",
-        55 => "numpadmultiply",
-        56 => "altleft",
-        57 => "space",
-        58 => "capslock",
-        59..=68 => FKEYS[usize::from(code - 59)],
-        69 => "numlock",
-        70 => "scrolllock",
-        71 => "numpad7",
-        72 => "numpad8",
-        73 => "numpad9",
-        74 => "numpadsubtract",
-        75 => "numpad4",
-        76 => "numpad5",
-        77 => "numpad6",
-        78 => "numpadadd",
-        79 => "numpad1",
-        80 => "numpad2",
-        81 => "numpad3",
-        82 => "numpad0",
-        83 => "numpaddecimal",
-        87 => "f11",
-        88 => "f12",
-        96 => "numpadenter",
-        97 => "controlright",
-        98 => "numpaddivide",
-        100 => "altright",
-        102 => "home",
-        103 => "up",
-        104 => "pageup",
-        105 => "left",
-        106 => "right",
-        107 => "end",
-        108 => "down",
-        109 => "pagedown",
-        110 => "insert",
-        111 => "delete",
-        125 => "metaleft",
-        126 => "metaright",
-        _ => return None,
-    })
-}
-
-pub fn guest_key(code: u16) -> Option<InputKey> {
-    guest_name(code).map(|name| parse_named_key(name).expect("valid built-in key name"))
-}
 
 /// US-layout text for an evdev code.
 pub fn text(code: u16, shift: bool) -> Option<char> {
@@ -165,6 +87,7 @@ pub fn ui_key(code: u16, shift: bool) -> Option<UiKey> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::evdev::guest_name;
     use super::*;
 
     #[test]

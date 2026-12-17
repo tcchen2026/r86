@@ -2,8 +2,8 @@
 //! The core thread owns the Machine, disks, network, VM lock, the run's log
 //! (run_log.rs) and, while remote management is on, the web console
 //! (ws_frontend::Remote). The app queues input and commands, copies the
-//! latest frame and pulls audio. Shared by the Mac app (apple/) and the
-//! Windows app (win32/). Web VMs keep CPU/devices in a Worker; web_host.rs
+//! latest frame and pulls audio. Shared by the Mac, Windows and GTK apps.
+//! Web VMs keep CPU/devices in a Worker; web_host.rs
 //! owns their native disks and updates the same Shared state.
 
 use std::collections::VecDeque;
@@ -434,10 +434,7 @@ impl Core {
                     let name = iso.as_deref().and_then(Path::file_name);
                     let name = name.map_or("ejected or in memory".into(), |n| n.to_string_lossy());
                     self.event(&format!("CD from the web console: {name}"));
-                    self.vm.cdrom = true;
-                    self.vm.iso = iso;
-                    // This thread holds the VM lock.
-                    self.vm.save_locked()?;
+                    Self::save_cd(&mut self.vm, &self.tools_iso, iso)?;
                 }
                 // The console's Power off ends the session, like the app's.
                 if self.machine.powered_off() {
@@ -523,6 +520,15 @@ impl Core {
         }
     }
 
+    /// The running machine holds the open disc. An AppImage mount goes away
+    /// at exit, so the next session must not try to reopen its tools path.
+    fn save_cd(vm: &mut Vm, tools: &Path, path: Option<PathBuf>) -> Result<(), String> {
+        vm.cdrom = true;
+        vm.iso = path
+            .filter(|p| !cfg!(all(target_os = "linux", feature = "gtk-frontend")) || p != tools);
+        vm.save_locked()
+    }
+
     fn apply(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Pause(paused) => {
@@ -533,6 +539,9 @@ impl Core {
                     remote.set_running(&self.machine, !paused);
                 }
                 self.input.control(&mut self.machine, u32::from(!paused))?;
+                if !paused {
+                    self.publish_state(State::Running, 0);
+                }
             }
             Command::Reset => {
                 self.event("reset");
@@ -580,11 +589,9 @@ impl Core {
                             if let Some(remote) = &mut self.remote {
                                 remote.media_changed(&self.machine, name);
                             }
-                            self.vm.cdrom = true;
-                            self.vm.iso = path;
-                            // This thread holds the VM lock.
-                            self.vm.save_locked()?;
-                            if self.vm.iso.is_some() {
+                            let inserted = path.is_some();
+                            Self::save_cd(&mut self.vm, &self.tools_iso, path)?;
+                            if inserted {
                                 "CD inserted".into()
                             } else {
                                 "CD ejected".into()

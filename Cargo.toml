@@ -20,6 +20,8 @@ wasm-jit = ["web-frontend", "jit"]
 # opt in; otherwise no diagnostic address is written on every instruction.
 bus-instruction-context = ["machine"]
 sdl2-frontend = ["host", "dep:sdl2"]
+# Linux desktop, linked against the host's GTK 3.
+gtk-frontend = ["host", "toml/display", "dep:gtk"]
 # Linux handheld frontend: framebuffer/evdev (M5Stack CardputerZero), or the
 # system's libSDL2 loaded at run time (TrimUI and other SDL2 firmwares).
 handheld-frontend = ["host", "toml/display"]
@@ -59,6 +61,9 @@ font8x8 = { version = "0.3.1", default-features = false, optional = true }
 libm = "0.2.16"
 toml = { version = "1.1.2", default-features = false, features = ["std", "parse", "serde"], optional = true }
 sdl2 = { version = "0.37", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18.2", optional = true }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -103,6 +108,11 @@ hashbrown = { version = "0.17.1", default-features = false, optional = true }
 name = "r86-run"
 path = "src/frontend/cli.rs"
 required-features = ["host"]
+
+[[bin]]
+name = "r86-gtk"
+path = "src/frontend/gtk/main.rs"
+required-features = ["gtk-frontend"]
 
 [[bin]]
 name = "r86-handheld"

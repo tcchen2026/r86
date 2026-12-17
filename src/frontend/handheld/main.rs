@@ -38,6 +38,8 @@ mod ctr_display;
 #[path = "../ctr/worker.rs"]
 mod ctr_worker;
 mod device;
+#[path = "../evdev.rs"]
+mod evdev;
 mod keymap;
 #[cfg(not(target_os = "horizon"))]
 mod lcd;

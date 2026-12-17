@@ -6,6 +6,9 @@ use crate::machine::Machine;
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
+#[cfg(all(target_os = "linux", feature = "gtk-frontend"))]
+pub use dynamic::Playback as AudioQueue;
+
 pub struct AudioOutput {
     wav: Option<Wav>,
     playback: Option<Playback>,
@@ -262,7 +265,7 @@ mod dynamic {
         callback: Option<unsafe extern "C" fn(*mut c_void, *mut u8, c_int)>,
         userdata: *mut c_void,
     }
-    pub(super) struct Playback {
+    pub struct Playback {
         lib: *mut c_void,
         device: u32,
         quit: unsafe extern "C" fn(u32),
@@ -275,7 +278,7 @@ mod dynamic {
         initialized: bool,
     }
     impl Playback {
-        pub(super) fn new() -> Result<Self, String> {
+        pub fn new() -> Result<Self, String> {
             // SAFETY: SDL2 ABI from SDL_audio.h. The owned dlopen reference
             // outlives the device and every resolved function pointer.
             unsafe {
@@ -355,7 +358,7 @@ mod dynamic {
                 unsafe { CStr::from_ptr((self.error)()) }.to_string_lossy()
             )
         }
-        pub(super) fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        pub fn write(&mut self, samples: &[i16]) -> Result<(), String> {
             // SAFETY: SDL copies the complete slice before returning. No host
             // callback can touch the machine; SDL owns its internal queue.
             unsafe {
