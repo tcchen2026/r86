@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use r86::FirmwareDisplay;
 use r86::disk::Disk;
-use r86::machine::{BootOrder, DEFAULT_JIT, Machine};
+use r86::machine::{BootOrder, DEFAULT_JIT, Machine, NicModel};
 use r86::network::SharedFolder;
 use toml::{Table, Value};
 
@@ -55,6 +55,8 @@ pub struct Vm {
     pub volume: u8,
     /// User-mode NAT networking (DHCP, DNS, outbound TCP).
     pub network: bool,
+    /// An explicit vm.toml setting takes precedence over the guest OS preset.
+    nic_override: Option<NicModel>,
     /// Advertise the virtual Z: drive when networking is enabled.
     pub shared_folder: bool,
     pub shared_folders: Vec<SharedFolder>,
@@ -200,10 +202,18 @@ impl Vm {
             refresh_hz: 0,
             volume: 100,
             network: true,
+            nic_override: None,
             shared_folder: !cfg!(target_os = "horizon"),
             shared_folders: Vec::new(),
             notes: String::new(),
         }
+    }
+
+    fn nic_model(&self) -> NicModel {
+        self.nic_override.unwrap_or(match self.os.as_str() {
+            "Windows 7" => NicModel::Virtio,
+            _ => NicModel::Ne2000,
+        })
     }
 
     pub fn attach_network(
@@ -214,7 +224,7 @@ impl Vm {
         if !self.network {
             return Ok(None);
         }
-        let mut net = r86::network::UserNetwork::attach(machine, &[], None)
+        let mut net = r86::network::UserNetwork::attach_nic(machine, self.nic_model(), &[], None)
             .map_err(|e| format!("network: {e}"))?;
         #[cfg(not(target_os = "horizon"))]
         if self.shared_folder {
@@ -398,6 +408,10 @@ impl Vm {
                 None => 100,
                 Some(_) => number("volume")?.try_into().map_err(|_| "Invalid volume")?,
             },
+            nic_override: match table.get("nic") {
+                None => None,
+                Some(_) => Some(text("nic")?.parse()?),
+            },
             network: match table.get("network") {
                 None => true,
                 Some(value) => value.as_bool().ok_or("Invalid network setting")?,
@@ -472,6 +486,13 @@ impl Vm {
         }
         table.insert("cdrom".into(), Value::Boolean(self.cdrom));
         table.insert("network".into(), Value::Boolean(self.network));
+        if let Some(model) = self.nic_override {
+            let name = match model {
+                NicModel::Ne2000 => "ne2000",
+                NicModel::Virtio => "virtio",
+            };
+            table.insert("nic".into(), Value::String(name.into()));
+        }
         table.insert("shared-folder".into(), Value::Boolean(self.shared_folder));
         let mut folders = Vec::new();
         for folder in &self.shared_folders {
@@ -788,7 +809,7 @@ mod tests {
     fn auto_whp_requires_an_eligible_windows_guest() {
         for preset in PRESETS {
             let mut vm = Vm::new(Path::new("VMs"), "Windows 2000".into(), preset);
-            let eligible = matches!(preset.id, "win2000" | "winxp");
+            let eligible = matches!(preset.id, "win2000" | "winxp" | "win7");
             assert_eq!(vm.auto_whp(), eligible, "{}", preset.name);
             assert_eq!(vm.whp_fxsr(), preset.id != "win2000", "{}", preset.name);
             vm.engine = "interpreter".into();
@@ -799,6 +820,28 @@ mod tests {
             let loaded = Vm::from_toml(vm.directory.clone(), &vm.to_toml().unwrap()).unwrap();
             assert_eq!(loaded.engine, "whp");
         }
+    }
+
+    #[test]
+    fn windows_7_selects_virtio_unless_the_user_pinned_a_nic() {
+        let preset = super::super::guest_os::by_name("Windows 7");
+        let mut vm = Vm::new(Path::new("VMs"), "Windows XP 2".into(), preset);
+        assert!(vm.network);
+        assert_eq!(vm.nic_model(), NicModel::Virtio);
+        let saved = vm.to_toml().unwrap();
+        let load = |text: &str| Vm::from_toml(PathBuf::from("VMs/Guest"), text);
+        vm = load(&saved).unwrap();
+        assert_eq!(vm.nic_model(), NicModel::Virtio);
+        vm.os = "Windows XP".into();
+        assert_eq!(vm.nic_model(), NicModel::Ne2000);
+        vm.os = "Windows 7".into();
+        assert_eq!(vm.nic_model(), NicModel::Virtio);
+        let pinned = load(&format!("nic = 'ne2000'\n{saved}")).unwrap();
+        assert_eq!(
+            load(&pinned.to_toml().unwrap()).unwrap().nic_model(),
+            NicModel::Ne2000
+        );
+        assert!(load(&format!("nic = 'unknown'\n{saved}")).is_err());
     }
 
     #[test]
@@ -841,6 +884,8 @@ mod tests {
         vm.scale = "integer".into();
         vm.volume = 25;
         vm.network = false;
+        assert_eq!(vm.nic_model(), NicModel::Ne2000);
+        vm.nic_override = Some(NicModel::Virtio);
         assert!(vm.shared_folder && vm.shared_folders.is_empty());
         vm.usb_tablet = true;
         vm.create_blank().unwrap();
@@ -854,6 +899,7 @@ mod tests {
         assert_eq!(reopened.notes, vm.notes);
         assert_eq!(reopened.scale, "integer");
         assert_eq!((reopened.volume, reopened.network), (25, false));
+        assert_eq!(reopened.nic_model(), NicModel::Virtio);
         assert!(reopened.usb_tablet);
         assert!(reopened.shared_folder);
         assert!(!vm.directory.join("Share").exists());

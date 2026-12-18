@@ -44,8 +44,8 @@ fn kind(key: &str) -> Option<Kind> {
         "create-vhd" | "iso" | "tools-iso" | "bootsector" | "boot-linux-kernel"
         | "boot-linux-initrd" | "bios" | "vga-bios" | "hdd" | "firmware-display" | "cmdline"
         | "serial-input-after" | "expect-serial" | "dump-initrd" | "dump-prepared-iso"
-        | "ws-listen" | "ws-record" | "audio-wav" | "net" | "replay" | "expect-frame-hash"
-        | "cpu-engine" | "boot-order" | "clock" | "share-dir" => Kind::Text,
+        | "ws-listen" | "ws-record" | "audio-wav" | "net" | "nic" | "replay"
+        | "expect-frame-hash" | "cpu-engine" | "boot-order" | "clock" | "share-dir" => Kind::Text,
         _ => return None,
     })
 }

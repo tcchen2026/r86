@@ -44,3 +44,8 @@ clock = "realtime"
 
 # PIIX3 UHCI and absolute HID tablet; off by default.
 # usb-tablet = true
+
+# User-mode networking. The default PCI NE2000 works with older Windows guests.
+# For Windows 7 x86, select virtio and install the Win7 x86 NetKVM driver.
+# net = "user"
+# nic = "virtio"

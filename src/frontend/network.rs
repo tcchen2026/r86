@@ -7,7 +7,7 @@ mod packet;
 #[cfg(not(target_os = "horizon"))]
 #[path = "network/smb.rs"]
 mod smb;
-use crate::machine::Machine;
+use crate::machine::{Machine, NicModel};
 use packet::*;
 #[cfg(not(target_os = "horizon"))]
 pub use smb::Share;
@@ -178,9 +178,18 @@ impl UserNetwork {
         });
     }
 
-    /// Advertise the share to guest tools only after opening it and attaching the NIC.
     pub fn attach(
         machine: &mut Machine,
+        forwards: &[PortForward],
+        directory: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        Self::attach_nic(machine, NicModel::default(), forwards, directory)
+    }
+
+    /// Advertise the share to guest tools only after opening it and attaching the NIC.
+    pub fn attach_nic(
+        machine: &mut Machine,
+        model: NicModel,
         forwards: &[PortForward],
         directory: Option<&std::path::Path>,
     ) -> io::Result<Self> {
@@ -196,7 +205,7 @@ impl UserNetwork {
                 net.share = Some(std::sync::Arc::new(smb::Share::open(path)?));
             }
         }
-        machine.attach_network();
+        machine.attach_nic(model);
         machine.set_shared_folder_available(directory.is_some());
         Ok(net)
     }

@@ -1,5 +1,6 @@
 use crate::devices::vga::DEFAULT_LFB_LEN;
 use crate::disk::{Disk, DiskError};
+use crate::machine::NicModel;
 use alloc::{
     string::{String, ToString},
     vec,
@@ -278,7 +279,7 @@ pub struct PciConfig {
     ide_slave_timing: u8,
     vga_command: u16,
     vga_bar0: u32,
-    pub net_present: bool,
+    pub nic: Option<NicModel>,
     net_command: u16,
     net_bar0: u32,
     pub usb_present: bool,
@@ -303,7 +304,7 @@ impl PciConfig {
             // without PCI firmware setup. Guests can subsequently disable it.
             vga_command: 3,
             vga_bar0: 0xe000_0000,
-            net_present: false,
+            nic: None,
             net_command: 1,
             net_bar0: 0xc101,
             usb_present: false,
@@ -405,10 +406,15 @@ impl PciConfig {
             (1, 2, 0xc0) if self.usb_present => {
                 self.usb_legacy = merge(u32::from(self.usb_legacy)) as u16 & 0x2000
             }
-            (3, 0, 0x04) if self.net_present => {
-                self.net_command = merge(u32::from(self.net_command)) as u16 & 1
+            (3, 0, 0x04) if self.nic.is_some() => {
+                let mask = if self.nic == Some(NicModel::Virtio) {
+                    5
+                } else {
+                    1
+                };
+                self.net_command = merge(u32::from(self.net_command)) as u16 & mask
             }
-            (3, 0, 0x10) if self.net_present => self.net_bar0 = (merge(self.net_bar0) & !31) | 1,
+            (3, 0, 0x10) if self.nic.is_some() => self.net_bar0 = (merge(self.net_bar0) & !31) | 1,
             (1, 1, 0x04) => self.ide_command = merge(u32::from(self.ide_command)) as u16 & 5,
             (1, 1, 0x20) => {
                 self.ide_bus_master_bar4 = (merge(self.ide_bus_master_bar4) & !15) | 1;
@@ -438,8 +444,12 @@ impl PciConfig {
         u64::from(self.vga_bar0 & !(DEFAULT_LFB_LEN as u32 - 1))
     }
 
+    pub fn net_bus_master(&self) -> bool {
+        self.net_command & 4 != 0
+    }
+
     pub fn net_port(&self, port: u16) -> Option<u8> {
-        if !self.net_present || self.net_command & 1 == 0 {
+        if self.nic.is_none() || self.net_command & 1 == 0 {
             return None;
         }
         let base = self.net_bar0 & !31;
@@ -607,7 +617,13 @@ impl PciConfig {
                 0x3d => 0x00,
                 _ => 0,
             },
-            (3, 0) if self.net_present => match offset {
+            (3, 0) if self.nic.is_some() => match offset {
+                0..=3 if self.nic == Some(NicModel::Virtio) => {
+                    0x1000_1af4u32.to_le_bytes()[usize::from(offset)]
+                }
+                0x2c..=0x2f if self.nic == Some(NicModel::Virtio) => {
+                    0x0001_1af4u32.to_le_bytes()[usize::from(offset - 0x2c)]
+                }
                 0 => 0xec,
                 1 => 0x10,
                 2 => 0x29,

@@ -4,6 +4,9 @@
 mod bus_diagnostics;
 mod clock;
 mod magic;
+mod nic;
+use nic::Nic;
+pub use nic::NicModel;
 #[cfg(whp)]
 mod whp;
 pub use magic::{DisplayMode, DisplayResult, RECOMMENDED_CARDPUTER_MODE, RECOMMENDED_DESKTOP_MODE};
@@ -57,12 +60,13 @@ use clock::{Clock, HARDWARE_POLL_TICKS, TICKS_PER_SECOND};
 use crate::acpi::Acpi;
 use crate::devices::audio::Sound;
 use crate::devices::firmware::FirmwareShadow;
-use crate::devices::ne2000::{IRQ as NET_IRQ, Ne2000};
+use crate::devices::ne2000::IRQ as NET_IRQ;
 use crate::devices::pic::Pic;
 #[cfg(test)]
 use crate::devices::pit::CLOCK_DIVISOR as PIT_OSCILLATOR_DIVISOR;
 use crate::devices::pit::Pit;
 use crate::devices::usb::{IRQ as USB_IRQ, TABLET_MAX, Uhci};
+use crate::devices::virtio_net::Frame;
 use crate::devices::{DeviceEffect, I8042, PcVga, Ps2ButtonState, Ps2Key};
 #[cfg(feature = "host")]
 use crate::linux_boot::{BootConfig, DirectLinuxBoot, LoadedBoot};
@@ -855,13 +859,13 @@ impl Machine {
             .map_err(|error| error.to_string())
     }
 
-    /// Attach the fixed PCI RTL8029 before boot. Host networking is separate.
+    /// Attach the default RTL8029 before boot.
     pub fn attach_network(&mut self) {
-        self.bus.net = Some(Ne2000::default());
-        self.bus.pci.net_present = true;
-        let elcr = self.bus.pic.read(0x4d1);
-        self.bus.pic.write(0x4d1, elcr | (1 << (NET_IRQ - 8)));
-        self.bus.sync_pci_irq();
+        self.attach_nic(NicModel::Ne2000);
+    }
+
+    pub fn attach_nic(&mut self, model: NicModel) {
+        self.bus.attach_nic(model);
     }
 
     #[cfg(feature = "host")]
@@ -904,20 +908,19 @@ impl Machine {
 
     /// External input at a frontend slice boundary. False means keep queued.
     pub fn receive_network_frame(&mut self, frame: &[u8]) -> bool {
-        let accepted = self.bus.net.as_mut().is_some_and(|nic| nic.receive(frame));
-        self.bus.sync_pci_irq();
-        accepted
+        self.bus.transfer_frame(Frame::Receive(frame))
     }
 
     #[cfg(feature = "host")]
     pub(crate) fn network_transmit_pending(&self) -> bool {
-        self.bus.net.as_ref().is_some_and(Ne2000::transmit_pending)
+        self.bus.transmit_pending()
     }
 
     pub fn take_network_transmit(&mut self) -> Option<Vec<u8>> {
-        let frame = self.bus.net.as_mut()?.take_transmit();
-        self.bus.sync_pci_irq();
-        frame
+        let mut frame = Vec::new();
+        self.bus
+            .transfer_frame(Frame::Transmit(&mut frame))
+            .then_some(frame)
     }
 
     /// Enable fixed-rate stereo delivery; guest sound hardware is always present.
@@ -2327,6 +2330,19 @@ struct TrackedWriteStats {
     page_table_frame: u64,
 }
 
+#[cfg(test)]
+impl TrackedWriteStats {
+    fn dma(&mut self, roles: &[FrameRoleFlags], addr: u32, len: usize) {
+        self.total = self.total.wrapping_add(1);
+        self.device = self.device.wrapping_add(1);
+        if ((addr as usize >> 12)..=((addr as usize + len - 1) >> 12))
+            .any(|frame| roles[frame].is_page_table())
+        {
+            self.page_table_frame = self.page_table_frame.wrapping_add(1);
+        }
+    }
+}
+
 #[cfg(whp)]
 type MachineRam = Pages;
 #[cfg(all(feature = "host", not(target_os = "horizon"), not(whp)))]
@@ -2371,7 +2387,7 @@ pub(crate) struct HostBus {
     pic: Pic,
     ide: IdeBus,
     pci: PciConfig,
-    net: Option<Ne2000>,
+    net: Option<Nic>,
     usb: Option<Uhci>,
     sound: Sound,
     fw_cfg: FwCfgDevice,
@@ -2671,10 +2687,8 @@ impl HostBus {
         // disk images or RAM. Pending transfers and controller state are reset.
         core::mem::swap(&mut fresh.ide, &mut self.ide);
         fresh.ide.reset();
-        if self.net.is_some() {
-            fresh.net = Some(Ne2000::default());
-            fresh.pci.net_present = true;
-            fresh.pic.write(0x4d1, 1 << (NET_IRQ - 8));
+        if let Some(model) = self.pci.nic {
+            fresh.attach_nic(model);
         }
         if self.usb.is_some() {
             fresh.usb = Some(Uhci::default());
@@ -2749,7 +2763,7 @@ impl HostBus {
     /// IRQ 11 is shared by the NIC and the USB controller (PIRQC/PIRQD);
     /// drive_irq adds the USB level.
     fn sync_pci_irq(&mut self) {
-        self.drive_irq(NET_IRQ, self.net.as_ref().is_some_and(Ne2000::irq));
+        self.drive_irq(NET_IRQ, self.net.as_ref().is_some_and(Nic::irq));
     }
 
     fn sync_sound_irq(&mut self) {
@@ -2848,16 +2862,8 @@ impl HostBus {
                     pages.write(addr as usize, usize::from(len));
                 }
                 #[cfg(test)]
-                {
-                    self.tracked_writes.total = self.tracked_writes.total.wrapping_add(1);
-                    self.tracked_writes.device = self.tracked_writes.device.wrapping_add(1);
-                    if ((addr >> 12)..=((u64::from(addr) + u64::from(len) - 1) >> 12) as u32)
-                        .any(|frame| self.frame_roles[frame as usize].is_page_table())
-                    {
-                        self.tracked_writes.page_table_frame =
-                            self.tracked_writes.page_table_frame.wrapping_add(1);
-                    }
-                }
+                self.tracked_writes
+                    .dma(&self.frame_roles, addr, usize::from(len));
                 let _ = (addr, len);
             },
         );

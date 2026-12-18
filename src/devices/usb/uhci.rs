@@ -29,7 +29,7 @@
 // Source commit: bb779689554ca5e69e0ac0bb56f90c41c64a80bb (MIT).
 
 use super::tablet::{IN, OUT, Reply, SETUP, Tablet};
-use crate::devices::TICKS_PER_SECOND;
+use crate::devices::{TICKS_PER_SECOND, pci_dma_range as dma_range};
 
 const RUN: u16 = 1;
 const GLOBAL_RESET: u16 = 4;
@@ -560,16 +560,6 @@ impl Uhci {
         }
         Ok(head)
     }
-}
-fn dma_range(ram: &[u8], addr: u32, len: usize) -> Result<core::ops::Range<usize>, ()> {
-    let start = addr as usize;
-    let end = start.checked_add(len).ok_or(())?;
-    // VGA aperture and PC ROM are not PCI DMA RAM, even when RAM's backing
-    // allocation also contains firmware bytes there. PCI DMA ignores A20.
-    if end > ram.len() || (start < 0x100000 && end > 0xa0000) {
-        return Err(());
-    }
-    Ok(start..end)
 }
 fn read32(ram: &[u8], addr: u32) -> Result<u32, ()> {
     Ok(u32::from_le_bytes(

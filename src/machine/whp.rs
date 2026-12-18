@@ -375,7 +375,7 @@ impl Engine {
 
     fn run(&mut self, cpu: &mut Cpu, bus: &mut HostBus) -> Result<Option<GuestStepStatus>, String> {
         bus.clock.sample();
-        let tx_pending = bus.net.as_ref().is_some_and(Ne2000::transmit_pending);
+        let tx_pending = bus.transmit_pending();
         // Bound UI, network and audio latency even with no pending IRQ.
         let end = bus.device_ticks() + TICKS_PER_SECOND / 250;
         loop {
@@ -385,7 +385,7 @@ impl Engine {
             if bus.reset_requested {
                 return Ok(Some(GuestStepStatus::Reset));
             }
-            if !tx_pending && bus.net.as_ref().is_some_and(Ne2000::transmit_pending) {
+            if !tx_pending && bus.transmit_pending() {
                 return Ok(None);
             }
             bus.clock.sample();

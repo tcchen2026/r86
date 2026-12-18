@@ -30,6 +30,7 @@ pub const PRESETS: &[OsPreset] = &[
     preset("Windows ME", "winme", 64, 512),
     preset("Windows 2000", "win2000", 128, 4096),
     preset("Windows XP", "winxp", 128, 8192),
+    preset("Windows 7", "win7", 1024, 16384),
     preset("ReactOS", "reactos", 128, 4096),
     preset("Linux", "linux", 128, 4096),
     preset("Other", "other", 128, 2048),
@@ -208,6 +209,10 @@ pub fn detect_disk(path: &Path) -> Result<Option<&'static OsPreset>, String> {
         let start = u32::from_le_bytes(entry[8..12].try_into().unwrap());
         disk.read(u64::from(start), &mut sector)
             .map_err(|error| error.to_string())?;
+    }
+    // BOOTMGR is shared by Vista and later. Suggest the closest preset.
+    if &sector[3..11] == b"NTFS    " && sector.windows(7).any(|w| w == b"BOOTMGR") {
+        return Ok(by_id("win7"));
     }
     let fat32 = matches!(partition_type, 0x0b | 0x0c) || &sector[82..87] == b"FAT32";
     Ok(classify_boot_sector(&sector[3..11], fat32).and_then(by_id))
