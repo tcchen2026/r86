@@ -59,8 +59,9 @@ for arch in $archs; do
     for dll in $("$objdump" -p "$exe" | sed -n 's/^[[:space:]]*DLL Name: //p' | tr A-Z a-z | sort -u); do
         case $dll in
         kernel32.dll | user32.dll | gdi32.dll | comdlg32.dll | shell32.dll | winmm.dll | ws2_32.dll) ;;
-        ntdll.dll | oleaut32.dll | msvcrt.dll | bcryptprimitives.dll | api-ms-win-*) ;;
-        *) echo "r86-win.exe ($arch) imports $dll, which Windows does not ship" >&2; exit 1 ;;
+        combase.dll | ole32.dll | oleaut32.dll) ;;
+        ntdll.dll | msvcrt.dll | bcryptprimitives.dll | api-ms-win-*) ;;
+        *) echo "${GITHUB_ACTIONS:+::error::}r86-win.exe ($arch) imports an unexpected DLL: $dll" >&2; exit 1 ;;
         esac
     done
     app=$out/r86-windows-$arch
