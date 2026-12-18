@@ -29,7 +29,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Native arm64 tools
         id: tools
         run: |
@@ -75,7 +75,7 @@ jobs:
           python3 script/apple_jit_check.py reactos \
             target/release/examples/reactos_boot_benchmark \
             tmp/apple-jit-ci/ReactOS.iso
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mac-jit-evidence
@@ -102,7 +102,7 @@ jobs:
       CARGO_TARGET_DIR: tmp/target-intern
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

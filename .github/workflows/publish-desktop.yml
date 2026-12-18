@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     concurrency: desktop-release-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: |

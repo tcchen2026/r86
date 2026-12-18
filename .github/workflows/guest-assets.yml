@@ -13,7 +13,7 @@ jobs:
     # Standalone desktop runs on one commit share the same build caches.
     concurrency: r86-guest-assets-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

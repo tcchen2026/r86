@@ -36,7 +36,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: tmp/target-intern
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
