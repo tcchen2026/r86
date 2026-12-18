@@ -1,4 +1,4 @@
-/* r86-tool: guest tools for r86 Windows VMs (95 to XP).
+/* r86-tool: guest tools for r86 Windows VMs (95 to 7).
  *
  *   r86-tool modes              list every display mode Windows offers
  *   r86-tool mode W H [BITS]    switch the desktop to W x H at BITS (16 by
@@ -10,13 +10,13 @@
  *   r86-tool mouse stop         stop the running pointer helper
  *   r86-tool mouse install      start this executable at the user's logon
  *   r86-tool mouse remove       remove that Run entry and stop the helper
- *   r86-tool install            copy the helper/docs to C:\R86 and start it
- *   r86-tool uninstall          stop it, remove its all-user Run entry/files
+ *   r86-tool install            install and start the helper
+ *   r86-tool uninstall          remove the helper and its logon registration
  *   r86-tool driver display [CDROOT]  install this OS's tools-CD VGA driver
- * No arguments: C:\R86\R86-TOOL.EXE opens the settings window, inside the
+ * No arguments: the installed copy opens the settings window, inside the
  * running autorun helper when there is one, else as the helper with its icon;
  * any other copy (the tools CD) opens the installer window, whose Install
- * button reads Update once C:\R86 holds a copy. It is a GUI program, so none
+ * button reads Update once the helper is installed. It is a GUI program, so none
  * shows a console. Commands print to a redirected output, the parent console
  * (AttachConsole, XP), or a new console that waits for Enter before closing.
  * cmd.exe does not wait for GUI programs: use `start /wait` for the exit code.
@@ -38,62 +38,14 @@
 #include <setupapi.h>
 #include <shlobj.h>
 #include "r86-tool.h"
+#include "magic.h"
 
 static HANDLE out;
 static int own_console;
-static int nt; /* Windows NT, 2000 or XP */
+static int nt; /* Windows NT family */
+static int win7;
 
-/* Constants mirror src/machine/magic.rs, the protocol authority. */
-#define MAGIC_PORT 0x5286
-#define MAGIC_VALUE 0x21363872
-#define MAGIC_CPUID 0x40000000
-#define MAGIC_VERSION 0
-#define MAGIC_POINTER 2
-#define MAGIC_REQUEST 3
-#define MAGIC_REPORT 4
-#define MAGIC_RECOMMENDED_MODE 5
-#define MAGIC_CAP_POINTER 2
-#define MAGIC_CAP_REQUESTS 4
-#define MAGIC_CAP_RECOMMENDED_MODE 8
-#define MAGIC_CAP_SHARE 16
-#define TOOL_VERSION 7
-
-static int cpuid_tools;
-
-struct magic_regs { DWORD a, b, c, d, s, i; };
-
-static int r86_present(void)
-{
-    DWORD before, after, a, b, c, d;
-    /* 386/early 486 guests may not implement CPUID. Restore EFLAGS. */
-    __asm__ volatile("pushfl; popl %0; movl %0,%1; xorl $0x200000,%1; "
-                     "pushl %1; popfl; pushfl; popl %1; pushl %0; popfl"
-                     : "=&r"(before), "=&r"(after) : : "cc");
-    if (!((before ^ after) & 0x200000))
-        return 0;
-    a = MAGIC_CPUID;
-    c = 0;
-    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    if (b != 0x72363872 || c != 0x38723638 || d != 0x36387236)
-        return 0;
-    cpuid_tools = a == MAGIC_CPUID + 1;
-    return a == MAGIC_CPUID || cpuid_tools;
-}
-
-static struct magic_regs magic_call(DWORD command, DWORD b, DWORD s, DWORD i)
-{
-    struct magic_regs r = { MAGIC_VALUE, b, command, MAGIC_PORT, s, i };
-    /* A hardware VP can fault a ring-3 IN before a port exit reaches r86. */
-    if (cpuid_tools) {
-        r.a = MAGIC_CPUID + 1;
-        __asm__ volatile("cpuid"
-                         : "+a"(r.a), "+b"(r.b), "+c"(r.c), "+d"(r.d), "+S"(r.s), "+D"(r.i));
-    } else {
-        __asm__ volatile("inl %%dx,%%eax"
-                         : "+a"(r.a), "+b"(r.b), "+c"(r.c), "+d"(r.d), "+S"(r.s), "+D"(r.i));
-    }
-    return r;
-}
+#define TOOL_VERSION 8
 
 /* Output for commands; the installer window and the helper never print. */
 static void open_output(void)
@@ -439,13 +391,15 @@ static int mouse_startup(int install)
 }
 
 /* Dialog-facing mechanics and result contract: r86-tool.h. */
-static const char install_dir[] = "C:\\R86";
-static const char install_exe[] = "C:\\R86\\R86-TOOL.EXE";
-static const char autorun_command[] = "\"C:\\R86\\R86-TOOL.EXE\" autorun";
+static const char legacy_exe[] = "C:\\R86\\R86-TOOL.EXE";
+static char install_dir[MAX_PATH] = "C:\\R86";
+static char install_exe[MAX_PATH] = "C:\\R86\\R86-TOOL.EXE";
+static char autorun_command[MAX_PATH + 16] = "\"C:\\R86\\R86-TOOL.EXE\" autorun";
 static const char run_key[] = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const char run_once_key[] = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
 static const char recommend_entry[] = "r86 Recommended Display";
 static const char vga_id[] = "PCI\\VEN_1234&DEV_1111";
+static const char netkvm_id[] = "PCI\\VEN_1AF4&DEV_1000";
 static const char vbemp_message[] =
     "Windows 2000/XP need the VBEMP display driver. Its license allows "
     "only unmodified, non-commercial, standalone distribution, so r86 "
@@ -484,6 +438,23 @@ static int image_path(char *path)
     return n && n < MAX_PATH;
 }
 
+/* A highest-available logon task must run from a protected location. */
+static int win7_paths(void)
+{
+    HMODULE shell = LoadLibraryA("shell32.dll");
+    __typeof__(&SHGetFolderPathA) folder;
+    char program_files[MAX_PATH];
+    int ok;
+    if (!shell) return 0;
+    folder = (void *)GetProcAddress(shell, "SHGetFolderPathA");
+    ok = folder && SUCCEEDED(folder(NULL, CSIDL_PROGRAM_FILES, NULL, SHGFP_TYPE_CURRENT, program_files))
+         && join_path(install_dir, program_files, "r86")
+         && join_path(install_exe, install_dir, "R86-TOOL.EXE");
+    FreeLibrary(shell);
+    if (ok) wsprintfA(autorun_command, "\"%s\" autorun", install_exe);
+    return ok;
+}
+
 static void parent_dir(char *path)
 {
     int n = lstrlenA(path);
@@ -506,6 +477,21 @@ static int regular_file(const char *path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static int has_run_entry(void)
+{
+    HKEY key;
+    int found;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, run_key, 0, KEY_QUERY_VALUE, &key)) return 0;
+    found = RegQueryValueExA(key, "r86 Tool", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return found;
+}
+
+static int helper_installed(void)
+{
+    return regular_file(install_exe) || (win7 && regular_file(legacy_exe) && has_run_entry());
+}
+
 static DWORD startup_entry(HKEY hive, const char *path, const char *name, const char *command)
 {
     HKEY key;
@@ -521,6 +507,34 @@ static DWORD startup_entry(HKEY hive, const char *path, const char *name, const 
                    : RegDeleteValueA(key, name);
     RegCloseKey(key);
     return !command && code == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : code;
+}
+
+static DWORD register_logon(int on)
+{
+    if (win7) {
+        DWORD code = win7_logon(on ? LOGON_ENABLE : LOGON_DISABLE, install_exe);
+        if (code) return code;
+        /* Replace the old Run command with the per-user drive mapper. */
+        char command[MAX_PATH + 16];
+        wsprintfA(command, "\"%s\\R86MAP.EXE\"", install_dir);
+        return startup_entry(HKEY_LOCAL_MACHINE, run_key, "r86 Tool", on ? command : NULL);
+    }
+    return startup_entry(HKEY_LOCAL_MACHINE, run_key, "r86 Tool", on ? autorun_command : NULL);
+}
+
+/* A mapper still waiting for the network holds its executable open. */
+static DWORD stop_mapper(void)
+{
+    DWORD start = GetTickCount();
+    HANDLE event;
+    while ((event = OpenEventA(EVENT_MODIFY_STATE, FALSE, R86_MAP_STOP)) != NULL) {
+        SetEvent(event);
+        CloseHandle(event);
+        if (GetTickCount() - start >= 30000) return ERROR_TIMEOUT;
+        Sleep(50);
+    }
+    DWORD code = GetLastError();
+    return code == ERROR_FILE_NOT_FOUND ? 0 : code;
 }
 
 DWORD r86_stop_helper(struct tool_result *r)
@@ -549,7 +563,7 @@ DWORD r86_stop_helper(struct tool_result *r)
     CloseHandle(mapping);
     if (!process) return failure(r, "Open helper process", code);
     stop_mouse();
-    wait = WaitForSingleObject(process, 5000);
+    wait = WaitForSingleObject(process, win7 ? 30000 : 5000);
     code = wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
     CloseHandle(process);
     if (wait != WAIT_OBJECT_0)
@@ -577,26 +591,31 @@ DWORD r86_start_helper(struct tool_result *r)
  * the utility does not register or start the logon helper. */
 static DWORD install_files(struct tool_result *r)
 {
-    const char *names[] = {"R86-TOOL.EXE", "README.TXT", "LICENSE.TXT"};
+    const char *names[] = {"R86-TOOL.EXE", "README.TXT", "LICENSE.TXT", "R86MAP.EXE"};
+    unsigned count = win7 ? 4 : 3;
     char image[MAX_PATH], dir[MAX_PATH], source[MAX_PATH], dest[MAX_PATH];
     DWORD code;
     unsigned i;
     if (!image_path(image)) return failure(r, "Get running image path", ERROR_FILENAME_EXCED_RANGE);
     lstrcpyA(dir, image);
     parent_dir(dir);
-    for (i = 1; i < 3; i++) {
+    for (i = 1; i < count; i++) {
         if (!join_path(source, dir, names[i]) || !regular_file(source))
-            return result(r, ERROR_FILE_NOT_FOUND, "Keep README.TXT and LICENSE.TXT beside R86-TOOL.EXE");
+            return result(r, ERROR_FILE_NOT_FOUND, "Keep the original R86TOOL files together");
     }
+    if (win7 && (code = stop_mapper())) return failure(r, "Stop shared drive mapper", code);
     code = r86_stop_helper(r);
     if (code) return code;
     if (!CreateDirectoryA(install_dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
-        return failure(r, "Create C:\\R86", GetLastError());
+        return failure(r, "Create helper directory", GetLastError());
+    if (win7 && (GetFileAttributesA(install_dir) & FILE_ATTRIBUTE_REPARSE_POINT))
+        return result(r, ERROR_ACCESS_DENIED, "The helper directory must not be a link.");
     if (!installed_image()) {
-        for (i = 0; i < 3; i++) {
+        for (i = 0; i < count; i++) {
             if (!i) lstrcpyA(source, image);
             else join_path(source, dir, names[i]);
-            join_path(dest, install_dir, names[i]);
+            if (!join_path(dest, install_dir, names[i]))
+                return failure(r, "Installed file path", ERROR_FILENAME_EXCED_RANGE);
             if (regular_file(dest)) SetFileAttributesA(dest, FILE_ATTRIBUTE_NORMAL);
             if (!CopyFileA(source, dest, FALSE)) return failure(r, "Copy installed helper files", GetLastError());
             if (!SetFileAttributesA(dest, FILE_ATTRIBUTE_NORMAL))
@@ -610,13 +629,13 @@ DWORD r86_install(struct tool_result *r)
 {
     DWORD code = install_files(r);
     if (code) return code;
-    code = startup_entry(HKEY_LOCAL_MACHINE, run_key, "r86 Tool", autorun_command);
+    code = register_logon(1);
     if (code) return failure(r, "Register all-user logon helper (administrator required on NT)", code);
     code = startup_entry(HKEY_CURRENT_USER, run_key, "r86 Mouse", NULL);
     if (code) return failure(r, "Remove old per-user helper entry", code);
     code = r86_start_helper(r);
     if (code) return code;
-    return result(r, 0, "Installed in C:\\R86; helper started and registered for every user's logon");
+    return result(r, 0, "Helper started and registered for every user's logon");
 }
 
 static int mode_offered(DWORD width, DWORD height, DWORD bits)
@@ -634,7 +653,7 @@ static int mode_offered(DWORD width, DWORD height, DWORD bits)
 
 static DWORD recommend_after_logon(DWORD width, DWORD height, struct tool_result *r)
 {
-    char command[128];
+    char command[MAX_PATH + 48];
     DWORD code;
     /* The choice must remain available after the tools disc is ejected.
      * Driver-only installs copy the utility without enabling the helper. */
@@ -739,21 +758,24 @@ static DWORD delete_after_reboot(const char *path)
 
 DWORD r86_uninstall(struct tool_result *r)
 {
-    const char *names[] = {"README.TXT", "LICENSE.TXT", "R86-TOOL.EXE"};
+    const char *names[] = {"README.TXT", "LICENSE.TXT", "R86-TOOL.EXE", "R86MAP.EXE"};
+    unsigned count = win7 ? 4 : 3;
     char path[MAX_PATH];
     DWORD code;
     unsigned i;
     int reboot = 0;
+    if (win7 && (code = stop_mapper())) return failure(r, "Stop shared drive mapper", code);
     code = r86_stop_helper(r);
     if (code) return code;
-    code = startup_entry(HKEY_LOCAL_MACHINE, run_key, "r86 Tool", NULL);
+    code = register_logon(0);
     if (code) return failure(r, "Remove all-user logon entry", code);
     code = startup_entry(HKEY_CURRENT_USER, run_key, "r86 Mouse", NULL);
     if (code) return failure(r, "Remove old per-user helper entry", code);
     code = startup_entry(HKEY_CURRENT_USER, run_once_key, recommend_entry, NULL);
     if (code) return failure(r, "Remove pending resolution choice", code);
-    for (i = 0; i < 3; i++) {
-        join_path(path, install_dir, names[i]);
+    for (i = 0; i < count; i++) {
+        if (!join_path(path, install_dir, names[i]))
+            return failure(r, "Installed file path", ERROR_FILENAME_EXCED_RANGE);
         if (!regular_file(path)) continue;
         SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
         if (!DeleteFileA(path)) {
@@ -874,7 +896,8 @@ static HMODULE load_setup(struct tool_result *r)
     return setup;
 }
 
-static DWORD find_vga(HWND parent, HDEVINFO *devices, SP_DEVINFO_DATA *device, char *hardware_id)
+static DWORD find_pci(HWND parent, const char *id, HDEVINFO *devices,
+                      SP_DEVINFO_DATA *device, char *hardware_id)
 {
     char ids[1024];
     DWORD index, i;
@@ -888,8 +911,8 @@ static DWORD find_vga(HWND parent, HDEVINFO *devices, SP_DEVINFO_DATA *device, c
                                                 NULL, (BYTE *)ids, sizeof ids - 1, NULL)) continue;
         for (i = 0; i < sizeof ids - 1 && ids[i]; i += lstrlenA(ids + i) + 1) {
             unsigned j;
-            for (j = 0; vga_id[j] && ids[i+j] == vga_id[j]; j++);
-            if (!vga_id[j] && (!ids[i+j] || ids[i+j] == '&')) {
+            for (j = 0; id[j] && ids[i+j] == id[j]; j++);
+            if (!id[j] && (!ids[i+j] || ids[i+j] == '&')) {
                 if (hardware_id) lstrcpyA(hardware_id, ids + i);
                 return 0;
             }
@@ -909,7 +932,7 @@ static DWORD display_9x(HWND parent, const char *inf, struct tool_result *r)
     DWORD index, length, code;
     const char *operation = "Find PCI VGA (check Device Manager's PCI bus detection)";
     if (!setup) return r->code;
-    code = find_vga(parent, &devices, &device, NULL);
+    code = find_pci(parent, vga_id, &devices, &device, NULL);
     if (code) goto done;
     memset(&params, 0, sizeof params);
     params.cbSize = sizeof params;
@@ -979,7 +1002,7 @@ DWORD r86_install_display(HWND parent, const char *directory, struct tool_result
         if (mode.dmBitsPerPel < 16) mode.dmBitsPerPel = 16;
         mode.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
         if (!setup) return r->code;
-        code = find_vga(parent, &devices, &device, hardware_id);
+        code = find_pci(parent, vga_id, &devices, &device, hardware_id);
         if (devices != INVALID_HANDLE_VALUE) p_SetupDiDestroyDeviceInfoList(devices);
         FreeLibrary(setup);
         if (code) return failure(r, "Find r86 PCI VGA", code);
@@ -1007,10 +1030,60 @@ DWORD r86_install_display(HWND parent, const char *directory, struct tool_result
     }
 }
 
+/* Only offer the driver for a present VirtIO NIC. Windows ranks matching drivers. */
+static DWORD netkvm_source(HWND parent, char *inf, int *configured, struct tool_result *r)
+{
+    char dir[MAX_PATH], path[MAX_PATH], service[256];
+    SP_DEVINFO_DATA device;
+    HDEVINFO devices;
+    HMODULE setup = load_setup(r);
+    DWORD code, n;
+    if (!setup) return r->code;
+    code = find_pci(parent, netkvm_id, &devices, &device, NULL);
+    *configured = !code && p_SetupDiGetDeviceRegistryPropertyA(devices, &device, SPDRP_SERVICE,
+                         NULL, (BYTE *)service, sizeof service, NULL) && service[0];
+    if (devices != INVALID_HANDLE_VALUE) p_SetupDiDestroyDeviceInfoList(devices);
+    FreeLibrary(setup);
+    if (code == ERROR_NO_SUCH_DEVINST)
+        return result(r, code, "No VirtIO network adapter found. Enable networking in the Windows 7 VM settings.");
+    if (code) return failure(r, "Find VirtIO network adapter", code);
+    if (!image_path(dir)) return failure(r, "Get installer path", ERROR_FILENAME_EXCED_RANGE);
+    parent_dir(dir);
+    if (!join_path(path, dir, "..\\NETKVM\\W7\\X86\\netkvm.inf"))
+        return failure(r, "NetKVM driver path", ERROR_FILENAME_EXCED_RANGE);
+    n = GetFullPathNameA(path, MAX_PATH, inf, NULL);
+    if (!n || n >= MAX_PATH || !regular_file(inf))
+        return result(r, ERROR_FILE_NOT_FOUND, "Run the installer from the r86 tools CD containing NetKVM for Windows 7.");
+    if (!inf_value(inf, "Version", "Class", "Net") ||
+        !inf_value(inf, "Version", "CatalogFile", "netkvm.cat") ||
+        !inf_value(inf, "kvmnet6.Service", "ServiceBinary", "%12%\\netkvm.sys"))
+        return result(r, ERROR_INVALID_DATA, "The INF is not the expected NetKVM driver.");
+    return 0;
+}
+
+static void install_netkvm(HWND parent, const char *inf, struct tool_result *r)
+{
+    BOOL (WINAPI *install)(HWND, LPCSTR, DWORD, PBOOL);
+    BOOL reboot = FALSE;
+    DWORD code;
+    HMODULE library = LoadLibraryA("newdev.dll");
+    if (!library) {
+        failure(r, "Load newdev.dll", GetLastError());
+        return;
+    }
+    install = (void *)GetProcAddress(library, "DiInstallDriverA");
+    /* Leave signature approval and driver ranking to Windows. */
+    if (!install) code = ERROR_PROC_NOT_FOUND;
+    else code = install(parent, inf, 0, &reboot) ? 0 : GetLastError();
+    FreeLibrary(library);
+    if (code) failure(r, "Install NetKVM", code);
+    else result(r, reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : 0, "NetKVM driver package installed");
+}
+
 /* Windows: plain controls on fixed windows; the mechanics above do the work
  * and supply the text. A process shows one of them in `window`: the installer
  * (the tools CD copy) or settings (the installed copy and its helper). */
-enum { ID_INTRO = 100, ID_HELPER, ID_DISPLAY, ID_VBEMP, ID_CHOOSE, ID_STATUS, ID_UNINSTALL, ID_REFRESH };
+enum { ID_INTRO = 100, ID_HELPER, ID_DISPLAY, ID_VBEMP, ID_CHOOSE, ID_STATUS, ID_UNINSTALL, ID_REFRESH, ID_NETKVM };
 
 static HWND window;
 static HICON icon;
@@ -1093,10 +1166,10 @@ static void dispatch(MSG *message)
 
 static const char *install_word(void)
 {
-    return regular_file(install_exe) ? "Update" : "Install";
+    return helper_installed() ? "Update" : "Install";
 }
 
-/* Install becomes Update, and Uninstall is offered, once C:\R86 has a copy. */
+/* Upgrade legacy helpers in place on older Windows. Win7 moves to Program Files. */
 static void show_installed(void)
 {
     SetDlgItemTextA(window, IDOK, install_word());
@@ -1130,19 +1203,32 @@ static const char *windows_name(void)
         return v.dwMinorVersion >= 90 ? "Windows Me" : v.dwMinorVersion >= 10 ? "Windows 98" : "Windows 95";
     if (v.dwMajorVersion == 5 && v.dwMinorVersion <= 1)
         return v.dwMinorVersion ? "Windows XP" : "Windows 2000";
+    if (v.dwMajorVersion == 6 && v.dwMinorVersion == 1) return "Windows 7";
     wsprintfA(name, "Windows NT %lu.%lu", v.dwMajorVersion, v.dwMinorVersion);
     return name;
 }
 
 /* Finds the driver again (CD drives or the chosen folder) and shows the result.
  * On 2000/XP without VBEMP the status explains why r86 does not include it. */
-static void show_display(void)
+static void show_driver(void)
 {
     struct tool_result r;
-    char inf[MAX_PATH], text[MAX_PATH + 16];
-    HWND box = GetDlgItem(window, ID_DISPLAY);
-    int found;
+    char inf[MAX_PATH], text[640];
+    HWND box = GetDlgItem(window, ID_NETKVM);
+    int found, configured = 0;
 
+    if (box) {
+        found = !netkvm_source(window, inf, &configured, &r);
+        EnableWindow(box, found);
+        SendMessageA(box, BM_SETCHECK, found ? BST_CHECKED : BST_UNCHECKED, 0);
+        wsprintfA(text, "%s%s", !regular_file(install_exe) && helper_installed()
+                  ? "If the old mouse helper cannot click, press Enter to update.\r\n\r\n" : "",
+                  !found ? r.message : configured ? "The VirtIO network adapter already has a driver."
+                  : "Windows may ask you to approve the Red Hat network driver.");
+        SetDlgItemTextA(window, ID_STATUS, text);
+        return;
+    }
+    box = GetDlgItem(window, ID_DISPLAY);
     if (!display_kind) {
         EnableWindow(box, FALSE);
         return;
@@ -1192,7 +1278,7 @@ static void choose_vbemp(void)
         }
     }
     FreeLibrary(shell);
-    show_display();
+    show_driver();
 }
 
 static void restart_windows(void)
@@ -1242,6 +1328,88 @@ static void report(char *text, const char *label, const struct tool_result *r, i
     *restart |= r->code == ERROR_SUCCESS_REBOOT_REQUIRED;
 }
 
+/* Keep the CD window responsive while Windows stages the driver and
+ * waits for its own publisher confirmation dialog. */
+enum { SETUP_HELPER = 1, SETUP_NETKVM = 2, SETUP_REMOVE = 4 };
+static HANDLE setup_process;
+static int removing;
+
+static DWORD win7_setup(DWORD request)
+{
+    struct tool_result r;
+    char inf[MAX_PATH];
+    int configured, fresh = !helper_installed();
+    DWORD reboot = 0;
+    if (!win7 || !win7_admin() || !r86_present()) return ERROR_ACCESS_DENIED;
+    if (request == SETUP_REMOVE)
+        r86_uninstall(&r);
+    else if (request && request <= (SETUP_HELPER | SETUP_NETKVM)) {
+        if (request & SETUP_HELPER) {
+            if (r86_install(&r)) goto done;
+            install_recommendation(fresh, 0, &r);
+            if (r.code && r.code != ERROR_SUCCESS_REBOOT_REQUIRED) goto done;
+            reboot = r.code;
+        }
+        if ((request & SETUP_NETKVM) && !netkvm_source(NULL, inf, &configured, &r))
+            install_netkvm(NULL, inf, &r);
+    } else return ERROR_INVALID_PARAMETER;
+done:
+    if (r.code && r.code != ERROR_SUCCESS_REBOOT_REQUIRED)
+        MessageBoxA(NULL, r.message, "r86 tools", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    return r.code ? r.code : reboot;
+}
+
+static void launch_setup(int install)
+{
+    STARTUPINFOA startup = {0};
+    PROCESS_INFORMATION process;
+    char path[MAX_PATH], args[MAX_PATH + 16];
+    DWORD request = install ? (checked(ID_HELPER) ? SETUP_HELPER : 0) |
+                              (checked(ID_NETKVM) ? SETUP_NETKVM : 0) : SETUP_REMOVE;
+    if (!request) {
+        SetDlgItemTextA(window, ID_STATUS, "Nothing is selected.");
+        return;
+    }
+    if (!image_path(path)) {
+        SetDlgItemTextA(window, ID_STATUS, "Could not locate the installer.");
+        return;
+    }
+    wsprintfA(args, "\"%s\" setup %lu", path, request);
+    startup.cb = sizeof startup;
+    if (CreateProcessA(path, args, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process)) {
+        CloseHandle(process.hThread);
+        removing = !install;
+        setup_process = process.hProcess;
+        SetDlgItemTextA(window, ID_STATUS, removing ? "Removing the helper..." :
+                        request & SETUP_NETKVM ? "Installing r86 tools. Check for a Windows driver prompt."
+                                               : "Installing the helper...");
+        EnableWindow(window, FALSE);
+        SetTimer(window, 1, 250, NULL);
+    } else {
+        SetDlgItemTextA(window, ID_STATUS, "Could not start setup.");
+    }
+}
+
+static void finish_setup(void)
+{
+    DWORD code;
+    if (!setup_process || WaitForSingleObject(setup_process, 0) == WAIT_TIMEOUT) return;
+    KillTimer(window, 1);
+    if (!GetExitCodeProcess(setup_process, &code)) code = ERROR_GEN_FAILURE;
+    CloseHandle(setup_process);
+    setup_process = NULL;
+    EnableWindow(window, TRUE);
+    SetForegroundWindow(window);
+    show_installed();
+    show_driver();
+    if (code && code != ERROR_SUCCESS_REBOOT_REQUIRED)
+        SetDlgItemTextA(window, ID_STATUS, "Setup did not complete. Check the error and try again.");
+    else if (!removing)
+        install_finished();
+    else
+        SetDlgItemTextA(window, ID_STATUS, "Helper removed. Device drivers stay installed.");
+}
+
 static void run(int install)
 {
     static const int buttons[] = {IDOK, ID_UNINSTALL, IDCANCEL, ID_CHOOSE};
@@ -1252,6 +1420,10 @@ static void run(int install)
     int fresh = !regular_file(install_exe);
     unsigned i;
 
+    if (win7) {
+        if (!setup_process) launch_setup(install);
+        return;
+    }
     text[0] = 0;
     for (i = 0; i < 4; i++)
         EnableWindow(GetDlgItem(window, buttons[i]), FALSE);
@@ -1261,7 +1433,7 @@ static void run(int install)
     if (!install) {
         r86_uninstall(&r);
         report(text, "Helper", &r, &restart);
-        lstrcatA(text, "\r\n\r\nThe display driver stays installed; Device Manager can change it.");
+        lstrcatA(text, "\r\n\r\nDevice drivers stay installed. Use Device Manager to change them.");
     } else {
         if (checked(ID_HELPER)) {
             selected = 1;
@@ -1299,12 +1471,13 @@ static void run(int install)
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 {
     switch (message) {
+    case WM_TIMER: finish_setup(); return 0;
     case WM_COMMAND:
         switch (LOWORD(w)) {
         case IDOK: run(1); return 0;
         case ID_UNINSTALL: run(0); return 0;
         case ID_CHOOSE: choose_vbemp(); return 0;
-        case ID_REFRESH: show_display(); return 0;
+        case ID_REFRESH: show_driver(); return 0;
         case IDCANCEL: DestroyWindow(hwnd); return 0;
         }
         break;
@@ -1344,13 +1517,18 @@ static int installer(void)
                              rect.right, rect.bottom, NULL, NULL, GetModuleHandleA(NULL), NULL);
     if (!window)
         return 1;
-    wsprintfA(text, "Install the r86 tools for %s:", windows_name());
+    wsprintfA(text, "Install the r86 tools for %s%s:", windows_name(),
+              win7 ? " (administrator)" : "");
     control(0, "STATIC", text, SS_LEFT, ID_INTRO, 12, 10, 416, 16);
     control(0, "BUTTON", helper, BS_AUTOCHECKBOX | WS_TABSTOP, ID_HELPER, 12, 30, 416, 18);
-    control(0, "BUTTON", display_kind == 1 ? "Display driver: VMDisp9x, for more resolutions and colours"
-                       : display_kind == 2 ? "Display driver: VBEMP, used in 16-bit colour"
-                                           : "Display driver: install it by hand on this Windows version",
-            BS_AUTOCHECKBOX | WS_TABSTOP, ID_DISPLAY, 12, 50, 416, 18);
+    if (win7)
+        control(0, "BUTTON", "VirtIO network driver (Red Hat NetKVM)",
+                BS_AUTOCHECKBOX | WS_TABSTOP, ID_NETKVM, 12, 50, 416, 18);
+    else
+        control(0, "BUTTON", display_kind == 1 ? "Display driver: VMDisp9x, for more resolutions and colours"
+                           : display_kind == 2 ? "Display driver: VBEMP, used in 16-bit colour"
+                                               : "Display driver: install it by hand on this Windows version",
+                BS_AUTOCHECKBOX | WS_TABSTOP, ID_DISPLAY, 12, 50, 416, 18);
     y = 76;
     if (display_kind == 2) {
         control(0, "STATIC", "", SS_LEFT | SS_PATHELLIPSIS, ID_VBEMP, 30, 78, 296, 16);
@@ -1366,12 +1544,13 @@ static int installer(void)
     SetDlgItemTextA(window, ID_STATUS, text);
     SendDlgItemMessageA(window, ID_HELPER, BM_SETCHECK, BST_CHECKED, 0);
     show_installed();
-    show_display();
+    show_driver();
     if (!r86_present()) {
         SetDlgItemTextA(window, ID_STATUS, "This is not an r86 virtual machine. The r86 tools work only inside r86.");
         EnableWindow(GetDlgItem(window, IDOK), FALSE);
     }
     ShowWindow(window, SW_SHOWNORMAL);
+    SetForegroundWindow(window);
     SetFocus(GetDlgItem(window, IsWindowEnabled(GetDlgItem(window, IDOK)) ? IDOK : IDCANCEL));
     while (GetMessageA(&message, NULL, 0, 0) > 0)
         dispatch(&message);
@@ -1464,20 +1643,13 @@ static void apply_mode(void)
 
 static int logon_entry(void)
 {
-    HKEY key;
-    int found = 0;
-
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, run_key, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-        found = RegQueryValueExA(key, "r86 Tool", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
-        RegCloseKey(key);
-    }
-    return found;
+    return win7 ? !win7_logon(LOGON_QUERY, install_exe) : has_run_entry();
 }
 
 static void set_logon(void)
 {
     int on = checked(ID_LOGON);
-    DWORD code = startup_entry(HKEY_LOCAL_MACHINE, run_key, "r86 Tool", on ? autorun_command : NULL);
+    DWORD code = register_logon(on);
     struct tool_result r;
 
     if (code) {
@@ -1485,7 +1657,7 @@ static void set_logon(void)
         SendDlgItemMessageA(window, ID_LOGON, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
         SetDlgItemTextA(window, ID_STATUS, r.message);
     } else
-        SetDlgItemTextA(window, ID_STATUS, on ? "r86 tools start at every user's logon."
+        SetDlgItemTextA(window, ID_STATUS, on ? "r86 tools start at logon."
                                               : "r86 tools no longer start at logon.");
 }
 
@@ -1677,7 +1849,8 @@ static void open_settings(void)
     SendDlgItemMessageA(window, ID_POINTER, BM_SETCHECK, helper_running && pointer_on ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(GetDlgItem(window, ID_POINTER), helper_running);
     SendDlgItemMessageA(window, ID_LOGON, BM_SETCHECK, logon_entry() ? BST_CHECKED : BST_UNCHECKED, 0);
-    wsprintfA(text, "r86-tool %u on %s.", TOOL_VERSION, windows_name());
+    wsprintfA(text, "r86-tool %u on %s%s.", TOOL_VERSION, windows_name(),
+              win7 && win7_admin() ? " (administrator)" : "");
     SetDlgItemTextA(window, ID_STATUS, text);
     ShowWindow(window, SW_SHOWNORMAL);
     SetForegroundWindow(window);
@@ -1871,101 +2044,6 @@ static DWORD WINAPI poll_pointer(LPVOID unused)
     return 0;
 }
 
-/* The host advertises an open share, but the guest may still be starting
- * TCP/IP or may lack the Windows networking client. Keep logon and the mouse
- * independent of the redirector. No persistent mapping or saved password. */
-static DWORD WINAPI map_share(void *unused)
-{
-    HMODULE mpr, ws;
-    __typeof__(&WNetGetConnectionA) get_mapping;
-    __typeof__(&WNetAddConnection2A) add_mapping;
-    __typeof__(&WSAStartup) start;
-    __typeof__(&WSACleanup) cleanup;
-    __typeof__(&socket) open_socket;
-    __typeof__(&connect) probe;
-    __typeof__(&closesocket) close_socket;
-    WSADATA data;
-    struct sockaddr_in addr = {0};
-    NETRESOURCEA nr = {0};
-    char remote[MAX_PATH];
-    unsigned attempts = 0;
-
-    (void)unused;
-    /* Sharing can also be enabled from a running VM's settings. */
-    while (!(magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
-        Sleep(10000);
-    mpr = LoadLibraryA("mpr.dll");
-    if (!mpr)
-        return 0;
-    get_mapping = (void *)GetProcAddress(mpr, "WNetGetConnectionA");
-    add_mapping = (void *)GetProcAddress(mpr, "WNetAddConnection2A");
-    ws = LoadLibraryA("wsock32.dll");
-    if (!get_mapping || !add_mapping || !ws)
-        goto done;
-    start = (void *)GetProcAddress(ws, "WSAStartup");
-    cleanup = (void *)GetProcAddress(ws, "WSACleanup");
-    open_socket = (void *)GetProcAddress(ws, "socket");
-    probe = (void *)GetProcAddress(ws, "connect");
-    close_socket = (void *)GetProcAddress(ws, "closesocket");
-    if (!start || !cleanup || !open_socket || !probe || !close_socket)
-        goto done;
-
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = 0x0402000a; /* 10.0.2.4, network order on x86 */
-    addr.sin_port = 139 << 8;
-    nr.dwType = RESOURCETYPE_DISK;
-    nr.lpLocalName = "Z:";
-    nr.lpRemoteName = "\\\\10.0.2.4\\Share";
-    /* TCP/IP, DHCP and the Windows redirector become ready independently.
-     * Back off after logon, but keep trying on slow boots. */
-    for (;;) {
-        DWORD size = sizeof(remote), code;
-        SOCKET s;
-        int connected = 0;
-        if (attempts)
-            Sleep(attempts < 30 ? 2000 : 15000);
-        if (attempts < 30)
-            ++attempts;
-        if (!(magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
-            continue;
-        remote[0] = 0;
-        code = get_mapping(nr.lpLocalName, remote, &size);
-        if (code == ERROR_CONNECTION_UNAVAIL && !remote[0])
-            continue;
-        if (code == NO_ERROR || code == ERROR_CONNECTION_UNAVAIL) {
-            /* Accessing our disconnected drive lets Windows reconnect it.
-             * Never replace another mapping or store credentials. */
-            if (lstrcmpiA(remote, nr.lpRemoteName) ||
-                GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES)
-                break;
-            continue;
-        }
-        if (code == ERROR_MORE_DATA)
-            break;
-        if (code != ERROR_NOT_CONNECTED)
-            continue;
-        if (GetLogicalDrives() & (1UL << 25))
-            break;
-        if (start(MAKEWORD(1, 1), &data))
-            continue;
-        s = open_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s != INVALID_SOCKET) {
-            connected = !probe(s, (const struct sockaddr *)&addr, sizeof(addr));
-            close_socket(s);
-        }
-        if (connected && !(GetLogicalDrives() & (1UL << 25)) &&
-            (magic_call(MAGIC_VERSION, 0, 0, 0).b & MAGIC_CAP_SHARE))
-            code = add_mapping(&nr, "", "", 0);
-        cleanup();
-        if (code == NO_ERROR)
-            break;
-    }
-done:
-    if (ws) FreeLibrary(ws);
-    FreeLibrary(mpr);
-    return 0;
-}
-
 /* The pointer helper: "mouse" runs it hidden; "autorun" adds the icon; the
  * installed copy started by hand also opens settings. One per session. */
 static int helper(int with_icon, int show_settings)
@@ -2024,8 +2102,10 @@ static int helper(int with_icon, int show_settings)
         window_class(custom_class, custom_proc);
         if (with_icon) {
             make_tray();
-            thread = CreateThread(NULL, 0, map_share, NULL, 0, &id);
-            if (thread) CloseHandle(thread);
+            if (!win7) {
+                thread = CreateThread(NULL, 0, map_share, stop, 0, &id);
+                if (thread) CloseHandle(thread);
+            }
         }
         if (show_settings)
             open_settings();
@@ -2084,9 +2164,13 @@ void start(void)
             s++;
     }
     nt = !(GetVersion() & 0x80000000);
+    win7 = nt && LOWORD(GetVersion()) == MAKEWORD(6, 1);
+    if (win7 && !win7_paths()) ExitProcess(ERROR_PATH_NOT_FOUND);
     s = next_word(s, command, sizeof command);
     if (!*command)
         status = !installed_image() ? installer() : settings_in_helper() ? 0 : helper(1, 1);
+    else if (!lstrcmpiA(command, "setup"))
+        status = (s = number(s, &width)) && !*spaces(s) ? win7_setup(width) : ERROR_INVALID_PARAMETER;
     else if (!lstrcmpiA(command, "autorun"))
         status = *spaces(s) ? usage() : helper(1, 0);
     else if (!lstrcmpiA(command, "recommend")) {
@@ -2098,7 +2182,7 @@ void start(void)
         if (*spaces(s)) status = usage();
         else {
             int installing = !lstrcmpiA(command, "install");
-            int fresh = !regular_file(install_exe);
+            int fresh = !helper_installed();
             status = installing ? r86_install(&operation) : r86_uninstall(&operation);
             say("%s (result %lu)\r\n", operation.message, operation.code);
             if (installing && (!status || status == ERROR_SUCCESS_REBOOT_REQUIRED)) {

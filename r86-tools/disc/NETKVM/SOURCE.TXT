@@ -1,0 +1,15 @@
+Red Hat NetKVM for Windows 7 (32-bit)
+======================================
+
+Enable networking in the Windows 7 VM settings. Run R86TOOL\R86-TOOL.EXE
+from this CD and select the VirtIO network driver. Approve the Windows
+prompt for Red Hat, Inc. To install manually, point Device Manager at
+NETKVM\W7\X86\netkvm.inf.
+
+Driver version 61.77.104.17200 (2019-06-07)
+Original files from Drivers/NetKVM/w7/x86/ on UTM Guest Tools 0.1.276
+https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/utm-guest-tools-0.1.276.iso
+ISO SHA256 3acf5b779f8bffd2e6e783bb6c7a33eca359b9eb264c8480412192d2184c817f
+
+LICENSE.TXT is the original virtio-win_license.txt from that disc.
+File hashes are recorded in r86-tools/netkvm.sha256 in the r86 repository.

@@ -2,14 +2,14 @@
 
 r86's own code is under the [Apache License 2.0](LICENSE). The components
 below retain their own licences. This file collects notices for adapted
-code, vendored source, firmware and the display-driver package; it does
+code, vendored source, firmware and guest driver packages. It does
 not replace their original source headers. The licences of the Rust
 crates r86 may link are written at packaging time by
 [script/crate_licenses.py](script/crate_licenses.py).
 
 The separate FreeDOS kit carries its package notices and corresponding
 source archives inside `dos.zip`; see [Guest software](#guest-software).
-The public tools ISO carries the VMDisp9x licence inside `VMDISP9X/`.
+The public tools ISO carries the driver licences in `VMDISP9X/` and `NETKVM/`.
 [ports/licenses.sh](ports/licenses.sh) installs r86's licence, this file,
 the crates' licences (`crates.txt`) and SeaBIOS's build configs into the
 `licenses` directory of every app, archive and web build the scripts make.
@@ -874,8 +874,12 @@ runtime notices are collected in `base/FREEDOS/DOC/SHARE/`.
 Preserve those notices and sources with the kit. Their licence texts
 are retained there instead of being replaced by this aggregate file.
 
-The public `r86_tools.iso` contains r86-tool (Apache-2.0, `R86TOOL/LICENSE.TXT`)
-and VMDisp9x (MIT, `VMDISP9X/LICENSE.TXT`). VBEMP and Super PI are excluded
+The public `r86_tools.iso` contains r86-tool (Apache-2.0, `R86TOOL/LICENSE.TXT`),
+VMDisp9x (MIT, `VMDISP9X/LICENSE.TXT`) and the original Windows 7 x86 NetKVM
+driver (BSD-3-Clause, [`NETKVM/LICENSE.TXT`](r86-tools/disc/NETKVM/LICENSE.TXT)).
+[`NETKVM/SOURCE.TXT`](r86-tools/disc/NETKVM/SOURCE.TXT) identifies the source
+disc and [netkvm.sha256](r86-tools/netkvm.sha256) records the file hashes.
+VBEMP and Super PI are excluded
 from public distribution; their internal-only copies are described in
 [assets/README.md](assets/README.md). This file grants no rights to them.
 

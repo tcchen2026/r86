@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the public tools ISO and the internal full ISO in one run.
 
-Requires pycdlib and MinGW (i686-w64-mingw32-gcc). The public disc is
-r86-tools/disc/ plus R86TOOL/r86-tool.exe, compiled from r86-tools/r86-tool.c,
+Requires pycdlib and MinGW (i686 GCC and windres). The public disc is
+r86-tools/disc/ plus the installer and the Windows 7 drive mapper in R86TOOL,
 and R86TOOL/LICENSE.TXT (the repository LICENSE); see r86-tools/README.md.
 assets/r86_tools_full.json, local and not in Git, adds VBEMP and Super PI
 directories for r86_tools_full.iso (see assets/README.md), which must never
@@ -56,26 +56,40 @@ def tree(source, prefix=''):
             for path in sorted(source.rglob('*')) if path.is_file()}
 
 
-def r86_tool():
+def guest_exe(name, *sources):
     with tempfile.TemporaryDirectory() as scratch:
-        exe = Path(scratch) / 'r86-tool.exe'
-        subprocess.run(CC + ['-o', str(exe), str(TOOLS / 'r86-tool.c')] + LIBS, check=True)
+        exe = Path(scratch) / (name + '.exe')
+        resource = Path(scratch) / 'manifest.o'
+        subprocess.run(['i686-w64-mingw32-windres', '-J', 'rc', '-O', 'coff', '-o', str(resource)],
+                       input=f'1 24 "{name}.manifest"\n'.encode(), cwd=TOOLS, check=True)
+        subprocess.run(CC + ['-o', str(exe), *sources, 'share.c', str(resource)] + LIBS,
+                       cwd=TOOLS, check=True)
         return exe.read_bytes()
+
+
+def prepare_drivers(files):
+    """Check the original packages before changing the VMDisp9x disc copy."""
+    for manifest in ('vmdisp9x.sha256', 'netkvm.sha256'):
+        for line in (TOOLS / manifest).read_text().splitlines():
+            digest, path = line.split('  ', 1)
+            destination = path.removeprefix('disc/')
+            if destination not in files:
+                raise SystemExit(f'Missing driver file: {path}')
+            data = files[destination].read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise SystemExit(f'{path}: SHA256 does not match {manifest}')
+            files[destination] = data
+    for destination, patches in PATCHES.items():
+        data = files[destination]
+        for offset, original, replacement in patches:
+            if data[offset:offset + len(original)] != original:
+                raise SystemExit(f'{destination}: unexpected bytes at {offset:#x}')
+            data = data[:offset] + replacement + data[offset + len(original):]
+        files[destination] = data
 
 
 def build(files, image_name):
     """Writes assets/IMAGE_NAME.iso; `files` maps disc paths to a Path or bytes."""
-    originals = (TOOLS / 'vmdisp9x.sha256').read_text().splitlines()
-    for destination, patches in PATCHES.items():
-        data = files[destination].read_bytes()
-        # A matching displacement alone does not identify the branch target.
-        if f'{hashlib.sha256(data).hexdigest()}  disc/{destination}' not in originals:
-            raise SystemExit(f'{files[destination]}: unexpected VMDisp9x driver')
-        for offset, original, replacement in patches:
-            if data[offset:offset + len(original)] != original:
-                raise SystemExit(f'{files[destination]}: unexpected bytes at {offset:#x}')
-            data = data[:offset] + replacement + data[offset + len(original):]
-        files[destination] = data
     directories = {'/'.join(path.split('/')[:i])
                    for path in files for i in range(1, path.count('/') + 1)}
 
@@ -103,7 +117,9 @@ def build(files, image_name):
 
 def main():
     public = tree(TOOLS / 'disc')
-    public['R86TOOL/r86-tool.exe'] = r86_tool()
+    prepare_drivers(public)
+    public['R86TOOL/r86-tool.exe'] = guest_exe('r86-tool', 'r86-tool.c', 'win7.c')
+    public['R86TOOL/R86MAP.EXE'] = guest_exe('r86-map', '-DR86_MAP_EXE')
     public['R86TOOL/LICENSE.TXT'] = ROOT / 'LICENSE'
     manifest = ASSETS / 'r86_tools_full.json'
     full = dict(public, **{'README.TXT': ASSETS / 'r86_tools_full.txt'})

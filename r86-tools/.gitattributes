@@ -1,2 +1,5 @@
-# Disc files are copied byte for byte (CRLF text, vmdisp9x.sha256).
+# Disc files are copied byte for byte, including signed driver packages.
 disc/** -text
+# The catalog covers the original INF, including trailing spaces and CRLF.
+disc/NETKVM/W7/X86/netkvm.inf whitespace=-trailing-space,cr-at-eol
+disc/NETKVM/*.TXT whitespace=cr-at-eol

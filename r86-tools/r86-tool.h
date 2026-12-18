@@ -16,4 +16,11 @@ DWORD r86_stop_helper(struct tool_result *result);
  * the folder containing the original INF and driver files. parent owns any
  * Windows driver-copy/signature dialogs; it may be NULL for the CLI. */
 DWORD r86_install_display(HWND parent, const char *directory, struct tool_result *result);
+
+/* Windows 7 guest integration. The executable also runs on 95 and NT 4. */
+enum logon_action { LOGON_QUERY, LOGON_ENABLE, LOGON_DISABLE };
+DWORD win7_logon(enum logon_action action, const char *exe);
+int win7_admin(void);
+#define R86_MAP_STOP "r86-tool.share.stop"
+DWORD WINAPI map_share(void *stop);
 #endif
