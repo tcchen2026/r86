@@ -1834,8 +1834,7 @@ static void open_settings(void)
     control(0, "STATIC", "Screen:", SS_LEFT, ID_INTRO, 12, 14, 50, 16);
     control(0, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_RESOLUTION, 64, 10, 222, 160);
     control(0, "BUTTON", "Apply", BS_PUSHBUTTON | WS_TABSTOP, ID_APPLY, 292, 9, 76, 24);
-    control(0, "STATIC", "Includes the modes that the Display control panel hides.", SS_LEFT, ID_INTRO,
-            64, 38, 304, 16);
+    control(0, "STATIC", "Includes hidden display modes.", SS_LEFT, ID_INTRO, 64, 38, 304, 16);
     control(0, "BUTTON", helper_running ? "Mouse follows the host pointer (absolute mouse)"
                                         : "Mouse follows the host pointer (the helper is not running)",
             BS_AUTOCHECKBOX | WS_TABSTOP, ID_POINTER, 12, 62, 356, 18);
