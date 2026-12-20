@@ -12,8 +12,8 @@
 //! witnesses or call the shared probe to fill a translation with already-set
 //! A/D bits. Watched code never receives a native write token. Page-table RAM
 //! stores need no write barrier: architectural invalidation expires old mappings.
-//! Linear-framebuffer pointers remain local to the native invocation.
-//! Banked/planar VGA and other devices retain their ordinary callbacks.
+//! Device-owned page grants expire when the owner changes its mapping.
+//! Accesses without a direct page, including planar VGA, retain device effects.
 //!
 //! Failed probes, split pages and complex segments return before the scalar
 //! instruction. Shared semantics perform A/D updates, device effects and fault
@@ -62,15 +62,16 @@ pub struct View {
     pub load_segment: usize,
     pub mmx: usize,
     #[cfg(a64_jit)]
+    x87: usize,
+    #[cfg(a64_jit)]
     pub byte_io: usize,
     #[cfg(a64_jit)]
     pub last_step: u64,
-    // Native code reads this scalar array through an explicit pointer, never
-    // Cpu/FpuState offsets. Only the MMX helper mutates FPU state during a call.
-    mmx_registers: *const u64,
-    mmx_disabled: u32,
-    // One successful native refill, confined to this invocation. This also
-    // admits framebuffer pointers, which must never enter the CPU's RAM cache.
+    // Native moves access this array through an explicit pointer. Helpers
+    // own changes to TOP and the MMX mode flag.
+    mmx_registers: *mut u64,
+    fp_disabled: u32,
+    // One successful native refill, including invocation-only device pointers.
     refill_bias: u64,
     refill_tags: u64,
 }
@@ -180,11 +181,13 @@ impl View {
             load_segment: 0,
             mmx: 0,
             #[cfg(a64_jit)]
+            x87: super::runtime::execute_x87 as *const () as usize,
+            #[cfg(a64_jit)]
             byte_io: 0,
             #[cfg(a64_jit)]
             last_step: 0,
             mmx_registers: core::ptr::addr_of_mut!(cpu.fpu.mm).cast(),
-            mmx_disabled: cpu.cr0 & (crate::x86::cpu::CR0_EM | crate::x86::cpu::CR0_TS),
+            fp_disabled: cpu.cr0 & (crate::x86::cpu::CR0_EM | crate::x86::cpu::CR0_TS),
             refill_bias: 0,
             refill_tags: 0,
         };
@@ -322,9 +325,10 @@ pub fn load_segment(a: &mut Assembler, segment: crate::x86::cpu::SegmentReg, mis
 }
 
 /// CR0 cannot change inside an invocation. Preserve interpreter fault priority
-/// by leaving before any operand access when EM or TS requires an exception.
-pub fn mmx_available(a: &mut Assembler, miss: Label) {
-    view_load(a, Reg::new(5), offset_of!(View, mmx_disabled) as u32, 2);
+/// by leaving before operand access on EM or TS. The interpreter decides
+/// whether WAIT actually faults, since it requires both MP and TS.
+pub fn fp_available(a: &mut Assembler, miss: Label) {
+    view_load(a, Reg::new(5), offset_of!(View, fp_disabled) as u32, 2);
     a.cbz(Reg::new(5), false, true, miss);
 }
 
@@ -343,7 +347,20 @@ fn save_call(a: &mut Assembler) {
 
 /// All faultable operands have completed. The helper touches only FPU state;
 /// guest GPRs/time stay resident. No access-range proof crosses this call.
-pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg) {
+pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg, ready: bool) {
+    // After a successful MMX instruction TOP is zero and MMX is active.
+    // MOVD/MOVQ then need only the register write or the completed store.
+    if ready {
+        match opcode {
+            0x7e | 0x7f => return,
+            0x6e | 0x6f => {
+                view_load(a, Reg::new(5), offset_of!(View, mmx_registers) as u32, 3);
+                a.load_store(false, value, Reg::new(5), u32::from(reg) * 8, 3);
+                return;
+            }
+            _ => {}
+        }
+    }
     save_call(a);
     a.mov(Reg::new(2), value, true);
     a.mov_imm(
@@ -365,6 +382,32 @@ fn restore_call(a: &mut Assembler) {
     a.pair(true, AUXILIARY, PERMISSIONS, SP, 32, true);
     a.load_store(true, RETURN_TOP, SP, 48, 3);
     a.add_sub_imm(SP, SP, 64, true, false, false);
+}
+
+/// The helper sees only a scalar. Keep the qualified destination in the
+/// unused last slot of save_call's frame across the call.
+#[cfg(a64_jit)]
+pub(super) fn x87(a: &mut Assembler, kind: super::decode::X87Op, access: Access) {
+    let store = kind != super::decode::X87Op::LoadControl;
+    let operand = Reg::new(2);
+    save_call(a);
+    if store {
+        access.pointer(a, operand);
+        a.load_store(false, operand, SP, 56, 3);
+    } else {
+        access.access(a, operand, false);
+    }
+    a.mov_imm(Reg::new(1), kind as u64, false);
+    view_load(a, Reg::new(5), offset_of!(View, x87) as u32, 3);
+    a.mov(Reg::new(0), VIEW, true);
+    a.blr(Reg::new(5));
+    #[cfg(test)]
+    super::frame::poison_helper_return(a, store);
+    if store {
+        a.load_store(true, operand, SP, 56, 3);
+        a.load_store(false, Reg::new(0), operand, 0, access.log2_bytes);
+    }
+    restore_call(a);
 }
 
 /// IN AL,DX or OUT imm8,AL. The host sees explicit operands and the

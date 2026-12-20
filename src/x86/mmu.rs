@@ -467,9 +467,9 @@ fn translation_cache_target_is_ram<B: Bus>(bus: &B, phys: PhysAddr) -> bool {
 }
 
 /// Resolve a native data miss without executing an x86 instruction. Ordinary
-/// RAM can populate the shared cache; device reporters supply a
-/// transient native-only pointer to plain backing. It cannot
-/// survive interpretation or device/event handling. This performs
+/// RAM can populate the shared cache. A64 also uses the device owner's
+/// revocable page grants for paged data. Other native-only device pointers
+/// expire on interpretation or device/event handling. This performs
 /// no paging writes or fault delivery: missing A/D bits, PAE/large pages and
 /// permission failures remain the shared walker's responsibility. Paging-off
 /// accesses use the same physical backing proof, including A20/overlay
@@ -518,10 +518,14 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
         phys,
     } = resident_page(cpu, bus, linear, write)?;
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    let global = cpu.cr4 & CR4_PGE != 0 && pte & (1 << 8) != 0;
     let Some(token) = bus.jit_page_table_source(phys) else {
-        // Device pointers live through this native invocation. Only the shared
-        // walker publishes device-owned cache rows; resident page-table proofs
-        // alone cannot preserve their mapping generation or dirty grant.
+        // resident_page checked permissions and A/D bits for this access.
+        // Ask the owner for a full page and track its mapping lifetime.
+        // Never install a RAM recheck witness for a device-owned row.
+        #[cfg(a64_jit)]
+        return cache_ioram_translation(cpu, bus, linear, priv_, phys, global, write);
+        #[cfg(not(a64_jit))]
         return bus.jit_uncached_data_source(phys, write);
     };
     let writable = pte & PTE_DIRTY != 0
@@ -535,7 +539,7 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
     } else {
         cpu.fill_cached_read_translation(linear, token, priv_.is_user());
     }
-    cpu.mark_cached_translation_global(linear, cpu.cr4 & CR4_PGE != 0 && pte & (1 << 8) != 0);
+    cpu.mark_cached_translation_global(linear, global);
     cpu.record_translation_recheck(linear, leaf, [pde, pte]);
     cpu.translation_cache.walk_root = root.0 - u64::from(linear.0 >> 22) * 4;
     Some(token)
@@ -709,7 +713,8 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
                 bus,
                 linear,
                 priv_,
-                &translation,
+                translation.phys,
+                translation.global,
                 access == AccessKind::Write,
             );
         }
@@ -774,16 +779,16 @@ fn cache_ioram_translation<B: Bus>(
     bus: &mut B,
     linear: LinearAddr,
     priv_: AccessPriv,
-    translation: &Translation,
+    phys: PhysAddr,
+    global: bool,
     write: bool,
 ) -> Option<BackingToken> {
     if !bus.linear_translation_cache_enabled() {
         return None;
     }
-    let phys = translation.phys;
     let page = bus.ioram_page(PhysAddr(phys.0 & !4095), write)?;
     let backing = BackingToken(page.0 + (phys.0 & 4095));
-    publish_ioram_translation(cpu, bus, linear, priv_, translation.global, write, backing);
+    publish_ioram_translation(cpu, bus, linear, priv_, global, write, backing);
     Some(backing)
 }
 
@@ -1490,7 +1495,9 @@ fn write_linear_u8_miss<B: Bus>(
         finish_cached_translation(cpu, bus, linear, &translation);
         return write_probed_cached_ram_u8(cpu, bus, backing, value);
     }
-    if let Some(backing) = cache_ioram_translation(cpu, bus, linear, priv_, &translation, true) {
+    if let Some(backing) =
+        cache_ioram_translation(cpu, bus, linear, priv_, phys, translation.global, true)
+    {
         return write_probed_cached_ram_u8(cpu, bus, backing, value);
     }
     write_probed_phys_u8(cpu, bus, phys, value)
@@ -1588,7 +1595,8 @@ fn write_linear_u16_slow<B: Bus>(
         // MMIO target. Keep the ordered byte probes and commits, but do not
         // repeat the same PDE/PTE reads for each byte of this instruction.
         probe_contiguous_phys_write(bus, phys, 2)?;
-        if let Some(backing) = cache_ioram_translation(cpu, bus, linear, priv_, &translation, true)
+        if let Some(backing) =
+            cache_ioram_translation(cpu, bus, linear, priv_, phys, translation.global, true)
         {
             return write_probed_cached_ram_u16(cpu, bus, backing, value);
         }
@@ -1714,7 +1722,8 @@ fn write_linear_u32_slow<B: Bus>(
             return write_probed_phys_u32(cpu, bus, phys, value);
         }
         probe_contiguous_phys_write(bus, phys, 4)?;
-        if let Some(backing) = cache_ioram_translation(cpu, bus, linear, priv_, &translation, true)
+        if let Some(backing) =
+            cache_ioram_translation(cpu, bus, linear, priv_, phys, translation.global, true)
         {
             return write_probed_cached_ram_u32(cpu, bus, backing, value);
         }

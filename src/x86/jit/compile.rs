@@ -1502,6 +1502,8 @@ pub fn block(
     let segments = core::cell::Cell::new(block_facts);
     let mut stack_end = 0;
     let mut stack_remaining = 0;
+    let mut fp_checked = false;
+    let mut mmx_ready = false;
     for (index, instruction) in block.instructions.iter().enumerate() {
         let check_target = check_cs
             && matches!(
@@ -1549,11 +1551,28 @@ pub fn block(
         } else {
             None
         };
+        // CR0 cannot change before this block ends. Keep the first check at
+        // the instruction so earlier guest operations can still retire.
+        if !fp_checked && instruction.op.uses_fp() {
+            soft::fp_available(&mut a, site.as_ref().unwrap().miss);
+            fp_checked = true;
+        }
         match instruction.op {
             Op::Nop => {}
+            #[cfg(a64_jit)]
+            Op::Wait => {}
+            #[cfg(a64_jit)]
+            Op::X87 { kind, address } => {
+                use super::decode::X87Op;
+                mmx_ready = false;
+                let site = site.as_ref().unwrap();
+                let bits = if kind == X87Op::StoreI64Pop { 64 } else { 16 };
+                let write = kind != X87Op::LoadControl;
+                let access = soft::prepare(&mut a, address, bits, write, site.guard());
+                soft::x87(&mut a, kind, access);
+            }
             Op::Mmx { opcode, reg, rm } => {
                 let site = site.as_ref().unwrap();
-                soft::mmx_available(&mut a, site.miss);
                 if matches!(opcode, 0x7e | 0x7f) {
                     // Qualify the complete write before reading its source.
                     // In particular, a split qword exits before either dword.
@@ -1566,13 +1585,13 @@ pub fn block(
                     match rm {
                         Value::Memory { .. } => {
                             access.unwrap().access(&mut a, LHS, true);
-                            soft::mmx(&mut a, opcode, reg, ZR);
+                            soft::mmx(&mut a, opcode, reg, ZR, mmx_ready);
                         }
                         Value::Register(dst) if opcode == 0x7e => {
                             write_register(&mut a, dst, LHS);
-                            soft::mmx(&mut a, opcode, reg, ZR);
+                            soft::mmx(&mut a, opcode, reg, ZR, mmx_ready);
                         }
-                        Value::Register(dst) => soft::mmx(&mut a, 0x6f, dst.index, LHS),
+                        Value::Register(dst) => soft::mmx(&mut a, 0x6f, dst.index, LHS, mmx_ready),
                         Value::Immediate(_) => unreachable!(),
                     }
                 } else {
@@ -1582,8 +1601,9 @@ pub fn block(
                         }
                         _ => read_value(&mut a, LHS, rm, Some(site)),
                     }
-                    soft::mmx(&mut a, opcode, reg, LHS);
+                    soft::mmx(&mut a, opcode, reg, LHS, mmx_ready);
                 }
+                mmx_ready = opcode != 0x77; // EMMS ends the MMX run.
             }
             Op::LoadSegment { segment, src } => {
                 read_value(&mut a, LHS, src, site.as_ref());

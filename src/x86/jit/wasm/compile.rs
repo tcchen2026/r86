@@ -2128,6 +2128,8 @@ impl Compiler<'_> {
     }
     fn instruction(&mut self, insn: Instruction) {
         match insn.op {
+            #[cfg(a64_jit)]
+            Op::Wait | Op::X87 { .. } => unreachable!("A64-only extended operations"),
             Op::Loop { .. } | Op::PushAll { .. } | Op::PopAll { .. } => {
                 unreachable!("extended operations are not decoded for wasm")
             }

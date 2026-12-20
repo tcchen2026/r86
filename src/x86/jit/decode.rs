@@ -125,9 +125,26 @@ pub enum BranchCondition {
     EcxZero { bits: u8 },
 }
 
+/// Operand passed to the A64 x87 helper after the memory guard succeeds.
+#[cfg(a64_jit)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum X87Op {
+    LoadControl,
+    StoreControl,
+    StoreI64Pop,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
     Nop,
+    #[cfg(a64_jit)]
+    Wait,
+    #[cfg(a64_jit)]
+    X87 {
+        kind: X87Op,
+        address: Address,
+    },
     #[cfg(arm32_pm16)]
     Xlat {
         address: Address,
@@ -336,6 +353,8 @@ pub enum Op {
 impl Op {
     pub fn reads_memory(self) -> bool {
         match self {
+            #[cfg(a64_jit)]
+            Self::X87 { kind, .. } => kind == X87Op::LoadControl,
             #[cfg(arm32_pm16)]
             Self::Xlat { .. } => true,
             Self::Mmx { opcode, rm, .. } => !matches!(opcode, 0x7e | 0x7f) && rm.is_memory(),
@@ -371,6 +390,10 @@ impl Op {
     }
 
     pub fn writes_memory(self) -> bool {
+        #[cfg(a64_jit)]
+        if let Self::X87 { kind, .. } = self {
+            return kind != X87Op::LoadControl;
+        }
         matches!(
             self,
             Self::Mmx {
@@ -415,12 +438,21 @@ impl Op {
         self.reads_memory() || self.writes_memory()
     }
 
+    pub(super) fn uses_fp(self) -> bool {
+        match self {
+            Self::Mmx { .. } => true,
+            #[cfg(a64_jit)]
+            Self::Wait | Self::X87 { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn can_exit(self) -> bool {
         self.accesses_memory()
+            || self.uses_fp()
             || matches!(
                 self,
-                Self::Mmx { .. }
-                    | Self::Divide { .. }
+                Self::Divide { .. }
                     | Self::ClearInterrupt
                     | Self::SetInterrupt
                     | Self::LoadSegment { .. }
@@ -641,6 +673,23 @@ impl Reader<'_> {
             return None;
         }
         let op = match opcode {
+            #[cfg(a64_jit)]
+            0x9b if self.extended && !self.code16 => Op::Wait,
+            #[cfg(a64_jit)]
+            0xd9 | 0xdf if self.extended && !self.code16 => {
+                let width = if opcode == 0xdf { 64 } else { 16 };
+                let (Value::Memory { address, .. }, _, group) = self.read_modrm(width, segment)?
+                else {
+                    return None;
+                };
+                let kind = match (opcode, group) {
+                    (0xd9, 5) => X87Op::LoadControl,
+                    (0xd9, 7) => X87Op::StoreControl,
+                    (0xdf, 7) => X87Op::StoreI64Pop,
+                    _ => return None,
+                };
+                Op::X87 { kind, address }
+            }
             #[cfg(arm32_pm16)]
             0xd7 if ARM11 && self.code16 => Op::Xlat {
                 address: Address {

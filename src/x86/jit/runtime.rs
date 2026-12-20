@@ -271,9 +271,8 @@ struct Entry {
 
 /// This helper borrows the invocation's sole CPU/HostBus owner without reading
 /// GPRs, EIP, arithmetic flags or time, which are still resident in native code.
-/// The probe changes only derived translations,
-/// never architectural state or guest memory. Its returned framebuffer pointer
-/// is confined to native execution and never enters Cpu's RAM/fetch caches.
+/// The probe changes only derived translations. Device-owned cache entries
+/// use the same mapping invalidation as interpreted data accesses.
 unsafe extern "C" fn refill_data_translation(view: *mut View, page_tag: u32, write: u32) -> u64 {
     let linear = crate::x86::addr::LinearAddr(page_tag & !4095);
     // SAFETY: the invocation owns both objects and its host adapter installed
@@ -355,12 +354,37 @@ pub(super) unsafe extern "C" fn load_cached_segment<B: Bus>(
     }
 }
 
+/// The native guard has already qualified the complete memory access.
+/// A split or faulting store exits before this call and uses the interpreter.
+pub(super) unsafe extern "C" fn execute_x87(
+    view: *mut View,
+    kind: super::decode::X87Op,
+    value: u64,
+) -> u64 {
+    use super::decode::X87Op;
+    use crate::x86::interp;
+    // SAFETY: the invocation owns the CPU. Only FPU state is live here.
+    let cpu = unsafe { &mut *(*view).cpu };
+    match kind {
+        X87Op::LoadControl => {
+            cpu.fpu.control = interp::normalize_fpu_control_word(value as u16);
+            0
+        }
+        X87Op::StoreControl => u64::from(cpu.fpu.control),
+        X87Op::StoreI64Pop => {
+            let result = interp::prepare_fistp_i64(cpu);
+            cpu.fpu.pop();
+            result
+        }
+    }
+}
+
 /// Operands and CR0 were qualified by generated code. This helper cannot
 /// interpret, access guest memory/devices or inspect stale GPRs/flags/time.
 /// Stores call it only after their native access.
 pub(super) unsafe extern "C" fn execute_mmx(view: *mut View, control: u32, value: u64) {
-    // SAFETY: the invocation exclusively owns this CPU. Its scalar MMX array
-    // pointer is read only outside this helper, with no concurrent Rust borrow.
+    // SAFETY: the invocation exclusively owns this CPU. Native moves use
+    // the MMX array only outside this helper, with no concurrent Rust borrow.
     let fpu = unsafe { &mut (*(*view).cpu).fpu };
     let opcode = control as u8;
     let reg = (control >> 8) as u8;

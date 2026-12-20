@@ -11591,6 +11591,61 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
+    fn jit_paged_framebuffer_copy_keeps_both_surface_pages_resident() {
+        use crate::devices::vga::DEFAULT_LFB_BASE;
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        cpu.cr0 |= CR0_PG | crate::x86::cpu::CR0_WP;
+        cpu.cr3 = 0x4000;
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        enable_test_vbe(&mut bus);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        for (at, word) in [
+            (0x4000, 0x5027),
+            (0x5004, 0x3027),
+            (0x5018, DEFAULT_LFB_BASE as u32 | 0x25), // Read-only source.
+            (0x501c, DEFAULT_LFB_BASE as u32 + 0x1000 | 0x67),
+        ] {
+            write_ram_u32(&mut bus, at, word);
+        }
+        let code = [
+            0x8b, 0x06, 0x89, 0x07, // MOV EAX,[ESI]; MOV [EDI],EAX
+            0x83, 0xc6, 4, 0x83, 0xc7, 4, 0xeb, 0xf4, // Advance both and repeat.
+        ];
+        bus.ram[0x3000..0x3000 + code.len()].copy_from_slice(&code);
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        for pass in 0..2 {
+            // After compilation, force native misses on both data pages.
+            cpu.invalidate_translation_page(LinearAddr(0x6000));
+            cpu.invalidate_translation_page(LinearAddr(0x7000));
+            cpu.regs[6] = 0x6000;
+            cpu.regs[7] = 0x7000;
+            let pattern = [0x5a + pass as u8; 4096];
+            assert!(
+                bus.vga
+                    .lfb_write_bytes(DEFAULT_LFB_BASE, DEFAULT_LFB_BASE, &pattern)
+            );
+            let before = engine.stats.refilled_data;
+            let budget = 5 * 1024;
+            let result = engine
+                .run_batch(&mut cpu, &mut bus, pass * budget, budget)
+                .unwrap();
+            assert_eq!(result.ran, budget);
+            let mut target = [0; 4096];
+            assert!(
+                bus.vga
+                    .lfb_read_bytes(DEFAULT_LFB_BASE + 4096, DEFAULT_LFB_BASE, &mut target)
+            );
+            assert_eq!(target, pattern);
+            if pass == 1 {
+                assert_eq!(engine.stats.refilled_data - before, 2);
+            }
+        }
+    }
+
+    #[cfg(a64_jit)]
+    #[test]
     fn jit_framebuffer_accesses_preserve_bytes_faults_and_pci_decode() {
         use crate::devices::vga::DEFAULT_LFB_BASE;
         for case in 0..16 {

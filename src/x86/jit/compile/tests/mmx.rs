@@ -144,6 +144,12 @@ pub(super) fn same(actual: &Cpu, expected: &Cpu) {
     assert_eq!(actual.fpu.status, expected.fpu.status);
     assert_eq!(actual.fpu.control, expected.fpu.control);
     assert_eq!(actual.fpu.mxcsr, expected.fpu.mxcsr);
+    for index in 0..8 {
+        assert_eq!(
+            actual.fpu.integer_image(index),
+            expected.fpu.integer_image(index)
+        );
+    }
     assert_eq!(
         actual.fpu.st.map(f64::to_bits),
         expected.fpu.st.map(f64::to_bits)
@@ -151,7 +157,7 @@ pub(super) fn same(actual: &Cpu, expected: &Cpu) {
 }
 
 fn compare_mmx(bytes: &[u8], seeds: u32, based: bool) {
-    let decoded = decode::block(bytes, 0x100, 64);
+    let decoded = decode::block_extended(bytes, 0x100, 64);
     assert_eq!(decoded.byte_len, bytes.len(), "{bytes:02x?}");
     let count = decoded.instructions.len() as u64;
     let code = Fixture::new(&decoded);
@@ -236,6 +242,34 @@ fn native_mmx_register_helpers_match_shared_semantics_and_resident_flags() {
 }
 
 #[test]
+fn native_mmx_move_runs_commit_registers_and_reenter_after_emms_or_x87() {
+    compare_mmx(
+        &[
+            0x40, // INC EAX
+            0x0f, 0x6f, 0x44, 0x73, 7, // Swap two adjacent qwords.
+            0x0f, 0x6f, 0x4c, 0x73, 15, 0x0f, 0x7f, 0x44, 0x73, 15, 0x0f, 0x7f, 0x4c, 0x73, 7,
+            0x0f, 0x7f, 0xca, // MOVQ MM2,MM1
+            0x0f, 0x6e, 0xd8, // MOVD MM3,EAX clears the high dword.
+            0x0f, 0x7e, 0xd2, // MOVD EDX,MM2
+            0x0f, 0x77, // EMMS
+            0x0f, 0x6f, 0xfb, // MOVQ MM7,MM3
+            0x11, 0xf8, // ADC EAX,EDI
+        ],
+        8,
+        false,
+    );
+    compare_mmx(
+        &[
+            0x0f, 0x6f, 0xc1, // MOVQ MM0,MM1
+            0xdf, 0x7c, 0x73, 7, // FISTP qword [EBX+ESI*2+7] changes TOP.
+            0x0f, 0x7e, 0xc2, // MOVD EDX,MM0 sets TOP back to zero.
+        ],
+        4,
+        false,
+    );
+}
+
+#[test]
 fn native_mmx_memory_helpers_preserve_qwords_segments_and_refill_state() {
     for opcode in BINARY.iter().copied().chain([0x6e, 0x6f, 0x7e, 0x7f]) {
         for based in [false, true] {
@@ -291,8 +325,74 @@ fn native_mmx_split_operands_resume_without_partial_native_effects() {
     }
 }
 
+#[test]
+fn native_x87_control_and_integer_conversion_preserve_flags_and_exact_values() {
+    let bytes = [
+        0x40, 0x9b, 0xd9, 0x3b, 0x9b, // INC EAX; WAIT; FNSTCW [EBX]; WAIT
+        0xd9, 0x6b, 2, 0xd9, 0x7b, 4, // FLDCW [EBX+2]; FNSTCW [EBX+4]
+        0xdf, 0x7b, 8, 0xd9, 0x2b, // FISTP qword [EBX+8]; FLDCW [EBX]
+        0x11, 0xf8, // ADC EAX,EDI
+    ];
+    let decoded = decode::block_extended(&bytes, 0x100, 64);
+    assert_eq!(decoded.byte_len, bytes.len());
+    let count = decoded.instructions.len() as u64;
+    let code = Fixture::new(&decoded);
+    for rc in 0..4 {
+        for value in [2.5, -3.75, f64::NAN, f64::INFINITY, i64::MAX as f64] {
+            let make = || {
+                let (mut cpu, mut bus) = setup(&bytes, rc);
+                cpu.regs[3] = if rc & 1 != 0 { 0x6ff0 } else { 0x6021 };
+                cpu.fpu.set(0, value);
+                if value == i64::MAX as f64 {
+                    cpu.fpu.set_integer_image(0, Some(i64::MAX));
+                }
+                bus.word(cpu.regs[3] as usize + 0x2002, 0xe3bf | (rc << 10));
+                (cpu, bus)
+            };
+            let (mut expected, mut reference) = make();
+            let (mut actual, mut memory) = make();
+            assert_eq!(
+                Interpreter::run_batch(&mut expected, &mut reference, 0, count).stop,
+                BatchStop::Budget
+            );
+            let frame = invoke(&code, &mut actual, &mut memory, count);
+            assert_eq!(frame.completed, count);
+            assert_eq!(frame.exit_kind, 0);
+            same(&actual, &expected);
+            assert_eq!(memory.0, reference.0);
+        }
+    }
+}
+
+#[test]
+fn native_x87_split_store_exits_before_changing_the_fpu_or_memory() {
+    let bytes = [0x40, 0xdf, 0x3b, 0x11, 0xf8]; // INC EAX; FISTP qword [EBX]; ADC EAX,EDI
+    let code = Fixture::new(&decode::block_extended(&bytes, 0x100, 64));
+    for flags in [0, 0x67] {
+        let make = || {
+            let (mut cpu, mut bus) = setup(&bytes, 4);
+            cpu.regs[3] = 0x6ffc;
+            bus.word(0x501c, 0xb000 | flags);
+            (cpu, bus)
+        };
+        let (mut expected, mut reference) = make();
+        let (mut actual, mut memory) = make();
+        let before = memory.0.clone();
+        let frame = invoke(&code, &mut actual, &mut memory, 3);
+        assert_eq!((frame.completed, frame.eip), (1, 0x101));
+        assert_eq!(actual.fpu.top, expected.fpu.top);
+        assert_eq!(actual.fpu.status, expected.fpu.status);
+        assert_eq!(memory.0, before);
+        let resumed = Interpreter::run_batch(&mut actual, &mut memory, 1, 2);
+        let full = Interpreter::run_batch(&mut expected, &mut reference, 0, 3);
+        assert_eq!(resumed.stop, full.stop);
+        same(&actual, &expected);
+        assert_eq!(memory.0, reference.0);
+    }
+}
+
 fn fault_case(bytes: &[u8], control: u32, high_flags: u32, short_segment: bool, error: StepError) {
-    let decoded = decode::block(bytes, 0x100, 64);
+    let decoded = decode::block_extended(bytes, 0x100, 64);
     assert_eq!(decoded.byte_len, bytes.len());
     let code = Fixture::new(&decoded);
     let make = || {
@@ -342,6 +442,23 @@ fn fault_case(bytes: &[u8], control: u32, high_flags: u32, short_segment: bool, 
     assert_eq!(actual.fpu.mm, before_mm);
     assert_eq!(&actual_bus.0[0x8ffc..0x9000], before_low);
     assert_eq!(&actual_bus.0[0xb000..0xb004], before_high);
+}
+
+#[test]
+fn native_x87_unavailable_exits_at_the_first_fp_instruction() {
+    let error = StepError::DeviceNotAvailable { eip: 0x101 };
+    fault_case(
+        &[0x40, 0x9b, 0x90],
+        CR0_TS | crate::x86::cpu::CR0_MP,
+        0,
+        false,
+        error,
+    );
+    for control in [CR0_TS, CR0_EM] {
+        for [op, rm] in [[0xd9, 0x2b], [0xd9, 0x3b], [0xdf, 0x3b]] {
+            fault_case(&[0x40, op, rm, 0x90], control, 0, false, error);
+        }
+    }
 }
 
 #[test]

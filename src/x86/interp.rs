@@ -3993,11 +3993,7 @@ fn execute_fpu_df<B: Bus>(
                 cpu.fpu.pop();
             }
             7 => {
-                let value = cpu.fpu.integer_image(0).map_or_else(
-                    || fpu_round_i64_indefinite(cpu.fpu.get(0), cpu.fpu.control),
-                    |value| value as u64,
-                );
-                fpu_clear_c1(cpu);
+                let value = prepare_fistp_i64(cpu);
                 write_fpu_i64(cpu, bus, dst, value)?;
                 cpu.fpu.pop();
             }
@@ -13403,8 +13399,18 @@ fn fpu_clear_c1(cpu: &mut Cpu) {
     cpu.fpu.status &= !0x0200;
 }
 
-fn normalize_fpu_control_word(value: u16) -> u16 {
+pub(crate) fn normalize_fpu_control_word(value: u16) -> u16 {
     (value & !0xe0c0) | 0x0040
+}
+
+/// The caller pops ST(0) only after the destination is known to be writable.
+pub(crate) fn prepare_fistp_i64(cpu: &mut Cpu) -> u64 {
+    let value = cpu.fpu.integer_image(0).map_or_else(
+        || fpu_round_i64_indefinite(cpu.fpu.get(0), cpu.fpu.control),
+        |value| value as u64,
+    );
+    fpu_clear_c1(cpu);
+    value
 }
 
 fn fpu_round_i16_indefinite(value: f64, control: u16) -> u16 {
