@@ -1660,6 +1660,36 @@ pub fn write_linear_u32_at_priv<B: Bus>(
     write_linear_u32_slow(cpu, bus, linear, value, priv_, same_page)
 }
 
+/// A single writable page covers both dwords of a MOVQ. DirectDraw copies
+/// to the linear framebuffer this way, often without any scalar stores.
+pub(crate) fn write_qword_in_page<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    value: u64,
+) -> Result<(), Fault> {
+    debug_assert!(same_linear_page(linear, 8));
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    if let Some(backing) = cached_write_backing(cpu, bus, linear, priv_) {
+        write_probed_cached_ram_u32(cpu, bus, backing, value as u32)?;
+        return write_probed_cached_ram_u32(cpu, bus, backing.advance(4), (value >> 32) as u32);
+    }
+
+    let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+    let phys = translation.phys;
+    probe_contiguous_phys_write(bus, phys, 8)?;
+    fill_linear_translation_cache(cpu, bus, linear, AccessKind::Write, priv_, translation);
+    if contiguous_ram_commit(bus, phys, 8) {
+        write_probed_phys_u32(cpu, bus, phys, value as u32)?;
+        return write_probed_phys_u32(cpu, bus, PhysAddr(phys.0 + 4), (value >> 32) as u32);
+    }
+    // Preserve byte order and device effects on planar VGA and MMIO.
+    for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
+        write_probed_phys_u8(cpu, bus, PhysAddr(phys.0 + i as u64), byte)?;
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn write_linear_u32_slow<B: Bus>(

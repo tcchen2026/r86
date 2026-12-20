@@ -9219,8 +9219,11 @@ fn write_mmx_mem_qword<B: Bus>(
     value: u64,
     eip: u32,
 ) -> Result<(), StepError> {
-    // As CMPXCHG8B: qualify all eight bytes, then commit two dwords.
     let linear = mem_linear_checked(cpu, addr, 8, true, eip)?;
+    if linear.0 & 4095 <= 4088 {
+        return Ok(mmu::write_qword_in_page(cpu, bus, linear, value)?);
+    }
+    // Qualify both pages before committing either half of a split store.
     let low = probe_linear_write_bytes(cpu, bus, linear, 4)?;
     let high = probe_linear_write_bytes(cpu, bus, LinearAddr(linear.0.wrapping_add(4)), 4)?;
     write_probed_le(cpu, bus, low, 4, value as u32)?;

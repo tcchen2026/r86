@@ -13598,6 +13598,38 @@ mod host_bus_tests {
     }
 
     #[test]
+    fn mmx_movq_vbe_writes_follow_the_current_bank() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        enable_test_vbe(&mut bus);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        for bank in 0..2u16 {
+            bus.io_write_u16(0x1ce, 5).unwrap();
+            bus.io_write_u16(0x1cf, bank).unwrap();
+            bus.sync_ioram(&mut cpu);
+            for offset in [1, 0xff8] {
+                let ip = cpu.eip as usize;
+                bus.ram[ip..ip + 3].copy_from_slice(&[0x0f, 0x7f, 0x07]); // MOVQ [EDI], MM0
+                cpu.set_reg(Reg32::Edi, 0xa0000 + offset);
+                cpu.fpu.set_mmx(0, 0x8877_6655_4433_2200 | u64::from(bank));
+                assert_eq!(
+                    Interpreter::step(&mut cpu, &mut bus),
+                    Ok(StepOutcome::Running)
+                );
+            }
+        }
+        for bank in 0..2u64 {
+            for offset in [1, 0xff8] {
+                let addr = PhysAddr(0xe000_0000 + bank * 0x10000 + offset);
+                assert_eq!(
+                    bus.read_phys_u64(addr).unwrap(),
+                    0x8877_6655_4433_2200 | bank
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ioram_mapping_changes_revoke_vga_and_preserve_ram() {
         let mut bus = HostBus::new_firmware(2 << 20).unwrap();
         enable_test_vbe(&mut bus);
