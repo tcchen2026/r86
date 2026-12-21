@@ -1504,6 +1504,7 @@ pub fn block(
     let mut stack_remaining = 0;
     let mut fp_checked = false;
     let mut mmx_ready = false;
+    let mut mmx_in_lhs = None;
     for (index, instruction) in block.instructions.iter().enumerate() {
         let check_target = check_cs
             && matches!(
@@ -1557,6 +1558,8 @@ pub fn block(
             soft::fp_available(&mut a, site.as_ref().unwrap().miss);
             fp_checked = true;
         }
+        // Only an immediately following transfer may reuse the value.
+        let previous_mmx = mmx_in_lhs.take();
         match instruction.op {
             Op::Nop => {}
             #[cfg(a64_jit)]
@@ -1571,6 +1574,10 @@ pub fn block(
                 let access = soft::prepare(&mut a, address, bits, write, site.guard());
                 soft::x87(&mut a, kind, access);
             }
+            Op::Mmx { opcode: 0x77, .. } => {
+                soft::emms(&mut a);
+                mmx_ready = false;
+            }
             Op::Mmx { opcode, reg, rm } => {
                 let site = site.as_ref().unwrap();
                 if matches!(opcode, 0x7e | 0x7f) {
@@ -1581,19 +1588,24 @@ pub fn block(
                     } else {
                         None
                     };
-                    soft::read_mmx(&mut a, LHS, reg);
-                    match rm {
+                    // The destination guard and its cold refill preserve LHS.
+                    // The source has already committed even if this store exits.
+                    if previous_mmx != Some(reg) {
+                        soft::read_mmx(&mut a, LHS, reg);
+                    }
+                    mmx_in_lhs = match rm {
                         Value::Memory { .. } => {
                             access.unwrap().access(&mut a, LHS, true);
-                            soft::mmx(&mut a, opcode, reg, ZR, mmx_ready);
+                            None
                         }
                         Value::Register(dst) if opcode == 0x7e => {
                             write_register(&mut a, dst, LHS);
-                            soft::mmx(&mut a, opcode, reg, ZR, mmx_ready);
+                            None
                         }
-                        Value::Register(dst) => soft::mmx(&mut a, 0x6f, dst.index, LHS, mmx_ready),
+                        Value::Register(dst) => Some(dst.index),
                         Value::Immediate(_) => unreachable!(),
-                    }
+                    };
+                    soft::mmx_move(&mut a, mmx_in_lhs, LHS, mmx_ready);
                 } else {
                     match rm {
                         Value::Register(src) if src.bits == 64 => {
@@ -1601,9 +1613,15 @@ pub fn block(
                         }
                         _ => read_value(&mut a, LHS, rm, Some(site)),
                     }
-                    soft::mmx(&mut a, opcode, reg, LHS, mmx_ready);
+                    if matches!(opcode, 0x6e | 0x6f) {
+                        // The W-register read for MOVD has cleared the high dword.
+                        mmx_in_lhs = Some(reg);
+                        soft::mmx_move(&mut a, mmx_in_lhs, LHS, mmx_ready);
+                    } else {
+                        soft::mmx_binary(&mut a, opcode, reg, LHS);
+                    }
                 }
-                mmx_ready = opcode != 0x77; // EMMS ends the MMX run.
+                mmx_ready = true;
             }
             Op::LoadSegment { segment, src } => {
                 read_value(&mut a, LHS, src, site.as_ref());

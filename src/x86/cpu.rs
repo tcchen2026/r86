@@ -103,30 +103,34 @@ impl TableReg {
 /// integer; FISTP m64, 80-bit stores and FSAVE/FXSAVE write it; any other write
 /// drops it. Write registers only through these methods, or a stale integer
 /// could be stored. Zero needs no image and retains its sign in f64.
+///
+/// The A64 JIT accesses MMX registers, TOP and the mode flag through one
+/// pointer. Keep the arrays together and the small fields at the end.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FpuState {
+    pub st: [f64; 8],
+    exact: [i64; 8],
+    pub mm: [u64; 8],
+    pub mxcsr: u32,
     pub control: u16,
     pub status: u16,
     pub top: u8,
-    pub mxcsr: u32,
-    pub st: [f64; 8],
-    exact: [i64; 8],
     exact_valid: u8,
-    pub mm: [u64; 8],
     pub mmx_active: bool,
 }
 
 impl FpuState {
     pub const fn new() -> Self {
         Self {
+            st: [0.0; 8],
+            exact: [0; 8],
+            mm: [0; 8],
+            mxcsr: 0x0000_1f80,
             control: 0x037f,
             status: 0,
             top: 0,
-            mxcsr: 0x0000_1f80,
-            st: [0.0; 8],
-            exact: [0; 8],
             exact_valid: 0,
-            mm: [0; 8],
             mmx_active: false,
         }
     }

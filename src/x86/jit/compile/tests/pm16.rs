@@ -43,7 +43,7 @@ fn invoke_pm16(code: &Fixture, cpu: &mut Cpu, memory: &mut Memory, count: u64) -
     let mut view = soft::View::new(cpu, true);
     view.bus = (memory as *mut Memory).cast();
     view.refill = super::mmx::refill as *const () as usize;
-    frame.memory = (&mut view as *mut soft::View).cast();
+    view.attach(cpu, &mut frame);
     code.invoke(&mut frame);
     frame.commit(cpu);
     frame.memory = core::ptr::null_mut();
@@ -842,7 +842,7 @@ fn native_pm16_segment_loads_keep_the_chain_and_refresh_based_access() {
             view.bus = (&mut memory as *mut Memory).cast();
             view.load_segment = runtime::load_cached_segment::<Memory> as *const () as usize;
             view.refill = super::mmx::refill as *const () as usize;
-            frame.memory = (&mut view as *mut soft::View).cast();
+            view.attach(&cpu, &mut frame);
             frame.native_entry = dispatch;
             frame.dispatch_entry = dispatch;
             frame.return_entry = finish;
@@ -1042,7 +1042,7 @@ fn native_pm32_segment_kind_load_continues_with_refreshed_bounds() {
                 let mut view = soft::View::new(&mut cpu, true);
                 view.bus = (&mut memory as *mut Memory).cast();
                 let mut frame = Frame::from_cpu(&cpu, 1);
-                frame.memory = (&mut view as *mut soft::View).cast();
+                view.attach(&cpu, &mut frame);
                 // SAFETY: the production segment helper owns live test CPU,
                 // view and bus; its descriptor is resident and already accessed.
                 let result =

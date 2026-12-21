@@ -28,8 +28,8 @@ use super::decode::Address;
 use super::frame::{AUXILIARY, FLAGS, FRAME, Frame, PARITY, RETURN_TOP};
 use super::memory::{AccessRange, emit_address};
 use crate::x86::cpu::{
-    Cpu, LINEAR_TRANSLATION_CACHE_BITS, LinearTranslationCacheEntry, SEGMENT_FLAG_DEFAULT_BIG,
-    SegmentCache, SegmentReg, TranslationRecheck,
+    Cpu, FpuState, LINEAR_TRANSLATION_CACHE_BITS, LinearTranslationCacheEntry,
+    SEGMENT_FLAG_DEFAULT_BIG, SegmentCache, SegmentReg, TranslationRecheck,
 };
 use core::mem::{offset_of, size_of};
 
@@ -60,16 +60,15 @@ pub struct View {
     pub bus: *mut core::ffi::c_void,
     pub refill: usize,
     pub load_segment: usize,
-    pub mmx: usize,
+    pub mmx_binary: usize,
     #[cfg(a64_jit)]
     x87: usize,
     #[cfg(a64_jit)]
     pub byte_io: usize,
     #[cfg(a64_jit)]
     pub last_step: u64,
-    // Native moves access this array through an explicit pointer. Helpers
-    // own changes to TOP and the MMX mode flag.
-    mmx_registers: *mut u64,
+    // The MMX array and mode share one base, independent of the CPU layout.
+    fpu: *mut FpuState,
     fp_disabled: u32,
     // One successful native refill, including invocation-only device pointers.
     refill_bias: u64,
@@ -156,13 +155,15 @@ impl View {
         }
     }
 
+    /// Set up the translation context. Attach the view after installing
+    /// the bus and helpers, before entering generated code.
     pub fn new(cpu: &mut Cpu, rechecks: bool) -> Self {
         let (entries, state) = cpu.translation_cache.jit_view();
         let cs = cpu.seg(SegmentReg::Cs);
         // Only a transfer out of native execution can reload CS.
         let mut bounds = [[0, u32::MAX]; 6];
         bounds[SegmentReg::Cs as usize][1] = cs.limit;
-        let mut view = Self {
+        Self {
             entries,
             state: state | (u64::from(cs.base) << 32),
             permissions: 0,
@@ -179,20 +180,25 @@ impl View {
             bus: core::ptr::null_mut(),
             refill: 0,
             load_segment: 0,
-            mmx: 0,
+            mmx_binary: 0,
             #[cfg(a64_jit)]
             x87: super::runtime::execute_x87 as *const () as usize,
             #[cfg(a64_jit)]
             byte_io: 0,
             #[cfg(a64_jit)]
             last_step: 0,
-            mmx_registers: core::ptr::addr_of_mut!(cpu.fpu.mm).cast(),
+            fpu: core::ptr::addr_of_mut!(cpu.fpu),
             fp_disabled: cpu.cr0 & (crate::x86::cpu::CR0_EM | crate::x86::cpu::CR0_TS),
             refill_bias: 0,
             refill_tags: 0,
-        };
-        view.refresh_segments(cpu);
-        view
+        }
+    }
+
+    /// Fill the segment state in place so the constructor need not copy
+    /// the whole view. Keep it at this address for the invocation.
+    pub fn attach(&mut self, cpu: &Cpu, frame: &mut Frame) {
+        self.refresh_segments(cpu);
+        frame.memory = core::ptr::from_mut(self).cast();
     }
 
     /// The probe has already checked this page's current mapping and access,
@@ -332,9 +338,47 @@ pub fn fp_available(a: &mut Assembler, miss: Label) {
     a.cbz(Reg::new(5), false, true, miss);
 }
 
+fn fpu_base(a: &mut Assembler) -> Reg {
+    let base = Reg::new(5);
+    view_load(a, base, offset_of!(View, fpu) as u32, 3);
+    base
+}
+
+fn mmx_offset(index: u8) -> u32 {
+    offset_of!(FpuState, mm) as u32 + u32::from(index) * 8
+}
+
 pub fn read_mmx(a: &mut Assembler, dst: Reg, index: u8) {
-    view_load(a, Reg::new(5), offset_of!(View, mmx_registers) as u32, 3);
-    a.load_store(true, dst, Reg::new(5), u32::from(index) * 8, 3);
+    let base = fpu_base(a);
+    a.load_store(true, dst, base, mmx_offset(index), 3);
+}
+
+fn mmx_mode(a: &mut Assembler, base: Reg, active: Reg) {
+    let flag = offset_of!(FpuState, mmx_active) as u32;
+    a.load_store(false, ZR, base, offset_of!(FpuState, top) as u32, 0);
+    a.load_store(false, active, base, flag, 0);
+}
+
+pub fn emms(a: &mut Assembler) {
+    let base = fpu_base(a);
+    mmx_mode(a, base, ZR);
+}
+
+/// Commit after the faultable operand. Stores to memory or a GPR have
+/// no MMX destination and need only the first mode change in a run.
+pub fn mmx_move(a: &mut Assembler, dst: Option<u8>, value: Reg, ready: bool) {
+    if ready && dst.is_none() {
+        return;
+    }
+    let base = fpu_base(a);
+    if let Some(index) = dst {
+        a.load_store(false, value, base, mmx_offset(index), 3);
+    }
+    if !ready {
+        let active = Reg::new(4);
+        a.mov_imm(active, 1, false);
+        mmx_mode(a, base, active);
+    }
 }
 
 fn save_call(a: &mut Assembler) {
@@ -347,20 +391,7 @@ fn save_call(a: &mut Assembler) {
 
 /// All faultable operands have completed. The helper touches only FPU state;
 /// guest GPRs/time stay resident. No access-range proof crosses this call.
-pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg, ready: bool) {
-    // After a successful MMX instruction TOP is zero and MMX is active.
-    // MOVD/MOVQ then need only the register write or the completed store.
-    if ready {
-        match opcode {
-            0x7e | 0x7f => return,
-            0x6e | 0x6f => {
-                view_load(a, Reg::new(5), offset_of!(View, mmx_registers) as u32, 3);
-                a.load_store(false, value, Reg::new(5), u32::from(reg) * 8, 3);
-                return;
-            }
-            _ => {}
-        }
-    }
+pub fn mmx_binary(a: &mut Assembler, opcode: u8, reg: u8, value: Reg) {
     save_call(a);
     a.mov(Reg::new(2), value, true);
     a.mov_imm(
@@ -368,7 +399,7 @@ pub fn mmx(a: &mut Assembler, opcode: u8, reg: u8, value: Reg, ready: bool) {
         u64::from(opcode) | (u64::from(reg) << 8),
         false,
     );
-    view_load(a, Reg::new(5), offset_of!(View, mmx) as u32, 3);
+    view_load(a, Reg::new(5), offset_of!(View, mmx_binary) as u32, 3);
     a.mov(Reg::new(0), VIEW, true);
     a.blr(Reg::new(5));
     #[cfg(test)]

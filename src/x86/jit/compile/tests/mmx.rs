@@ -91,8 +91,8 @@ pub(super) fn invoke(code: &Fixture, cpu: &mut Cpu, memory: &mut Memory, budget:
     let mut view = soft::View::new(cpu, true);
     view.bus = (memory as *mut Memory).cast();
     view.refill = refill as *const () as usize;
-    view.mmx = crate::x86::jit::runtime::execute_mmx as *const () as usize;
-    frame.memory = (&mut view as *mut soft::View).cast();
+    view.mmx_binary = crate::x86::jit::runtime::execute_mmx_binary as *const () as usize;
+    view.attach(cpu, &mut frame);
     code.invoke(&mut frame);
     frame.commit(cpu);
     frame.memory = core::ptr::null_mut();
@@ -270,6 +270,33 @@ fn native_mmx_move_runs_commit_registers_and_reenter_after_emms_or_x87() {
 }
 
 #[test]
+fn native_mmx_adjacent_moves_preserve_values_across_store_refills() {
+    // Both pages start cold. Odd seeds put the second operand on the next
+    // page, so its refill must preserve the source and the incoming flags.
+    for load in [0x6e, 0x6f] {
+        compare_mmx(
+            &[
+                0x0f, load, 0x54, 0x73, 7, // MOVD/MOVQ MM2,[EBX+ESI*2+7]
+                0x0f, 0x7f, 0x54, 0x73, 15, // MOVQ [EBX+ESI*2+15],MM2
+                0x11, 0xf8, // ADC EAX,EDI
+            ],
+            8,
+            false,
+        );
+    }
+    compare_mmx(
+        &[
+            0x0f, 0x6f, 0xd1, // MOVQ MM2,MM1
+            0x0f, 0x7f, 0xd3, // MOVQ MM3,MM2 with the other register encoding.
+            0x00, 0xc4, // ADD AH,AL extracts AH into the temporary.
+            0x0f, 0x7e, 0xda, // MOVD EDX,MM3
+        ],
+        8,
+        false,
+    );
+}
+
+#[test]
 fn native_mmx_memory_helpers_preserve_qwords_segments_and_refill_state() {
     for opcode in BINARY.iter().copied().chain([0x6e, 0x6f, 0x7e, 0x7f]) {
         for based in [false, true] {
@@ -281,8 +308,8 @@ fn native_mmx_memory_helpers_preserve_qwords_segments_and_refill_state() {
             compare_mmx(&bytes, 16, based);
         }
     }
-    // Chained helpers must observe each other's FPU writes and preserve the
-    // fixed translation registers for a subsequent integer memory operation.
+    // Native moves and packed arithmetic must see each other's writes and
+    // preserve the translation registers for a later integer memory operation.
     compare_mmx(
         &[
             0x40, 0x0f, 0x6f, 0xc1, 0x0f, 0xfd, 0xc0, 0x0f, 0x7f, 0x44, 0x73, 7, 0x8b, 0x54, 0x73,
@@ -291,6 +318,34 @@ fn native_mmx_memory_helpers_preserve_qwords_segments_and_refill_state() {
         24,
         false,
     );
+}
+
+#[test]
+fn native_mmx_split_store_preserves_the_last_completed_mode_change() {
+    for (prefix, active) in [
+        (&[0x0f, 0x6f, 0x16][..], false), // MOVQ MM2,[ESI]
+        (&[0x0f, 0x77][..], true),        // EMMS
+    ] {
+        let bytes = [prefix, &[0x0f, 0x7f, 0x17]].concat(); // MOVQ [EDI],MM2
+        let code = Fixture::new(&decode::block(&bytes, 0x100, 2));
+        let make = || {
+            let (mut cpu, bus) = setup(&bytes, 0);
+            cpu.fpu.mmx_active = active;
+            cpu.regs[6] = 0x6011;
+            cpu.regs[7] = 0x6ffc;
+            (cpu, bus)
+        };
+        let (mut expected, mut reference) = make();
+        let (mut actual, mut memory) = make();
+        let frame = invoke(&code, &mut actual, &mut memory, 2);
+        assert_eq!((frame.completed, frame.remaining), (1, 1));
+        assert_eq!(
+            Interpreter::run_batch(&mut expected, &mut reference, 0, 1).stop,
+            BatchStop::Budget
+        );
+        same(&actual, &expected);
+        assert_eq!(memory.0, reference.0);
+    }
 }
 
 #[test]

@@ -296,7 +296,7 @@ mod tests {
         for sentinel in [0, INTERPRET, 2, 3, i32::MAX as u32] {
             arena.entries_mut(table)[0x100] = sentinel;
             let mut frame = Frame::from_cpu(&cpu, 1);
-            frame.memory = core::ptr::from_mut(&mut view).cast();
+            view.attach(&cpu, &mut frame);
             frame.native_entry = dispatch;
             frame.links = links.as_mut_ptr();
             frame.link_context = 1 << 32;
@@ -316,7 +316,7 @@ mod tests {
         assert!(displacement < 0);
         arena.entries_mut(table)[0x100] = displacement as u32;
         let mut frame = Frame::from_cpu(&cpu, 1);
-        frame.memory = core::ptr::from_mut(&mut view).cast();
+        view.attach(&cpu, &mut frame);
         frame.native_entry = dispatch;
         frame.dispatch_entry = finish;
         frame.return_entry = finish;

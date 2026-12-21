@@ -379,24 +379,18 @@ pub(super) unsafe extern "C" fn execute_x87(
     }
 }
 
-/// Operands and CR0 were qualified by generated code. This helper cannot
-/// interpret, access guest memory/devices or inspect stale GPRs/flags/time.
-/// Stores call it only after their native access.
-pub(super) unsafe extern "C" fn execute_mmx(view: *mut View, control: u32, value: u64) {
+/// Only packed arithmetic needs a helper. The native code has qualified
+/// CR0 and supplied the source value, so no guest memory access remains.
+pub(super) unsafe extern "C" fn execute_mmx_binary(view: *mut View, control: u32, value: u64) {
     // SAFETY: the invocation exclusively owns this CPU. Native moves use
     // the MMX array only outside this helper, with no concurrent Rust borrow.
     let fpu = unsafe { &mut (*(*view).cpu).fpu };
     let opcode = control as u8;
     let reg = (control >> 8) as u8;
-    match opcode {
-        0x77 => fpu.emms(),
-        0x7e | 0x7f => fpu.prepare_mmx(),
-        0x6e | 0x6f => fpu.set_mmx(reg, value),
-        _ => fpu.set_mmx(
-            reg,
-            crate::x86::interp::mmx_binary_result(opcode, fpu.mmx(reg), value),
-        ),
-    }
+    fpu.set_mmx(
+        reg,
+        crate::x86::interp::mmx_binary_result(opcode, fpu.mmx(reg), value),
+    );
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1567,10 +1561,10 @@ impl Engine {
                     memory.bus = (bus as *mut HostBus).cast();
                     memory.refill = refill_data_translation as *const () as usize;
                     memory.load_segment = load_cached_segment::<HostBus> as *const () as usize;
-                    memory.mmx = execute_mmx as *const () as usize;
+                    memory.mmx_binary = execute_mmx_binary as *const () as usize;
                     memory.byte_io = byte_io as *const () as usize;
                     memory.last_step = start.wrapping_add(ran).wrapping_add(native_limit - 1);
-                    frame.memory = (&mut memory as *mut View).cast();
+                    memory.attach(cpu, &mut frame);
                     // SAFETY: entry was emitted from these validated bytes;
                     // the exclusive frame and memory view outlive execution.
                     // HostBus issues stable RAM/linear-framebuffer pointers;
@@ -2026,7 +2020,7 @@ mod tests {
     fn dispatch_probe(engine: &mut Engine, cpu: &mut Cpu) -> Frame {
         let mut view = View::new(cpu, false);
         let mut frame = Frame::from_cpu(cpu, 1);
-        frame.memory = core::ptr::from_mut(&mut view).cast();
+        view.attach(cpu, &mut frame);
         frame.native_entry = engine.entry.dispatch;
         frame.dispatch_entry = engine.entry.finish;
         frame.return_entry = engine.entry.finish;
