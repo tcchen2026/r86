@@ -29,7 +29,8 @@ static const char xml_start[] =
     "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"
     "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
     "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
-    "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>"
+    "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
+    "<Priority>0</Priority></Settings>"
     "<Actions Context=\"User\"><Exec><Command><![CDATA[";
 static const char xml_end[] =
     "]]></Command>"

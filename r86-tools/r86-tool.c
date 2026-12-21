@@ -45,7 +45,7 @@ static int own_console;
 static int nt; /* Windows NT family */
 static int win7;
 
-#define TOOL_VERSION 8
+#define TOOL_VERSION 9
 
 /* Output for commands; the installer window and the helper never print. */
 static void open_output(void)
@@ -1819,7 +1819,7 @@ static void open_settings(void)
 {
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT r;
-    char text[64];
+    char text[96];
 
     if (window) {
         ShowWindow(window, SW_RESTORE);
@@ -1850,6 +1850,9 @@ static void open_settings(void)
     SendDlgItemMessageA(window, ID_LOGON, BM_SETCHECK, logon_entry() ? BST_CHECKED : BST_UNCHECKED, 0);
     wsprintfA(text, "r86-tool %u on %s%s.", TOOL_VERSION, windows_name(),
               win7 && win7_admin() ? " (administrator)" : "");
+    if (win7 && helper_running)
+        lstrcatA(text, GetPriorityClass(GetCurrentProcess()) == REALTIME_PRIORITY_CLASS
+                       ? " Realtime priority." : " Below realtime priority.");
     SetDlgItemTextA(window, ID_STATUS, text);
     ShowWindow(window, SW_SHOWNORMAL);
     SetForegroundWindow(window);
@@ -2002,13 +2005,18 @@ static DWORD WINAPI poll_pointer(LPVOID unused)
 {
     struct magic_regs r;
     DWORD hint = 0;
+    unsigned immediate = 0;
 
     (void)unused;
     if (takes_requests)
         report_modes();
+    if (win7)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     /* A timed event wait has Sleep's cadence and also permits a clean stop. */
     while (WaitForSingleObject(stop, hint) == WAIT_TIMEOUT) {
         DWORD changed, flags;
+        if (hint)
+            immediate = 0;
         hint = 100;
         if (!pointer_on) {
             release_buttons();
@@ -2025,6 +2033,10 @@ static DWORD WINAPI poll_pointer(LPVOID unused)
         if (takes_requests && r.i)
             take_requests();
         hint = r.s;
+        /* A continuously refilled queue must let other guest threads run.
+         * Drain up to one full pointer queue before a timed wait. */
+        if (win7 && !hint && ++immediate == 64)
+            hint = 1;
         changed = buttons ^ r.c;
         if (!r.a && !changed)
             continue;
@@ -2089,6 +2101,9 @@ static int helper(int with_icon, int show_settings)
      * process exit so Windows has released the EXE before an update/delete. */
     *pid = GetCurrentProcessId();
     helper_running = 1;
+    /* Direct and post-install starts do not inherit the logon task's priority. */
+    if (win7)
+        SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS);
     if (!with_icon && !show_settings)
         poll_pointer(NULL);
     else {
