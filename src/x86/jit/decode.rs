@@ -133,6 +133,23 @@ pub enum X87Op {
     LoadControl,
     StoreControl,
     StoreI64Pop,
+    LoadF32,
+    LoadI32,
+}
+
+#[cfg(a64_jit)]
+impl X87Op {
+    pub(super) fn bits(self) -> u8 {
+        match self {
+            Self::LoadControl | Self::StoreControl => 16,
+            Self::LoadF32 | Self::LoadI32 => 32,
+            Self::StoreI64Pop => 64,
+        }
+    }
+
+    pub(super) fn is_store(self) -> bool {
+        matches!(self, Self::StoreControl | Self::StoreI64Pop)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -354,7 +371,7 @@ impl Op {
     pub fn reads_memory(self) -> bool {
         match self {
             #[cfg(a64_jit)]
-            Self::X87 { kind, .. } => kind == X87Op::LoadControl,
+            Self::X87 { kind, .. } => !kind.is_store(),
             #[cfg(arm32_pm16)]
             Self::Xlat { .. } => true,
             Self::Mmx { opcode, rm, .. } => !matches!(opcode, 0x7e | 0x7f) && rm.is_memory(),
@@ -392,7 +409,7 @@ impl Op {
     pub fn writes_memory(self) -> bool {
         #[cfg(a64_jit)]
         if let Self::X87 { kind, .. } = self {
-            return kind != X87Op::LoadControl;
+            return kind.is_store();
         }
         matches!(
             self,
@@ -676,17 +693,20 @@ impl Reader<'_> {
             #[cfg(a64_jit)]
             0x9b if self.extended && !self.code16 => Op::Wait,
             #[cfg(a64_jit)]
-            0xd9 | 0xdf if self.extended && !self.code16 => {
-                let width = if opcode == 0xdf { 64 } else { 16 };
-                let (Value::Memory { address, .. }, _, group) = self.read_modrm(width, segment)?
-                else {
-                    return None;
-                };
+            0xd9 | 0xdb | 0xdf if self.extended && !self.code16 => {
+                let group = (self.bytes.get(self.at)? >> 3) & 7;
                 let kind = match (opcode, group) {
+                    (0xd9, 0) => X87Op::LoadF32,
+                    (0xdb, 0) => X87Op::LoadI32,
                     (0xd9, 5) => X87Op::LoadControl,
                     (0xd9, 7) => X87Op::StoreControl,
                     (0xdf, 7) => X87Op::StoreI64Pop,
                     _ => return None,
+                };
+                let (Value::Memory { address, .. }, _, _) =
+                    self.read_modrm(kind.bits(), segment)?
+                else {
+                    return None;
                 };
                 Op::X87 { kind, address }
             }

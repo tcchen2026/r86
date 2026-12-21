@@ -298,7 +298,7 @@ unsafe extern "C" fn byte_io(
     view: *mut View,
     remaining: u64,
     eip: u32,
-    pic_port: u32,
+    out_port: u32,
     operand: u32,
 ) -> u32 {
     // SAFETY: the invocation exclusively owns the view, HostBus and CPU.
@@ -306,18 +306,18 @@ unsafe extern "C" fn byte_io(
     let view = unsafe { &*view };
     let cpu = unsafe { &*view.cpu };
     let bus = unsafe { &mut *view.bus.cast::<HostBus>() };
-    let port = if pic_port == 0 { operand } else { pic_port } as u16;
+    let port = if out_port == 0 { operand } else { out_port } as u16;
     if cpu.cpl() != 0 || !bus.jit_byte_io_allowed(port) {
         return 1 << 31;
     }
     let step = view.last_step.wrapping_sub(remaining);
     bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(eip));
     bus.begin_io_instruction(step, port);
-    let value = if pic_port == 0 {
+    let value = if out_port == 0 {
         bus.io_read_u8(port).expect("infallible HostBus byte read")
     } else {
         bus.io_write_u8(port, operand as u8)
-            .expect("infallible HostBus PIC write");
+            .expect("infallible HostBus byte write");
         0
     };
     let stop =
@@ -355,7 +355,7 @@ pub(super) unsafe extern "C" fn load_cached_segment<B: Bus>(
 }
 
 /// The native guard has already qualified the complete memory access.
-/// A split or faulting store exits before this call and uses the interpreter.
+/// A split or faulting operand exits before this call and uses the interpreter.
 pub(super) unsafe extern "C" fn execute_x87(
     view: *mut View,
     kind: super::decode::X87Op,
@@ -366,17 +366,17 @@ pub(super) unsafe extern "C" fn execute_x87(
     // SAFETY: the invocation owns the CPU. Only FPU state is live here.
     let cpu = unsafe { &mut *(*view).cpu };
     match kind {
-        X87Op::LoadControl => {
-            cpu.fpu.control = interp::normalize_fpu_control_word(value as u16);
-            0
-        }
-        X87Op::StoreControl => u64::from(cpu.fpu.control),
+        X87Op::LoadF32 => interp::fld_m32(cpu, value as u32),
+        X87Op::LoadI32 => interp::fild_m32(cpu, value as u32),
+        X87Op::LoadControl => cpu.fpu.control = interp::normalize_fpu_control_word(value as u16),
+        X87Op::StoreControl => return u64::from(cpu.fpu.control),
         X87Op::StoreI64Pop => {
             let result = interp::prepare_fistp_i64(cpu);
             cpu.fpu.pop();
-            result
+            return result;
         }
     }
+    0
 }
 
 /// Only packed arithmetic needs a helper. The native code has qualified

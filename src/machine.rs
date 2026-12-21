@@ -3189,7 +3189,7 @@ impl HostBus {
         (start, start + self.ram.len() as u32)
     }
 
-    /// Native IN and PIC OUT must preserve all mapping and code proofs.
+    /// Native IN and PIC/PIT OUT must preserve all mapping and code proofs.
     /// PS/2 can change A20. An overlapping USB BAR can advance DMA into RAM.
     #[cfg(a64_jit)]
     pub(crate) fn jit_byte_io_allowed(&self, port: u16) -> bool {
@@ -8390,6 +8390,94 @@ mod host_bus_tests {
 
     #[cfg(a64_jit)]
     #[test]
+    fn jit_pit_latch_and_counter_reads_match_the_interpreter() {
+        for limit in [u32::MAX, 0x100d] {
+            let make = |jit| {
+                let mut cpu = Cpu::new();
+                cpu.enter_protected_flat(0x1000, 0);
+                cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, limit, 0xc09b));
+                cpu.regs[0] = 0x1234_5600;
+                cpu.regs[2] = 0x21; // Immediate ports must ignore DX.
+                cpu.replace_eflags(0x203);
+                let mut bus = HostBus::new(0x10000);
+                bus.pic.write(0x21, 0xff);
+                bus.io_write_u8(0x43, 0x34).unwrap();
+                bus.io_write_u8(0x40, 0x34).unwrap();
+                bus.io_write_u8(0x40, 0x12).unwrap();
+                bus.ram[0x1000..0x100e].copy_from_slice(&[
+                    0xb0, 0, 0xe6, 0x43, // Latch channel 0.
+                    0xe4, 0x40, 0x88, 0xc3, // Low byte to BL.
+                    0xe4, 0x40, 0x88, 0xc7, // High byte to BH.
+                    0xeb, 0xf2, // Repeat.
+                ]);
+                let mut m = Machine::from_parts(cpu, bus, TraceMode::Off, PerfMode::Disabled);
+                m.set_jit_enabled(jit).unwrap();
+                m
+            };
+            let mut native = make(true);
+            let mut reference = make(false);
+            // Admit every entry, then run whole loops across PIT ticks.
+            for _ in 0..7 * (u64::from(crate::x86::jit::runtime::HOT) + 1) {
+                native.run_steps(1).unwrap();
+                reference.run_steps(1).unwrap();
+            }
+            let before = native.jit.as_ref().unwrap().stats.native_steps;
+            for _ in 0..4 {
+                native.run_steps(7 * 33).unwrap();
+                reference.run_steps(7 * 33).unwrap();
+                assert_eq!(native.cpu.eip, 0x1000);
+                assert_eq!(native.cpu.regs, reference.cpu.regs);
+                assert_eq!(
+                    native.cpu.effective_eflags(),
+                    reference.cpu.effective_eflags()
+                );
+                assert_eq!(native.cpu.tsc(), reference.cpu.tsc());
+                assert_eq!(native.bus.current_step, reference.bus.current_step);
+            }
+            assert_eq!(
+                native.jit.as_ref().unwrap().stats.native_steps - before,
+                4 * 7 * 33
+            );
+        }
+    }
+
+    #[cfg(a64_jit)]
+    #[test]
+    fn jit_pit_checks_the_live_cs_limit_before_touching_the_port() {
+        for bytes in [[0xe4, 0x40], [0xe6, 0x43]] {
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x1000, 0);
+            cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x1001, 0xc09b));
+            let mut bus = HostBus::new(0x10000);
+            bus.ram[0x1000..0x1002].copy_from_slice(&bytes);
+            let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+            for step in 0..=u64::from(crate::x86::jit::runtime::HOT) {
+                cpu.eip = 0x1000;
+                engine.run_batch(&mut cpu, &mut bus, step, 1).unwrap();
+                assert_eq!(cpu.eip, 0x1002);
+            }
+            assert!(engine.stats.native_steps > 0);
+            let last_io = bus.current_step;
+            // Same code and context, but now the immediate lies outside CS.
+            cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0x1000, 0xc09b));
+            cpu.eip = 0x1000;
+            let batch = engine
+                .run_batch(&mut cpu, &mut bus, last_io + 1, 1)
+                .unwrap();
+            assert!(matches!(
+                batch.stop,
+                BatchStop::Step {
+                    instruction_eip: 0x1000,
+                    reason: BatchStepStop::Error(StepError::GeneralProtection { code: 0, .. }),
+                    ..
+                }
+            ));
+            assert_eq!(bus.current_step, last_io);
+        }
+    }
+
+    #[cfg(a64_jit)]
+    #[test]
     fn jit_scalar_io_preserves_width_permissions_faults_and_attention() {
         for opcode in [0xe4u8, 0xe5, 0xe6, 0xe7, 0xec, 0xed, 0xee, 0xef] {
             for operand16 in [false, true] {
@@ -8417,6 +8505,8 @@ mod host_bus_tests {
                         bus.ram[0x6066..0x6068].copy_from_slice(&0x80u16.to_le_bytes());
                         let port = if mode == 5 {
                             0x56
+                        } else if opcode == 0xe4 && matches!(mode, 3 | 4) {
+                            0x40
                         } else if opcode == 0xe6 && matches!(mode, 3 | 4) {
                             0x21
                         } else if opcode & 8 == 0 {
@@ -8440,7 +8530,10 @@ mod host_bus_tests {
                         }
                         let mut code = vec![0x43]; // INC EBX commits before I/O.
                         // Exercise the exact native encodings for bitmap denial and #PF.
-                        if !matches!(mode, 3 | 4) || !matches!(opcode, 0xec | 0xe6) || operand16 {
+                        if !matches!(mode, 3 | 4)
+                            || !matches!(opcode, 0xe4 | 0xe6 | 0xec)
+                            || operand16
+                        {
                             code.push(0x64);
                         }
                         if operand16 {

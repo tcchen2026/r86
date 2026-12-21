@@ -3661,9 +3661,8 @@ fn execute_fpu_d9<B: Bus>(
         let dst = decode_rm32(cpu, bus, modrm, address16)?;
         match op {
             0 => {
-                let value = read_fpu_m32(cpu, bus, dst)?;
-                fpu_clear_c1(cpu);
-                cpu.fpu.push(value);
+                let bits = read_rm32(cpu, bus, dst)?;
+                fld_m32(cpu, bits);
             }
             2 => {
                 fpu_clear_c1(cpu);
@@ -3767,9 +3766,8 @@ fn execute_fpu_db<B: Bus>(
     let dst = decode_rm32(cpu, bus, modrm, address16)?;
     match op {
         0 => {
-            let value = read_rm32(cpu, bus, dst)? as i32 as f64;
-            fpu_clear_c1(cpu);
-            cpu.fpu.push(value);
+            let bits = read_rm32(cpu, bus, dst)?;
+            fild_m32(cpu, bits);
         }
         2 => {
             let value = fpu_round_i32_indefinite(cpu.fpu.get(0), cpu.fpu.control);
@@ -13397,6 +13395,17 @@ fn fpu_fxam(cpu: &mut Cpu) {
 
 fn fpu_clear_c1(cpu: &mut Cpu) {
     cpu.fpu.status &= !0x0200;
+}
+
+/// Commit FLD/FILD only after the full memory operand has been read.
+pub(crate) fn fld_m32(cpu: &mut Cpu, bits: u32) {
+    fpu_clear_c1(cpu);
+    cpu.fpu.push(f32::from_bits(bits) as f64);
+}
+
+pub(crate) fn fild_m32(cpu: &mut Cpu, bits: u32) {
+    fpu_clear_c1(cpu);
+    cpu.fpu.push(bits as i32 as f64);
 }
 
 pub(crate) fn normalize_fpu_control_word(value: u16) -> u16 {

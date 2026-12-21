@@ -381,6 +381,37 @@ fn native_mmx_split_operands_resume_without_partial_native_effects() {
 }
 
 #[test]
+fn native_x87_dword_loads_preserve_flags_and_replace_the_stack_slot() {
+    for (opcode, value) in [(0xd9, -0.0_f64), (0xdb, f64::from(i32::MIN))] {
+        // INC EAX, MOVQ MM0,MM1, FLD/FILD [FS:EBX+ESI*2+7], ADC EAX,EDI.
+        compare_mmx(
+            &[
+                0x40, 0x0f, 0x6f, 0xc1, 0x64, opcode, 0x44, 0x73, 7, 0x11, 0xf8,
+            ],
+            8,
+            true,
+        );
+
+        // Last dword on a read-only page. The same bits encode -0.0 or INT_MIN.
+        let bytes = [opcode, 0x03];
+        let code = Fixture::new(&decode::block_extended(&bytes, 0x100, 1));
+        let (mut cpu, mut memory) = setup(&bytes, 1);
+        cpu.regs[3] = 0x6ffc;
+        cpu.fpu.set_integer_image(7, Some(i64::MAX));
+        memory.word(0x5018, 0x8025);
+        memory.word(0x501c, 0);
+        memory.word(0x8ffc, 0x8000_0000);
+        let frame = invoke(&code, &mut cpu, &mut memory, 1);
+        assert_eq!(frame.completed, 1);
+        assert_eq!(cpu.fpu.top, 6);
+        assert_eq!(cpu.fpu.get(0).to_bits(), value.to_bits());
+        assert_eq!(cpu.fpu.integer_image(0), None);
+        assert!(!cpu.fpu.mmx_active);
+        assert_eq!(cpu.fpu.status, 0x405a);
+    }
+}
+
+#[test]
 fn native_x87_control_and_integer_conversion_preserve_flags_and_exact_values() {
     let bytes = [
         0x40, 0x9b, 0xd9, 0x3b, 0x9b, // INC EAX; WAIT; FNSTCW [EBX]; WAIT
@@ -420,29 +451,35 @@ fn native_x87_control_and_integer_conversion_preserve_flags_and_exact_values() {
 }
 
 #[test]
-fn native_x87_split_store_exits_before_changing_the_fpu_or_memory() {
-    let bytes = [0x40, 0xdf, 0x3b, 0x11, 0xf8]; // INC EAX; FISTP qword [EBX]; ADC EAX,EDI
-    let code = Fixture::new(&decode::block_extended(&bytes, 0x100, 64));
-    for flags in [0, 0x67] {
-        let make = || {
-            let (mut cpu, mut bus) = setup(&bytes, 4);
-            cpu.regs[3] = 0x6ffc;
-            bus.word(0x501c, 0xb000 | flags);
-            (cpu, bus)
-        };
-        let (mut expected, mut reference) = make();
-        let (mut actual, mut memory) = make();
-        let before = memory.0.clone();
-        let frame = invoke(&code, &mut actual, &mut memory, 3);
-        assert_eq!((frame.completed, frame.eip), (1, 0x101));
-        assert_eq!(actual.fpu.top, expected.fpu.top);
-        assert_eq!(actual.fpu.status, expected.fpu.status);
-        assert_eq!(memory.0, before);
-        let resumed = Interpreter::run_batch(&mut actual, &mut memory, 1, 2);
-        let full = Interpreter::run_batch(&mut expected, &mut reference, 0, 3);
-        assert_eq!(resumed.stop, full.stop);
-        same(&actual, &expected);
-        assert_eq!(memory.0, reference.0);
+fn native_x87_split_operands_exit_before_changing_the_fpu_or_memory() {
+    for (opcode, modrm, offset) in [
+        (0xd9, 0x03, 0x6ffe), // FLD m32
+        (0xdb, 0x03, 0x6ffe), // FILD m32
+        (0xdf, 0x3b, 0x6ffc), // FISTP m64
+    ] {
+        let bytes = [0x40, opcode, modrm, 0x11, 0xf8];
+        let code = Fixture::new(&decode::block_extended(&bytes, 0x100, 64));
+        for flags in [0, 0x67] {
+            let make = || {
+                let (mut cpu, mut bus) = setup(&bytes, 4);
+                cpu.regs[3] = offset;
+                bus.word(0x501c, 0xb000 | flags);
+                (cpu, bus)
+            };
+            let (mut expected, mut reference) = make();
+            let (mut actual, mut memory) = make();
+            let before = memory.0.clone();
+            let frame = invoke(&code, &mut actual, &mut memory, 3);
+            assert_eq!((frame.completed, frame.eip), (1, 0x101));
+            assert_eq!(actual.fpu.top, expected.fpu.top);
+            assert_eq!(actual.fpu.status, expected.fpu.status);
+            assert_eq!(memory.0, before);
+            let resumed = Interpreter::run_batch(&mut actual, &mut memory, 1, 2);
+            let full = Interpreter::run_batch(&mut expected, &mut reference, 0, 3);
+            assert_eq!(resumed.stop, full.stop);
+            same(&actual, &expected);
+            assert_eq!(memory.0, reference.0);
+        }
     }
 }
 
@@ -510,7 +547,13 @@ fn native_x87_unavailable_exits_at_the_first_fp_instruction() {
         error,
     );
     for control in [CR0_TS, CR0_EM] {
-        for [op, rm] in [[0xd9, 0x2b], [0xd9, 0x3b], [0xdf, 0x3b]] {
+        for [op, rm] in [
+            [0xd9, 0x03],
+            [0xdb, 0x03],
+            [0xd9, 0x2b],
+            [0xd9, 0x3b],
+            [0xdf, 0x3b],
+        ] {
             fault_case(&[0x40, op, rm, 0x90], control, 0, false, error);
         }
     }

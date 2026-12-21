@@ -3,7 +3,7 @@
 //!
 //! The optional machine engine prioritizes 32-bit Windows hot paths. It executes
 //! guarded integer and memory blocks, including MMX moves and EMMS. It calls
-//! helpers for packed arithmetic, x87 control and integer conversion, and
+//! helpers for packed arithmetic, x87 loads, control and integer conversion, and
 //! selected byte I/O. Other instructions use the interpreter.
 //! Boot success alone does not establish translation correctness, native support
 //! for the full ISA, or performance of sustained Windows XP applications.

@@ -418,8 +418,14 @@ fn restore_call(a: &mut Assembler) {
 /// The helper sees only a scalar. Keep the qualified destination in the
 /// unused last slot of save_call's frame across the call.
 #[cfg(a64_jit)]
-pub(super) fn x87(a: &mut Assembler, kind: super::decode::X87Op, access: Access) {
-    let store = kind != super::decode::X87Op::LoadControl;
+pub(super) fn x87(
+    a: &mut Assembler,
+    kind: super::decode::X87Op,
+    address: Address,
+    guard: Guard<'_>,
+) {
+    let store = kind.is_store();
+    let access = prepare(a, address, kind.bits(), store, guard);
     let operand = Reg::new(2);
     save_call(a);
     if store {
@@ -441,21 +447,34 @@ pub(super) fn x87(a: &mut Assembler, kind: super::decode::X87Op, access: Access)
     restore_call(a);
 }
 
-/// IN AL,DX or OUT imm8,AL. The host sees explicit operands and the
-/// remaining budget. A declined access has no effect. An attention exit
-/// follows the committed access, including the new AL for IN.
 #[cfg(a64_jit)]
-pub(super) fn byte_io(a: &mut Assembler, eip: u32, out: Option<u8>, miss: Label, stop: Label) {
+pub(super) enum ByteIo {
+    InDx,
+    InImm(u8),
+    OutImm(u8),
+}
+
+/// Pass the output port and AL for OUT, or zero and the input port for IN.
+/// On a miss nothing has committed. On an attention exit AL is already current.
+#[cfg(a64_jit)]
+pub(super) fn byte_io(a: &mut Assembler, eip: u32, io: ByteIo, miss: Label, stop: Label) {
     use super::frame::{BUDGET, guest_reg};
     save_call(a);
     a.mov(Reg::new(1), BUDGET, true);
     a.mov_imm(Reg::new(2), eip.into(), false);
-    if let Some(port) = out {
-        a.mov_imm(Reg::new(3), port.into(), false);
-        a.mov(Reg::new(4), guest_reg(0), false);
-    } else {
-        a.mov(Reg::new(3), ZR, false);
-        a.mov(Reg::new(4), guest_reg(2), false);
+    match io {
+        ByteIo::InDx => {
+            a.mov(Reg::new(3), ZR, false);
+            a.mov(Reg::new(4), guest_reg(2), false);
+        }
+        ByteIo::InImm(port) => {
+            a.mov(Reg::new(3), ZR, false);
+            a.mov_imm(Reg::new(4), port.into(), false);
+        }
+        ByteIo::OutImm(port) => {
+            a.mov_imm(Reg::new(3), port.into(), false);
+            a.mov(Reg::new(4), guest_reg(0), false);
+        }
     }
     view_load(a, Reg::new(5), offset_of!(View, byte_io) as u32, 3);
     a.mov(Reg::new(0), VIEW, true);
@@ -464,7 +483,7 @@ pub(super) fn byte_io(a: &mut Assembler, eip: u32, out: Option<u8>, miss: Label,
     super::frame::poison_helper_return(a, true);
     restore_call(a);
     a.tbz(Reg::new(0), 31, true, miss);
-    if out.is_none() {
+    if !matches!(io, ByteIo::OutImm(_)) {
         a.bfi32(guest_reg(0), Reg::new(0), 0, 8);
     }
     a.tbz(Reg::new(0), 8, true, stop);

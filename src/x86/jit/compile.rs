@@ -1369,18 +1369,24 @@ pub(super) fn single_entry(
     facts: u32,
     page: super::links::Page,
 ) -> Result<Option<CompiledBlock>, EmitError> {
+    use soft::ByteIo;
     enum Single {
         SplitJcc(u8),
-        ByteIo(Option<u8>),
+        Io(ByteIo),
     }
-    if facts & (soft::CODE16 | soft::LIMITED_CS) != 0 {
+    if facts & soft::CODE16 != 0 {
         return Ok(None);
     }
+    let limited_cs = facts & soft::LIMITED_CS != 0;
     let (op, len) = match bytes {
+        // The PIT latch and counter reads also run in limited PM32 code.
+        [0xe4, 0x40, ..] => (Single::Io(ByteIo::InImm(0x40)), 2),
+        [0xe6, 0x43, ..] => (Single::Io(ByteIo::OutImm(0x43)), 2),
+        _ if limited_cs => return Ok(None),
         [op @ 0x70..=0x7f] => (Single::SplitJcc(op & 15), 2),
         [0x0f, op @ 0x80..=0x8f, ..] if bytes.len() < 6 => (Single::SplitJcc(op & 15), 6),
-        [0xec, ..] => (Single::ByteIo(None), 1),
-        [0xe6, port @ (0x20 | 0x21 | 0xa0 | 0xa1), ..] => (Single::ByteIo(Some(*port)), 2),
+        [0xec, ..] => (Single::Io(ByteIo::InDx), 1),
+        [0xe6, port @ (0x20 | 0x21 | 0xa0 | 0xa1), ..] => (Single::Io(ByteIo::OutImm(*port)), 2),
         _ => return Ok(None),
     };
     let Some(next) = eip.checked_add(len) else {
@@ -1395,6 +1401,12 @@ pub(super) fn single_entry(
     let done = a.label();
     a.add_sub_imm(BUDGET, BUDGET, 1, true, true, true);
     a.b_cond(Cond::Cc, budget);
+    let code_exit = limited_cs.then(|| a.label());
+    if let Some(fail) = code_exit {
+        // CS can shrink between invocations. Check the immediate byte before I/O.
+        a.mov_imm(TMP, u64::from(next - 1), false);
+        soft::code_limit(&mut a, TMP, fail);
+    }
     let cold_word = match op {
         Single::SplitJcc(condition) => {
             // An untaken Jcc needs no displacement value. Dispatch to the next
@@ -1405,9 +1417,9 @@ pub(super) fn single_entry(
             super::links::emit_dispatch(&mut a, miss);
             a.offset() / 4
         }
-        Single::ByteIo(out) => {
+        Single::Io(io) => {
             let attention = a.label();
-            soft::byte_io(&mut a, eip, out, miss, attention);
+            soft::byte_io(&mut a, eip, io, miss, attention);
             emit_edge(&mut a, Some(page), Some(next), false, done, &mut edges);
             let cold = a.offset() / 4;
             a.flush_tails();
@@ -1418,6 +1430,11 @@ pub(super) fn single_entry(
             cold
         }
     };
+    if let Some(fail) = code_exit {
+        a.bind(fail);
+        a.mov_imm(LHS, 7, false);
+        a.b(refund);
+    }
     a.bind(miss);
     a.mov_imm(LHS, 8, false);
     a.b(refund);
@@ -1566,13 +1583,9 @@ pub fn block(
             Op::Wait => {}
             #[cfg(a64_jit)]
             Op::X87 { kind, address } => {
-                use super::decode::X87Op;
                 mmx_ready = false;
                 let site = site.as_ref().unwrap();
-                let bits = if kind == X87Op::StoreI64Pop { 64 } else { 16 };
-                let write = kind != X87Op::LoadControl;
-                let access = soft::prepare(&mut a, address, bits, write, site.guard());
-                soft::x87(&mut a, kind, access);
+                soft::x87(&mut a, kind, address, site.guard());
             }
             Op::Mmx { opcode: 0x77, .. } => {
                 soft::emms(&mut a);
