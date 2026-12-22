@@ -40,6 +40,7 @@ final class Session {
         let folders = machine.network && machine.sharedFolder ? machine.sharedFolders : []
         let scopes = Bookmarks.accessFolders(folders, in: machine.directory)
         var error: UnsafeMutablePointer<CChar>?
+        var diskAccessDenied = false
         let mode = R86.recommendedMode
         var started: OpaquePointer?
         #if os(iOS)
@@ -51,12 +52,13 @@ final class Session {
         #endif
         if started == nil && error == nil {
             started = r86_vm_start(machine.directory, R86.firmware, R86.logs.path,
-                                   mode.width, mode.height, &error)
+                                   mode.width, mode.height, &error, &diskAccessDenied)
         }
         guard let vm = started else {
             scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             scopes.forEach { $0.stopAccessingSecurityScopedResource() }
-            throw R86Error(message: R86.take(error) ?? "Cannot start \(machine.name)")
+            throw R86Error(message: R86.take(error) ?? "Cannot start \(machine.name)",
+                           diskAccessDenied: diskAccessDenied)
         }
         self.vm = vm
         self.directory = machine.directory

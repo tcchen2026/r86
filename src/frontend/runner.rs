@@ -21,7 +21,7 @@ use r86::network::UserNetwork;
 
 use super::keys::{self, InputKey};
 use super::run_log;
-use super::vm_store::{TOOLS_ISO, Vm};
+use super::vm_store::{StartError, TOOLS_ISO, Vm};
 use super::ws_frontend::Remote;
 
 #[path = "vm_control.rs"]
@@ -158,7 +158,7 @@ impl Running {
         firmware: PathBuf,
         logs: PathBuf,
         recommended_mode: Option<DisplayMode>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StartError> {
         let lock_file = super::vm_store::lock_vm(&vm.directory)?;
         let no_jit = std::env::args().any(|arg| arg == "--no-jit");
         let shared = Shared::new();
@@ -171,7 +171,7 @@ impl Running {
                 run_log::start(&logs, &config);
                 // MAP_JIT ownership starts here, including partial startup
                 // failures. Machine/Engine never move between app/core threads.
-                let core = (|| -> Result<Core, String> {
+                let core = (|| -> Result<Core, StartError> {
                     set_core_qos()?;
                     let mut machine = config.machine(&firmware, "vgabios-stdvga.bin")?;
                     #[cfg(feature = "apple")]
@@ -206,7 +206,7 @@ impl Running {
                         }
                     }
                     Err(error) => {
-                        run_log::fatal(&error, None, None);
+                        run_log::fatal(&error.message, None, None);
                         let _ = ready.send(Err(error));
                     }
                 }
@@ -217,7 +217,7 @@ impl Running {
         // on the app thread. Stop/reset/media commands already use Shared.input.
         let _engine = match started
             .recv()
-            .unwrap_or_else(|_| Err("VM thread failed during startup".into()))
+            .unwrap_or_else(|_| Err("VM thread failed during startup".to_string().into()))
         {
             Ok(engine) => engine,
             Err(error) => {

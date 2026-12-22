@@ -70,9 +70,10 @@ void r86_string_free(char *s);
 // Running VMs. Each owns its core or web-host thread.
 // A fatal error's report goes to logs/<VM folder>.log.
 // Recommended resolution for a fresh tools install, at 16 bpp. Use 0,0 for none.
+// Optional disk_access_denied reports permission failures opening the hard disk.
 R86Vm *r86_vm_start(const char *directory, const char *firmware, const char *logs,
                     uint16_t recommended_width, uint16_t recommended_height,
-                    char **error);
+                    char **error, bool *disk_access_denied);
 // Web engine (iOS): the page owns CPU/RAM/devices/screen; this library
 // owns disks and serves them on 127.0.0.1. Selects auto or jit with at most
 // 512 MiB. NULL with *error == NULL: call r86_vm_start.

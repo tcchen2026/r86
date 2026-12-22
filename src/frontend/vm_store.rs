@@ -18,6 +18,28 @@ pub const CONFIG: &str = "vm.toml";
 pub const BIOS: &str = "bios.bin";
 pub const TOOLS_ISO: &str = "r86_tools.iso";
 
+/// Only a permission error opening the hard disk can be fixed by reauthorizing it.
+#[derive(Debug)]
+pub struct StartError {
+    pub message: String,
+    pub disk_access_denied: bool,
+}
+
+impl From<String> for StartError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            disk_access_denied: false,
+        }
+    }
+}
+
+impl From<StartError> for String {
+    fn from(error: StartError) -> Self {
+        error.message
+    }
+}
+
 // vm.toml used "interp" for the old host-dependent automatic default.
 // Explicit interpretation is stored as "interpreter"; CLI aliases are separate.
 fn stored_engine(engine: &str) -> &str {
@@ -709,7 +731,7 @@ impl Vm {
     /// (frontends may ship a VGA BIOS with extra modes for their screen).
     /// The caller holds the VM lock for the machine's lifetime and flushes
     /// its disks when done.
-    pub fn machine(&self, firmware: &Path, vga_bios: &str) -> Result<Machine, String> {
+    pub fn machine(&self, firmware: &Path, vga_bios: &str) -> Result<Machine, StartError> {
         self.validate()?;
         let read = |path: &Path| {
             fs::read(path).map_err(|err| format!("Cannot read {}: {err}", path.display()))
@@ -733,8 +755,12 @@ impl Vm {
         let writable = true;
         #[cfg(not(target_os = "horizon"))]
         let writable = !self.frozen;
-        let disk = Disk::open(&self.disk, writable)
-            .map_err(|err| format!("Cannot open disk {}: {err}", self.disk.display()))?;
+        let disk = Disk::open(&self.disk, writable).map_err(|err| StartError {
+            message: format!("Cannot open disk {}: {err}", self.disk.display()),
+            disk_access_denied: matches!(
+                err, r86::disk::DiskError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+        })?;
         #[cfg(not(target_os = "horizon"))]
         let disk = if self.frozen { disk.frozen() } else { disk };
         machine.attach_disk(disk);

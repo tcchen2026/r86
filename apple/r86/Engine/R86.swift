@@ -5,6 +5,7 @@ import UIKit
 
 struct R86Error: LocalizedError {
     let message: String
+    var diskAccessDenied = false
     var errorDescription: String? { message }
 }
 
@@ -220,6 +221,24 @@ enum Bookmarks {
         }
     }
 
+    #if os(macOS)
+    /// Reauthorizing the configured path only refreshes its bookmark.
+    /// An explicit change in Settings also updates the stopped VM.
+    static func updateDisk(_ url: URL, for machine: Machine, changePath: Bool) throws {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let path = changePath ? url.path : machine.disk
+        let old = load(machine.directory)
+        var updated = old
+        updated[machine.disk] = nil
+        updated[path] = try url.bookmarkData(options: creation, includingResourceValuesForKeys: nil,
+                                             relativeTo: nil)
+        try commit(updated, replacing: old, in: machine.directory) {
+            if path != machine.disk { try R86.set(machine.id, "disk", path) }
+        }
+    }
+    #endif
+
     /// Keep folder grants separate from disk and CD bookmarks. Replace them
     /// together so removing a share also removes its persistent access.
     static func updateFolders(in directory: String, folders: [SharedFolder], picked: [String: URL],
@@ -237,6 +256,11 @@ enum Bookmarks {
             updated[key] = try url.bookmarkData(options: creation, includingResourceValuesForKeys: nil,
                                                 relativeTo: nil)
         }
+        try commit(updated, replacing: old, in: directory, apply: apply)
+    }
+
+    private static func commit(_ updated: [String: Data], replacing old: [String: Data],
+                               in directory: String, apply: () throws -> Void) throws {
         let fileURL = file(directory)
         if old != updated { try PropertyListEncoder().encode(updated).write(to: fileURL, options: .atomic) }
         do {

@@ -392,7 +392,7 @@ pub unsafe extern "C" fn r86_library_import(
 }
 
 /// Change one setting of a stopped VM. Keys and values as in vm.toml:
-/// os, memory-mib, boot-order, iso ("" ejects), cdrom, scale, volume,
+/// os, memory-mib, boot-order, disk, iso ("" ejects), cdrom, scale, volume,
 /// network, notes, cpu-engine (auto | jit | interpreter; legacy interp means auto).
 ///
 /// # Safety
@@ -414,6 +414,16 @@ pub unsafe extern "C" fn r86_library_set(
                 "os" => vm.os = guest_os::by_name(&value).name.into(),
                 "memory-mib" => vm.memory = number()?,
                 "boot-order" => vm.boot_order = value,
+                "disk" => {
+                    let path = PathBuf::from(value);
+                    if !path.is_absolute() {
+                        return Err("Choose an existing disk image.".into());
+                    }
+                    let disk = r86::disk::Disk::open(&path, false)
+                        .map_err(|err| format!("Cannot open the selected disk: {err}"))?;
+                    vm.disk_mib = disk.sectors().div_ceil(2048);
+                    vm.disk = path;
+                }
                 "iso" => vm.iso = (!value.is_empty()).then(|| PathBuf::from(&value)),
                 "cdrom" => vm.cdrom = flag()?,
                 "scale" => vm.scale = value,
@@ -505,8 +515,8 @@ pub unsafe extern "C" fn r86_string_free(s: *mut c_char) {
 /// error string in `*error`. The recommendation is 16 bpp; (0, 0) means none.
 ///
 /// # Safety
-/// `directory`, `firmware` and `logs` are valid C strings; `error` is
-/// writable.
+/// `directory`, `firmware` and `logs` are valid C strings. `error` is writable
+/// and `disk_access_denied` is null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn r86_vm_start(
     directory: *const c_char,
@@ -515,24 +525,32 @@ pub unsafe extern "C" fn r86_vm_start(
     recommended_width: u16,
     recommended_height: u16,
     error: *mut *mut c_char,
+    disk_access_denied: *mut bool,
 ) -> *mut R86Vm {
     // SAFETY: forwarded caller contract.
     let (directory, firmware, logs) = unsafe { (text(directory), text(firmware), text(logs)) };
     let path = |s: Option<String>| PathBuf::from(s.unwrap_or_default());
-    let recommended_mode = match (recommended_width, recommended_height) {
-        (0, 0) => Ok(None),
-        (0, _) | (_, 0) => Err("Recommended width and height must both be set or both zero".into()),
-        (width, height) => Ok(Some((width, height, 16))),
-    };
-    let started = recommended_mode.and_then(|mode| {
-        Vm::load(path(directory))
-            .and_then(|vm| Running::start(vm, path(firmware), path(logs), mode))
-    });
+    let started = (|| {
+        let mode = match (recommended_width, recommended_height) {
+            (0, 0) => None,
+            (0, _) | (_, 0) => {
+                return Err("Recommended width and height must both be set or both zero"
+                    .to_string()
+                    .into());
+            }
+            (width, height) => Some((width, height, 16)),
+        };
+        Running::start(Vm::load(path(directory))?, path(firmware), path(logs), mode)
+    })();
+    if !disk_access_denied.is_null() {
+        // SAFETY: the caller supplied a writable flag.
+        unsafe { *disk_access_denied = matches!(&started, Err(e) if e.disk_access_denied) };
+    }
     match started {
         Ok(running) => Box::into_raw(Box::new(R86Vm(running))),
         Err(err) => {
             // SAFETY: the caller passes a writable pointer.
-            unsafe { *error = out(err) };
+            unsafe { *error = out(err.message) };
             std::ptr::null_mut()
         }
     }
@@ -865,6 +883,40 @@ pub unsafe extern "C" fn r86_vm_audio_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_disk_requires_a_stopped_vm_and_a_valid_image() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("r86-change-disk-{}", std::process::id()));
+        let mut vm = Vm::new(&root, "VM".into(), guest_os::by_name("Windows 98"));
+        vm.disk_mib = 1;
+        vm.create_blank().unwrap();
+        let other = root.join("VM.vhd");
+        let directory = CString::new(vm.directory.to_str().unwrap()).unwrap();
+        let image = CString::new(other.to_str().unwrap()).unwrap();
+        let change = || {
+            // SAFETY: the strings live across the call and we own any returned message.
+            let error =
+                unsafe { r86_library_set(directory.as_ptr(), c"disk".as_ptr(), image.as_ptr()) };
+            if error.is_null() {
+                return true;
+            }
+            unsafe { r86_string_free(error) };
+            false
+        };
+        assert!(!change());
+        r86::disk::Disk::create_vhd(&other, 3 << 20).unwrap();
+        let lock = vm_store::lock_vm(&vm.directory).unwrap();
+        assert!(!change());
+        assert_eq!(Vm::load(vm.directory.clone()).unwrap().disk, vm.disk);
+        drop(lock);
+        assert!(change());
+        let saved = Vm::load(vm.directory.clone()).unwrap();
+        assert_eq!(saved.disk, other);
+        assert_eq!(saved.disk_mib, 3);
+        assert!(vm.disk.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn shared_folders_round_trip_and_reject_invalid_replacements() {

@@ -20,7 +20,8 @@ private enum VMProbe {
 func probeStart(_ directory: UnsafePointer<CChar>?, _ firmware: UnsafePointer<CChar>?,
                 _ logs: UnsafePointer<CChar>?,
                 _ width: UInt16, _ height: UInt16,
-                _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> OpaquePointer? {
+                _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+                _ diskAccessDenied: UnsafeMutablePointer<Bool>?) -> OpaquePointer? {
     // Tokens are never dereferenced by the recording API.
     let vm = OpaquePointer(bitPattern: VMProbe.next)!
     VMProbe.next += 1

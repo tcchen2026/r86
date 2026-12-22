@@ -81,7 +81,15 @@ final class Library {
             return
         }
         do {
-            #if os(iOS)
+            #if os(macOS)
+            do {
+                sessions[id] = try Session(machine: m)
+            } catch let error as R86Error where error.diskAccessDenied && !m.disk.hasPrefix(m.directory + "/") {
+                guard let url = DiskImage.choose(for: m, reauthorizing: true) else { return }
+                try Bookmarks.updateDisk(url, for: m, changePath: false)
+                sessions[id] = try Session(machine: m)
+            }
+            #elseif os(iOS)
             sessions[id] = try Session(machine: m, fast: Preferences.shared.fastMode && !fastUnavailable)
             #else
             sessions[id] = try Session(machine: m)

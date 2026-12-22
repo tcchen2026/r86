@@ -19,6 +19,10 @@ struct EditMachineSheet: View {
     @State private var bootFromCD: Bool
     @State private var iso: String?
     @State private var newISO: URL?
+    #if os(macOS)
+    @State private var newDisk: URL?
+    @State private var diskError: String?
+    #endif
     @State private var network: Bool
     @State private var sharedFolder: Bool
     @State private var folders: [SharedFolder]
@@ -133,6 +137,26 @@ struct EditMachineSheet: View {
         #endif
 
         Section("Drives") {
+            #if os(macOS)
+            LabeledContent("Hard disk") {
+                let disk = newDisk ?? URL(filePath: original.disk, directoryHint: .notDirectory)
+                HStack(spacing: 8) {
+                    Text(disk.lastPathComponent)
+                        .font(.callout.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                        .help(disk.path)
+                    Button("Change…") {
+                        if let url = DiskImage.choose(for: original, reauthorizing: false) {
+                            newDisk = url
+                            diskError = nil
+                        }
+                    }
+                }
+            }
+            if let diskError { Text(diskError).foregroundStyle(.red) }
+            #endif
             LabeledContent("CD image") {
                 HStack(spacing: 8) {
                     Text(iso.map { URL(filePath: $0).lastPathComponent } ?? "Empty")
@@ -190,6 +214,17 @@ struct EditMachineSheet: View {
             if volume != original.volume { library.setVolume(original.id, volume) }
             return true
         }
+        #if os(macOS)
+        if let newDisk {
+            do {
+                try Bookmarks.updateDisk(newDisk, for: original, changePath: true)
+                library.reload()
+            } catch {
+                diskError = error.localizedDescription
+                return false
+            }
+        }
+        #endif
         if let newISO {
             let accessing = newISO.startAccessingSecurityScopedResource()
             library.remember(newISO, for: original.id)

@@ -134,7 +134,7 @@ JNIEXPORT jlong JNICALL NATIVE(nStart)(JNIEnv *env, jclass c, jbyteArray directo
                                       jint height, jobjectArray error) {
     char *d = text(env, directory), *f = text(env, firmware), *l = text(env, logs);
     char *message = NULL;
-    R86Vm *started = r86_vm_start(d, f, l, (uint16_t)width, (uint16_t)height, &message);
+    R86Vm *started = r86_vm_start(d, f, l, (uint16_t)width, (uint16_t)height, &message, NULL);
     free(d);
     free(f);
     free(l);
