@@ -1,6 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(iOS)
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
 import WatchConnectivity
 #endif
 
@@ -214,8 +216,10 @@ private struct SharedFolderSection: View {
     @Binding var folders: [SharedFolder]
     @Binding var picked: [String: URL]
     @Binding var error: String?
+    #if os(iOS)
     @State private var choosing = false
     @State private var replacing: String?
+    #endif
 
     var body: some View {
         Section {
@@ -223,15 +227,24 @@ private struct SharedFolderSection: View {
             ForEach($folders) { $folder in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Z:\\").foregroundStyle(.secondary)
+                        Text("Z:\\").foregroundStyle(.secondary).fixedSize()
                         TextField("Windows folder name", text: $folder.name)
-                        Toggle("Read only", isOn: $folder.readOnly).fixedSize()
+                            #if os(macOS)
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            #endif
+                        Toggle("Read only", isOn: $folder.readOnly)
+                            #if os(macOS)
+                            .toggleStyle(.checkbox)
+                            #endif
+                            .fixedSize()
                     }
                     HStack {
                         Text(folder.path).lineLimit(1).truncationMode(.middle)
                             .font(.caption).foregroundStyle(.secondary)
+                            .help(folder.path)
                         Spacer()
-                        Button("Change…") { replacing = folder.path; choosing = true }
+                        Button("Change…") { chooseFolder(replacing: folder.path) }
                         Button("Remove", role: .destructive) {
                             let path = folder.path
                             folders.removeAll { $0.path == path }
@@ -244,8 +257,7 @@ private struct SharedFolderSection: View {
                 .padding(.vertical, 4)
             }
             Button("Add Folder…", systemImage: "folder.badge.plus") {
-                replacing = nil
-                choosing = true
+                chooseFolder()
             }
             if let error { Text(error).foregroundStyle(.red) }
         } header: {
@@ -259,25 +271,51 @@ private struct SharedFolderSection: View {
                 Text("Writable folders allow Windows to change and delete host files.")
             }
         }
+        #if os(iOS)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
-            do {
-                let url = try result.get()
-                guard !folders.contains(where: { $0.path == url.path && $0.path != replacing }) else {
-                    error = "This folder is already shared."
-                    return
-                }
-                if let replacing, let i = folders.firstIndex(where: { $0.path == replacing }) {
-                    if url.path != replacing { folders[i].readOnly = true }
-                    folders[i].path = url.path
-                    picked[replacing] = nil
-                } else {
-                    folders.append(SharedFolder(name: url.lastPathComponent, path: url.path, readOnly: true))
-                }
-                picked[url.path] = url
-                error = nil
-            } catch {
-                self.error = error.localizedDescription
+            switch result {
+            case .success(let url): useFolder(url, replacing: replacing)
+            case .failure(let failure): error = failure.localizedDescription
             }
         }
+        #endif
+    }
+
+    private func chooseFolder(replacing path: String? = nil) {
+        #if os(macOS)
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            useFolder(url, replacing: path)
+        }
+        if let window = NSApp.currentEvent?.window ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+        #else
+        replacing = path
+        choosing = true
+        #endif
+    }
+
+    private func useFolder(_ url: URL, replacing: String?) {
+        guard !folders.contains(where: { $0.path == url.path && $0.path != replacing }) else {
+            error = "This folder is already shared."
+            return
+        }
+        if let replacing, let i = folders.firstIndex(where: { $0.path == replacing }) {
+            if url.path != replacing { folders[i].readOnly = true }
+            folders[i].path = url.path
+            picked[replacing] = nil
+        } else {
+            folders.append(SharedFolder(name: url.lastPathComponent, path: url.path, readOnly: true))
+        }
+        picked[url.path] = url
+        error = nil
     }
 }
