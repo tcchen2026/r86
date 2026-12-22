@@ -21,7 +21,7 @@ use r86::network::UserNetwork;
 
 use super::keys::{self, InputKey};
 use super::run_log;
-use super::vm_store::Vm;
+use super::vm_store::{TOOLS_ISO, Vm};
 use super::ws_frontend::Remote;
 
 #[path = "vm_control.rs"]
@@ -30,8 +30,6 @@ mod vm_control;
 const SLICE_STEPS: u64 = 200_000;
 /// About a quarter second of 48 kHz stereo; older samples are dropped.
 const AUDIO_SAMPLES: usize = 48_000 / 4 * 2;
-/// The guest tools disc beside the firmware, for the console's media tools.
-const TOOLS_ISO: &str = "r86_tools.iso";
 /// Remote management listens on the first free port.
 const REMOTE_PORTS: std::ops::RangeInclusive<u16> = 8086..=8095;
 /// The longest a waiting core leaves a connected browser's requests queued.
@@ -84,6 +82,8 @@ pub struct Frame {
 
 pub struct Status {
     pub state: State,
+    #[cfg(feature = "apple")]
+    pub cd_at_boot: bool,
     /// Guest instructions per second over the latest reporting interval.
     pub ips: u64,
     pub messages: VecDeque<String>,
@@ -132,6 +132,8 @@ impl Shared {
             audio: Mutex::default(),
             status: Mutex::new(Status {
                 state: State::Running,
+                #[cfg(feature = "apple")]
+                cd_at_boot: false,
                 ips: 0,
                 messages: VecDeque::new(),
                 remote: None,
@@ -172,6 +174,11 @@ impl Running {
                 let core = (|| -> Result<Core, String> {
                     set_core_qos()?;
                     let mut machine = config.machine(&firmware, "vgabios-stdvga.bin")?;
+                    #[cfg(feature = "apple")]
+                    {
+                        lock(&thread_shared.status).cd_at_boot =
+                            machine.cdrom_state().is_some_and(|cd| cd.inserted);
+                    }
                     vm_control::prepare(&mut machine, recommended_mode);
                     let network = vm.attach_network(&mut machine, |warning| {
                         lock(&thread_shared.status).messages.push_back(warning);
@@ -662,7 +669,7 @@ impl Core {
                     let name = iso.as_deref().and_then(Path::file_name);
                     let name = name.map_or("ejected or in memory".into(), |n| n.to_string_lossy());
                     self.event(&format!("CD from the web console: {name}"));
-                    Self::save_cd(&mut self.vm, &self.tools_iso, iso)?;
+                    self.vm.save_cd_locked(&self.tools_iso, iso)?;
                 }
             }
             if self.machine.powered_off() {
@@ -757,15 +764,6 @@ impl Core {
         }
     }
 
-    /// The running machine holds the open disc. An AppImage mount goes away
-    /// at exit, so the next session must not try to reopen its tools path.
-    fn save_cd(vm: &mut Vm, tools: &Path, path: Option<PathBuf>) -> Result<(), String> {
-        vm.cdrom = true;
-        vm.iso = path
-            .filter(|p| !cfg!(all(target_os = "linux", feature = "gtk-frontend")) || p != tools);
-        vm.save_locked()
-    }
-
     fn apply(&mut self, command: Command) -> Result<(), String> {
         // A window can still have input or controls queued during shutdown.
         if self.machine.powered_off()
@@ -853,7 +851,7 @@ impl Core {
                                 remote.media_changed(&self.machine, name);
                             }
                             let inserted = path.is_some();
-                            Self::save_cd(&mut self.vm, &self.tools_iso, path)?;
+                            self.vm.save_cd_locked(&self.tools_iso, path)?;
                             if inserted {
                                 "CD inserted".into()
                             } else {

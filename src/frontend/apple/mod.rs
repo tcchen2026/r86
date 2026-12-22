@@ -52,6 +52,7 @@ pub struct R86Vm(Running);
 pub struct R86Status {
     /// 0 running, 1 paused, 2 off, 3 failed, 4 off with a live web console.
     pub state: u32,
+    pub cd_at_boot: bool,
     pub instructions_per_second: u64,
 }
 
@@ -777,6 +778,7 @@ pub unsafe extern "C" fn r86_vm_status(vm: *const R86Vm, status: *mut R86Status)
     unsafe {
         *status = R86Status {
             state: s.state as u32,
+            cd_at_boot: s.cd_at_boot,
             instructions_per_second: s.ips,
         }
     };

@@ -16,6 +16,7 @@ use super::guest_os::OsPreset;
 
 pub const CONFIG: &str = "vm.toml";
 pub const BIOS: &str = "bios.bin";
+pub const TOOLS_ISO: &str = "r86_tools.iso";
 
 // vm.toml used "interp" for the old host-dependent automatic default.
 // Explicit interpretation is stored as "interpreter"; CLI aliases are separate.
@@ -437,6 +438,24 @@ impl Vm {
         self.write_config()
     }
 
+    /// The tools disc is temporary. Keep the saved CD intact even if another
+    /// setting is saved while the guest has the tools disc mounted.
+    pub fn save_cd_locked(&mut self, tools: &Path, iso: Option<PathBuf>) -> Result<(), String> {
+        if iso.as_deref() == Some(tools) {
+            return Ok(());
+        }
+        self.cdrom = true;
+        self.iso = iso;
+        self.save_locked()
+    }
+
+    /// Unavailable removable media leaves the drive empty for this boot.
+    pub fn open_cd(&self) -> Option<(File, u64)> {
+        let file = File::open(self.iso.as_ref()?).ok()?;
+        let meta = file.metadata().ok()?;
+        (meta.is_file() && meta.len() >= 2048).then_some((file, meta.len()))
+    }
+
     /// Open the new directories before committing the settings. The running
     /// core can then revoke the old handles without a second fallible open.
     #[cfg(feature = "apple")]
@@ -720,15 +739,11 @@ impl Vm {
         let disk = if self.frozen { disk.frozen() } else { disk };
         machine.attach_disk(disk);
         if self.cdrom {
-            match &self.iso {
-                Some(iso) => {
-                    let file = File::open(iso)
-                        .map_err(|err| format!("Cannot open CD image {}: {err}", iso.display()))?;
-                    machine
-                        .attach_file_cdrom(file, false)
-                        .map_err(|err| err.to_string())?;
-                }
-                None => machine.attach_secondary_cdrom(Vec::new()),
+            let inserted = self
+                .open_cd()
+                .is_some_and(|(file, _)| machine.attach_file_cdrom(file, false).is_ok());
+            if !inserted {
+                machine.attach_secondary_cdrom(Vec::new());
             }
         }
         machine.set_jit_enabled(self.jit_enabled())?;
@@ -870,6 +885,42 @@ mod tests {
             table.insert("refresh-hz".into(), invalid);
             assert!(load(&table).is_err());
         }
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn tools_disc_preserves_the_saved_cd_and_missing_images_boot_empty() {
+        let root = std::env::temp_dir().join(format!("r86-vm-cd-{}", std::process::id()));
+        let mut vm = Vm::new(&root, "Guest".into(), &PRESETS[0]);
+        fs::create_dir_all(&vm.directory).unwrap();
+        let lock = lock_vm(&vm.directory).unwrap();
+        let tools = root.join(TOOLS_ISO);
+        // A user image with the same filename is still a normal CD.
+        let user = vm.directory.join(TOOLS_ISO);
+        vm.save_cd_locked(&tools, Some(user.clone())).unwrap();
+        let config = vm.directory.join(CONFIG);
+        let original = format!(
+            "# Keep this comment\n{}",
+            fs::read_to_string(&config).unwrap()
+        );
+        fs::write(&config, &original).unwrap();
+        vm.save_cd_locked(&tools, Some(tools.clone())).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        vm.volume = 25;
+        vm.save_locked().unwrap();
+        let saved = Vm::load(vm.directory.clone()).unwrap();
+        assert_eq!(saved.iso, Some(user));
+        assert!(saved.open_cd().is_none());
+        let iso = saved.iso.as_ref().unwrap();
+        fs::create_dir(iso).unwrap();
+        assert!(saved.open_cd().is_none());
+        fs::remove_dir(iso).unwrap();
+        fs::write(iso, [0u8; 2048]).unwrap();
+        assert_eq!(saved.open_cd().unwrap().1, 2048);
+        vm.save_cd_locked(&tools, None).unwrap();
+        assert!(Vm::load(vm.directory.clone()).unwrap().iso.is_none());
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_os = "horizon"))]

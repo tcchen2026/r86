@@ -101,24 +101,10 @@ impl Media {
         }
         let disk = Disk::open(&vm.disk, !frozen).map_err(|e| format!("Cannot open disk: {e}"))?;
         let disk = if frozen { disk.frozen() } else { disk };
-        let cd = if vm.cdrom {
-            vm.iso
-                .as_ref()
-                .map(File::open)
-                .transpose()
-                .map_err(|e| format!("Cannot open CD: {e}"))?
-        } else {
-            None
+        let (cd, cd_bytes) = match vm.open_cd() {
+            Some((file, n)) if n <= u64::from(u32::MAX) && n % 2048 == 0 => (Some(file), n),
+            _ => (None, 0),
         };
-        let cd_bytes = cd
-            .as_ref()
-            .map(|f| f.metadata().map(|m| m.len()))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0);
-        if cd_bytes > u64::from(u32::MAX) || cd_bytes % 2048 != 0 {
-            return Err("Invalid CD size".into());
-        }
         let mut assets = HashMap::new();
         for (name, mime) in [
             ("vm.html", "text/html; charset=utf-8"),
@@ -472,6 +458,7 @@ pub fn start(
 ) -> Result<(Link, JoinHandle<()>), String> {
     let vm_lock = vm_store::lock_vm(&vm.directory)?;
     let mut media = Media::open(&vm, &firmware, recommended, frozen)?;
+    lock(&shared.status).cd_at_boot = media.cd.is_some();
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let host = address.to_string();

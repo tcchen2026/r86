@@ -84,7 +84,7 @@ func probeLog(_ vm: OpaquePointer?) -> UnsafeMutablePointer<CChar>? {
 @_cdecl("r86_vm_status")
 func probeStatus(_ vm: OpaquePointer?, _ status: UnsafeMutablePointer<R86Status>?) {
     VMProbe.check(vm)
-    status!.pointee = R86Status(state: 0, instructions_per_second: 1)
+    status!.pointee = R86Status(state: 0, cd_at_boot: false, instructions_per_second: 1)
 }
 
 @_cdecl("r86_vm_take_message")

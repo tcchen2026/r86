@@ -729,9 +729,10 @@ public final class MainActivity extends Activity implements GuestView.Host {
             pick(PICK_CD);
             return true;
         });
-        if (library.hasToolsDisc()) {
+        Session active = session;
+        if (active != null && active.directory.equals(m.directory) && library.hasToolsDisc()) {
             cd.add("Install r86 Tools").setOnMenuItemClickListener(i -> {
-                changeCd(m, new File(library.share, "r86_tools.iso").getPath());
+                active.changeCd(new File(library.share, "r86_tools.iso").getPath());
                 return true;
             });
         }

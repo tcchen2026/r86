@@ -60,6 +60,7 @@ final class Library {
             m.log = old.log
             if sessions[m.id] != nil {
                 m.status = old.status
+                m.iso = old.iso
                 m.instructionsPerSecond = old.instructionsPerSecond
                 m.displayWidth = old.displayWidth
                 m.displayHeight = old.displayHeight
@@ -85,8 +86,10 @@ final class Library {
             #else
             sessions[id] = try Session(machine: m)
             #endif
+            let cdAtBoot = sessions[id]?.status().cd_at_boot == true
             update(id) { m in
                 m.status = .running
+                if !cdAtBoot { m.iso = nil }
                 m.failure = nil
                 m.log = nil
             }
@@ -137,7 +140,7 @@ final class Library {
 
     func changeCD(_ id: Machine.ID, _ url: URL?) {
         guard let session = sessions[id] else { return }
-        session.changeCD(url)
+        session.changeCD(url, remember: url != Self.toolsISO)
         update(id) { m in
             m.cdrom = true
             m.iso = url?.path

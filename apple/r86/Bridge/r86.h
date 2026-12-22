@@ -13,6 +13,7 @@ typedef struct R86Vm R86Vm;
 
 typedef struct {
     uint32_t state;  // 0 running, 1 paused, 2 off, 3 failed, 4 off with remote management
+    bool cd_at_boot;  // The configured CD was mounted at session start.
     uint64_t instructions_per_second;
 } R86Status;
 

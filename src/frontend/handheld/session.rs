@@ -30,7 +30,7 @@ use super::ui::{self, BLACK, Canvas, Font, Rect, TEXT};
 use crate::guest_os;
 use crate::keys::{InputKey, inject_input_key};
 use crate::run_log;
-use crate::vm_store::{self, Vm};
+use crate::vm_store::{self, TOOLS_ISO, Vm};
 use crate::ws_frontend::Remote;
 
 /// Guest instructions between input polls: a few milliseconds on a Cortex-A53.
@@ -43,8 +43,6 @@ const TOAST: Duration = Duration::from_secs(4);
 /// The shared VGA BIOS offers twice the CardputerZero panel size, 640x340,
 /// at 16 bpp (1A0h) and 32 bpp (1A3h).
 const HANDHELD_VGA_BIOS: &str = "vgabios-stdvga.bin";
-/// The guest tools disc, installed beside the firmware by ports/share.sh.
-const TOOLS_ISO: &str = "r86_tools.iso";
 /// Remote management listens on the first free port.
 const REMOTE_PORTS: std::ops::RangeInclusive<u16> = 8086..=8095;
 /// How often a held session checks for remote requests: quickly while a
@@ -103,6 +101,7 @@ struct Modifiers {
 
 struct Session<'a> {
     vm: Vm,
+    mounted_iso: Option<PathBuf>,
     machine: Machine,
     network: Option<r86::network::UserNetwork>,
     audio: r86::audio_output::AudioOutput,
@@ -164,19 +163,18 @@ pub fn run(
 }
 
 fn run_locked(
-    mut vm: Vm,
+    vm: Vm,
     ctx: &Ctx,
     device: &mut dyn Device,
     canvas: &mut Canvas,
     remote: bool,
 ) -> Result<End, String> {
-    // Remote management also serves the disk's files, so a moved or deleted
-    // CD image leaves the drive empty for this session instead of failing.
-    let missing_cd = remote && vm.iso.as_ref().is_some_and(|iso| !iso.exists());
-    if missing_cd {
-        vm.iso = None;
-    }
     let mut machine = vm.machine(&ctx.share, HANDHELD_VGA_BIOS)?;
+    let mounted_iso = vm
+        .iso
+        .clone()
+        .filter(|_| machine.cdrom_state().is_some_and(|cd| cd.inserted));
+    let missing_cd = vm.iso.is_some() && mounted_iso.is_none();
     // Only the CardputerZero panel uses the small mode; TrimUI uses desktop.
     machine.set_recommended_display_mode(Some(if device.size() == (320, 170) {
         r86::machine::RECOMMENDED_CARDPUTER_MODE
@@ -209,6 +207,7 @@ fn run_locked(
     let mut session = Session {
         reset_count: machine.reset_count(),
         vm,
+        mounted_iso,
         machine,
         network,
         audio,
@@ -244,7 +243,7 @@ fn run_locked(
         osk_shown: false,
     };
     if missing_cd {
-        session.notify("The CD image is missing; the drive is empty");
+        session.notify("Cannot open the CD image. The drive is empty.");
     } else if let Some(warning) = share_warning {
         session.notify(&warning);
     } else if session.remote.is_none() {
@@ -325,10 +324,7 @@ impl Session<'_> {
             if let Some(remote) = &mut self.remote {
                 remote.poll(&mut self.machine);
                 if let Some(iso) = remote.take_disc_change() {
-                    self.vm.cdrom = true;
-                    self.vm.iso = iso;
-                    // This session holds the VM lock.
-                    self.vm.save_locked()?;
+                    self.record_cd(iso)?;
                 }
             }
             if self.machine.reset_count() != self.reset_count {
@@ -710,6 +706,11 @@ impl Session<'_> {
         }
     }
 
+    fn record_cd(&mut self, iso: Option<PathBuf>) -> Result<(), String> {
+        self.mounted_iso = iso.clone();
+        self.vm.save_cd_locked(&self.ctx.share.join(TOOLS_ISO), iso)
+    }
+
     fn current_labels(&self, device: &dyn Device) -> OverlayLabels {
         OverlayLabels {
             name: self.vm.name.clone(),
@@ -717,7 +718,7 @@ impl Session<'_> {
             crop: (self.view == View::Integer && !device.guest_layer()).then(|| self.crop.label()),
             display: device.display(),
             display_choices: device.display_choices(),
-            cd: self.vm.iso.as_ref().map(|iso| {
+            cd: self.mounted_iso.as_ref().map(|iso| {
                 iso.file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
             }),
@@ -984,15 +985,12 @@ impl Session<'_> {
                         self.event(&name.map_or("CD ejected".into(), |name| {
                             format!("CD inserted: {}", name.to_string_lossy())
                         }));
-                        self.vm.cdrom = true;
-                        self.vm.iso = path;
-                        // This session holds the VM lock.
-                        self.vm.save_locked()?;
+                        self.record_cd(path)?;
                         let name = self.current_labels(device).cd;
                         if let Some(remote) = &mut self.remote {
                             remote.media_changed(&self.machine, name);
                         }
-                        self.notify(if self.vm.iso.is_some() {
+                        self.notify(if self.mounted_iso.is_some() {
                             "CD inserted"
                         } else {
                             "CD ejected"

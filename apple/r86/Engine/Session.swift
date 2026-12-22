@@ -81,7 +81,7 @@ final class Session {
     }
 
     func status() -> R86Status {
-        guard let vm else { return R86Status(state: 2, instructions_per_second: 0) }
+        guard let vm else { return R86Status(state: 2, cd_at_boot: false, instructions_per_second: 0) }
         var status = R86Status()
         r86_vm_status(vm, &status)
         return status
@@ -189,10 +189,10 @@ final class Session {
         r86_vm_pointer(vm, x, y, buttons, wheel)
     }
 
-    /// Insert a CD image picked in a file panel, or eject with nil.
-    func changeCD(_ url: URL?) {
+    /// Only user-selected images need a persistent sandbox bookmark.
+    func changeCD(_ url: URL?, remember: Bool = true) {
         guard let vm else { return }
-        if let url {
+        if remember, let url {
             let accessing = url.startAccessingSecurityScopedResource()
             Bookmarks.remember(url, in: directory)
             if accessing { scoped.append(url) }
