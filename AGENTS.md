@@ -239,6 +239,12 @@ separate ISO for each addition. Preserve original executables, documentation
 and licenses, with provenance and checksums recorded. Generated images and
 the full disc's private extras stay outside Git.
 
+Keep the r86 Tools installer and helper compatible with Windows 98, 2000,
+XP and 7. Gate OS-specific features and resolve APIs missing on older
+guests at runtime. When changing imports, manifests or UI initialization,
+check the built executable against all four targets. Distinguish static
+checks from tests run in each guest.
+
 ## Local artifacts
 
 Git tracks the SeaBIOS ROMs (`firmware/seabios/`) but not the DOS kit, the

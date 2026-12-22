@@ -34,6 +34,7 @@
  * MinGW (CC and LIBS there) for the r86 tools disc.
  */
 #include <windows.h>
+#include <commctrl.h>
 #define USE_SP_DRVINFO_DATA_V1 1
 #include <setupapi.h>
 #include <shlobj.h>
@@ -45,7 +46,7 @@ static int own_console;
 static int nt; /* Windows NT family */
 static int win7;
 
-#define TOOL_VERSION 9
+#define TOOL_VERSION 10
 
 /* Output for commands; the installer window and the helper never print. */
 static void open_output(void)
@@ -1119,10 +1120,33 @@ static HICON r86_icon(void)
     return made;
 }
 
+/* With the v6 manifest, XP needs Comctl32 to register even BUTTON, EDIT
+ * and STATIC. Resolve the newer entry point at run time for 95 and NT 4. */
+static void init_controls(void)
+{
+    static int ready;
+    INITCOMMONCONTROLSEX classes = { sizeof classes, ICC_STANDARD_CLASSES };
+    __typeof__(&InitCommonControlsEx) init;
+    HMODULE dll;
+    DWORD os;
+
+    if (ready || !nt) return;
+    os = GetVersion();
+    if (LOBYTE(os) < 5 || LOWORD(os) == MAKEWORD(5, 0)) return;
+    dll = LoadLibraryA("comctl32.dll");
+    init = dll ? (void *)GetProcAddress(dll, "InitCommonControlsEx") : NULL;
+    if (!init || !init(&classes)) {
+        MessageBoxA(NULL, "Cannot initialize Windows controls.", "r86 tools", MB_OK | MB_ICONERROR);
+        ExitProcess(ERROR_DLL_INIT_FAILED);
+    }
+    ready = 1;
+}
+
 static int window_class(const char *name, WNDPROC proc)
 {
     WNDCLASSA c;
 
+    init_controls();
     if (!icon)
         icon = r86_icon();
     memset(&c, 0, sizeof c);
