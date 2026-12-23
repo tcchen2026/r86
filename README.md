@@ -15,6 +15,7 @@ JITs add speed on ARM64 and ARMv6K.
 | --- | --- |
 | macOS 26+ (Apple silicon) | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Open the DMG and drag r86 to Applications. |
 | Windows (x64 or ARM64) | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Extract the ZIP for your CPU and run `r86-win.exe`. |
+| Linux ARM64 | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Install the DEB or make the AppImage executable. Requires GTK 3.22+ and glibc 2.27+. |
 | Nintendo 3DS | [Build and install on 3DS](3ds_guide.md) |
 | TrimUI | [Build and install on TrimUI](trimui_guide.md) |
 | watchOS | [Build the iPhone and Watch apps and transfer a VHD](ios_and_watchos_guide.md) |

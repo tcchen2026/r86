@@ -1,0 +1,23 @@
+Run Actions > Release > Run workflow on main. Every job uses the same commit.
+
+  release        Publish all five desktop packages as the latest release.
+  prerelease     Publish the same set as a prerelease.
+  build          Keep the packages as workflow artifacts only.
+  ios-simulator  Build the simulator ZIP with the embedded Watch app.
+  ios-device     Also build the unsigned iPhone, iPad and Watch IPA.
+  macos-jit      Run the native Apple silicon JIT checks.
+  windows-jit    Run the native Windows ARM64 JIT checks.
+
+The default is release. For desktop modes, test_arm64 adds a Windows ARM64
+startup check and the native JIT tests. Publishing waits for both to pass.
+
+The guest job verifies both ROMs and shares one public tools ISO, the pinned
+FreeDOS kit and the Cargo license texts. Ubuntu x64 builds the Linux ARM64
+AppImage and DEB plus both Windows ZIPs. In parallel, an Intel Mac builds
+the Apple silicon DMG. See apple/README.txt for signing credentials.
+
+Only the publisher can write to the repository. It uses RELEASE_NOTES.md
+and the tag from script/current-tree-version.sh. It verifies each download
+against its build digest, uploads to a new draft, then checks the commit,
+names, sizes and SHA-256 digests on GitHub before publishing. An existing
+tag or release stops publication. Inspect any failed draft before retrying.

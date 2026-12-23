@@ -11,7 +11,7 @@ The script links the apple,jit Rust static library into the Swift app.
 It produces apple/build/r86.app with an ad hoc signature and apple/build/r86.dmg.
 Local and distribution builds share the Hardened Runtime and r86/r86.entitlements.
 
-Direct distribution on GitHub (.github/workflows/apple.yml)
+Direct distribution on GitHub (.github/workflows/release.yml)
   In Settings > Environments create release. Under Deployment branches and
   tags select Selected branches and tags and add a branch rule for main.
   Under Environment secrets add the following five values.
@@ -23,17 +23,15 @@ Direct distribution on GitHub (.github/workflows/apple.yml)
   ASC_ISSUER_ID                Issuer ID for that team
   ASC_KEY_P8                   Complete .p8 text including both PEM delimiters
 
-  Run Actions > Mac app > Run workflow on main. Choose dmg for a signed
-  r86-macOS-arm64.dmg artifact. The build uses the pinned public assets and
-  runs the Swift session check before script/package_macos.sh --release.
-  The script signs the app and image with Developer ID, submits the image
-  to Apple's notary service, staples the ticket and checks Gatekeeper.
-  Missing credentials or a failed check stop the upload.
+  See .github/RELEASE.txt for the manual Release modes. The Mac job saves
+  Cargo dependencies before the Swift session check and signing. Only the
+  packaging step receives the five secrets. script/package_macos.sh --release
+  signs the app and DMG with Developer ID, submits the image to Apple's
+  notary service, staples the ticket and checks Gatekeeper.
 
-  Choose prerelease or release to also publish the DMG on GitHub under the
-  version from script/current-tree-version.sh. Repeating a published version
-  replaces its DMG and keeps its release status. The separate jit-checks mode
-  runs the native checks below without signing secrets or a DMG.
+  Both publication modes require all credentials and successful notarization.
+  The build mode uses an ad hoc signature when no certificate is configured.
+  The macos-jit mode runs the native checks below without signing secrets.
 
 Contracts:
 - Data: $HOME/r86/VMs, the handheld's folder and vm.toml layout. The app is
@@ -113,8 +111,8 @@ Build (Apple silicon Mac, Xcode, rustup target aarch64-apple-ios-sim or
 aarch64-apple-ios):
   script/build_ios.sh [simulator|device]   apple/build/ios-<kind>/r86.app
 Device builds are signed with R86_IOS_IDENTITY and R86_IOS_PROFILE (set
-R86_IOS_BUNDLE_ID to match) and packed as r86.ipa. The manual workflow
-.github/workflows/ios.yml uploads a simulator build.
+R86_IOS_BUNDLE_ID to match) and packed as r86.ipa. The Release workflow
+offers ios-simulator and ios-device builds without distribution credentials.
 
 The build scripts bundle r86/PrivacyInfo.xcprivacy on macOS/iOS and
 watch/PrivacyInfo.xcprivacy on watchOS. They declare the linked file-metadata

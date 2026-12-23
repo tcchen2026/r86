@@ -11,7 +11,13 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 licenses=$1
 mkdir -p "$licenses/seabios"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$licenses/"
-python3 -I "$root/script/crate_licenses.py" "$licenses/crates.txt"
+# The release workflow generates one all-targets list for every package.
+if [ -n "${R86_CRATE_LICENSES:-}" ]; then
+    test -s "$R86_CRATE_LICENSES"
+    cp "$R86_CRATE_LICENSES" "$licenses/crates.txt"
+else
+    python3 -I "$root/script/crate_licenses.py" "$licenses/crates.txt"
+fi
 cp "$root/firmware/seabios/bios.config" "$root/firmware/seabios/vga.config" \
     "$licenses/seabios/"
 cat >"$licenses/seabios/SOURCE" <<'TXT'

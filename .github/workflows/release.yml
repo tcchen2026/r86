@@ -4,61 +4,552 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Publish Windows, macOS and Linux ARM64 or only build the packages
+        description: Publish all five desktop packages, build only, or run a separate check
         type: choice
         default: release
-        options:
-          - release
-          - prerelease
-          - build
-      arm64:
-        description: Also build the Windows ARM64 app with the A64 JIT
-        type: boolean
-        default: true
+        options: [release, prerelease, build, ios-simulator, ios-device, macos-jit, windows-jit]
       test_arm64:
-        description: Test the Windows ARM64 app and JIT when building ARM64
+        description: Also start the packaged Windows ARM64 app and run native JIT tests
         type: boolean
         default: false
 
-# The platform workflows also support standalone publication. They restrict
-# their build jobs to read access and skip their publishers in this run.
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: r86-${{ github.sha }}-${{ (inputs.mode == 'release' || inputs.mode == 'prerelease') && 'publish' || inputs.mode }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
-  guest-assets:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/guest-assets.yml
+  guest:
+    name: Guest media and licenses
+    if: inputs.mode != 'macos-jit' && inputs.mode != 'windows-jit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      sha256: ${{ steps.bundle.outputs.sha256 }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-  windows:
-    needs: guest-assets
-    uses: ./.github/workflows/windows.yml
-    with:
-      guest_assets: guest-assets
-      arm64: ${{ inputs.arm64 }}
-      test_arm64: ${{ inputs.test_arm64 }}
+      - name: Identify inputs by Git tree, including file names
+        id: inputs
+        run: |
+          asset_key() {
+            git ls-tree HEAD -- "$@" | sha256sum | cut -d' ' -f1
+          }
+          {
+            echo "version=$(script/current-tree-version.sh)"
+            echo "bios=$(asset_key vendor/seabios script/build_seabios.py firmware/seabios/bios.config firmware/seabios/bios.bin)"
+            echo "vga=$(asset_key vendor/seabios script/build_seabios.py firmware/seabios/vga.config firmware/seabios/vgabios-stdvga.bin)"
+            echo "disc=$(asset_key LICENSE r86-tools script/build_tools_iso.py script/ci-disc-requirements.txt)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: bios
+        with:
+          key: r86-bios-trixie-${{ steps.inputs.outputs.bios }}
+          path: tmp/guest-assets/firmware/seabios/bios.bin
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: vga
+        with:
+          key: r86-vga-trixie-${{ steps.inputs.outputs.vga }}
+          path: tmp/guest-assets/firmware/seabios/vgabios-stdvga.bin
+
+      # SeaBIOS embeds the compiler and binutils versions in both ROMs.
+      - name: Rebuild missing ROMs with the Debian 13 toolchain
+        if: steps.bios.outputs.cache-hit != 'true' || steps.vga.outputs.cache-hit != 'true'
+        env:
+          BUILD_BIOS: ${{ steps.bios.outputs.cache-hit != 'true' }}
+          BUILD_VGA: ${{ steps.vga.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p tmp/guest-assets/firmware/seabios
+          docker run --rm -e BUILD_BIOS -e BUILD_VGA \
+            -v "$PWD:/src:ro" -v "$PWD/tmp/guest-assets/firmware/seabios:/src/tmp" -w /src \
+            debian:trixie@sha256:bfc36aecdece0387418759dba474aa856c026ca8087da3606b41b90ab0509c99 \
+            sh -ec '
+              apt-get update -qq -eany
+              apt-get install -y --no-install-recommends gcc gcc-14=14.2.0-19 binutils=2.44-3 libc6-dev make python3
+              if [ "$BUILD_BIOS" = true ]; then
+                python3 script/build_seabios.py --rom bios --output-dir tmp
+              fi
+              if [ "$BUILD_VGA" = true ]; then
+                python3 script/build_seabios.py --rom vga --output-dir tmp
+              fi
+            '
+
+      - name: Compare both ROMs with the tested firmware
+        run: |
+          (cd firmware/seabios && sha256sum -c SHA256SUMS)
+          for rom in bios.bin vgabios-stdvga.bin; do
+            cmp "firmware/seabios/$rom" "tmp/guest-assets/firmware/seabios/$rom"
+          done
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: disc
+        with:
+          key: r86-tools-${{ steps.inputs.outputs.disc }}
+          path: |
+            assets/r86_tools.iso
+            assets/r86_tools.sha256
+      - uses: ./.github/actions/ubuntu
+        if: steps.disc.outputs.cache-hit != 'true'
+        with:
+          packages: gcc-mingw-w64-i686-win32
+      - name: Build the public tools disc
+        if: steps.disc.outputs.cache-hit != 'true'
+        run: |
+          python3 -m pip install --target tmp/iso-tools --require-hashes --only-binary=:all: -r script/ci-disc-requirements.txt
+          PYTHONPATH=tmp/iso-tools python3 script/build_tools_iso.py
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: dos
+        with:
+          key: freedos-${{ hashFiles('assets/freedos-kit.sha256') }}
+          path: tmp/freedos/share/dos.zip
+      - name: Fetch the pinned FreeDOS kit
+        if: steps.dos.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          read -r sha256 name < assets/freedos-kit.sha256
+          mkdir -p tmp/freedos/share
+          gh release download "freedos-kit-${sha256:0:8}" --pattern "$name" --dir tmp/freedos/share
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: licenses
+        with:
+          key: crate-licenses-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/fatfs/Cargo.toml', 'script/crate_licenses.py') }}
+          path: tmp/guest-assets/crates.txt
+      - name: Collect license texts for all targets
+        if: steps.licenses.outputs.cache-hit != 'true'
+        run: python3 -I script/crate_licenses.py tmp/guest-assets/crates.txt
+
+      - name: Verify and bundle only public inputs
+        id: bundle
+        run: |
+          (cd assets && sha256sum -c r86_tools.sha256)
+          (cd tmp/freedos/share && sha256sum -c "$GITHUB_WORKSPACE/assets/freedos-kit.sha256")
+          test -s tmp/guest-assets/crates.txt
+          archive="$RUNNER_TEMP/guest-assets.tar"
+          tar -cf "$archive" firmware/seabios/{bios.bin,vgabios-stdvga.bin} \
+            assets/r86_tools.iso tmp/freedos/share/dos.zip tmp/guest-assets/crates.txt
+          echo "sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      # With archive disabled, overwrite uses the input name before the
+      # uploader derives the artifact name from the file on disk.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: guest-assets.tar
+          path: ${{ runner.temp }}/guest-assets.tar
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  desktop:
+    name: Linux ARM64 and Windows x64 / ARM64
+    needs: guest
+    if: &desktop-mode inputs.mode == 'release' || inputs.mode == 'prerelease' || inputs.mode == 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: tmp/target-intern
+      LLVM_MINGW_VERSION: '20261104'
+      LLVM_MINGW_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
+    outputs:
+      appimage: ${{ steps.linux.outputs.appimage }}
+      deb: ${{ steps.linux.outputs.deb }}
+      x64: ${{ steps.windows.outputs.x64 }}
+      arm64: ${{ steps.windows.outputs.arm64 }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/build-inputs
+        id: tools
+        with:
+          version: ${{ needs.guest.outputs.version }}
+          sha256: ${{ needs.guest.outputs.sha256 }}
+          targets: aarch64-unknown-linux-gnu,x86_64-pc-windows-gnu,aarch64-pc-windows-gnullvm
+      - name: Cache Cargo downloads and dependency builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with: &cargo
+          path: &cargo-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tmp/target-intern/**/release/.fingerprint/*
+            tmp/target-intern/**/release/build/*
+            tmp/target-intern/**/release/deps/*
+            !tmp/target-intern/**/release/*/r86-*
+            !tmp/target-intern/**/release/*/r86_*
+            !tmp/target-intern/**/release/*/libr86*
+          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.rust }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/fatfs/Cargo.toml') }}${{ inputs.mode == 'ios-device' && '-device' || '' }}
+          restore-keys: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.rust }}-
+      - uses: ./.github/actions/ubuntu
+        with:
+          packages: >-
+            build-essential pkg-config ubuntu-keyring binutils desktop-file-utils dpkg
+            squashfs-tools qemu-user unzip zip gcc-mingw-w64-x86-64-win32
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: script/ci-linux-requirements.txt
+      - name: Install the pinned Linux cross-build tools
+        id: sdk
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: --no-deps -r script/ci-linux-requirements.txt
+          python3 -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent)' >> "$GITHUB_PATH"
+          echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Cache the ARM64 GTK sysroot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: tmp/linux-arm64/sysroot
+          key: gtk3-jammy-arm64-v1-${{ steps.sdk.outputs.month }}
+      - name: Build and check the ARM64 AppImage and Debian package
+        id: linux
+        run: |
+          script/ci_linux.sh
+          echo "appimage=$(sha256sum tmp/linux/r86-linux-arm64.AppImage | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "deb=$(sha256sum tmp/linux/r86-linux-arm64.deb | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-linux-arm64.AppImage
+          path: tmp/linux/r86-linux-arm64.AppImage
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-linux-arm64.deb
+          path: tmp/linux/r86-linux-arm64.deb
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Cache the LLVM-MinGW archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/r86-tools/llvm-mingw-*.tar.xz
+          key: llvm-mingw-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_MINGW_VERSION }}-${{ env.LLVM_MINGW_SHA256 }}
+      - name: Verify and unpack LLVM-MinGW
+        run: |
+          name=llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64
+          mkdir -p "$HOME/r86-tools"
+          archive="$HOME/r86-tools/$name.tar.xz"
+          if [[ ! -f $archive ]]; then
+            curl -fsSL --retry 3 --max-time 240 -o "$archive" \
+              "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$name.tar.xz"
+          fi
+          echo "$LLVM_MINGW_SHA256  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "LLVM_MINGW=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+      - name: Build and verify both Windows ZIPs
+        id: windows
+        run: |
+          script/build_windows.sh x64 arm64
+          for arch in x64 arm64; do
+            app=tmp/windows/r86-windows-$arch
+            unzip -tq "$app.zip"
+            cmp assets/r86_tools.iso "$app/r86_tools.iso"
+            cmp tmp/freedos/share/dos.zip "$app/dos.zip"
+            cmp "$R86_CRATE_LICENSES" "$app/licenses/crates.txt"
+            (cd "$app" && sha256sum -c "$GITHUB_WORKSPACE/firmware/seabios/SHA256SUMS")
+            echo "$arch=$(sha256sum "$app.zip" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-windows-x64.zip
+          path: tmp/windows/r86-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-windows-arm64.zip
+          path: tmp/windows/r86-windows-arm64.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
 
   macos:
-    needs: guest-assets
-    uses: ./.github/workflows/apple.yml
-    secrets: inherit
-    with:
-      guest_assets: guest-assets
-
-  linux:
-    needs: guest-assets
-    uses: ./.github/workflows/linux.yml
-    with:
-      guest_assets: guest-assets
+    name: macOS ARM64 DMG
+    needs: guest
+    if: *desktop-mode
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    environment: release
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      CARGO_TARGET_DIR: tmp/target-intern
+    outputs:
+      dmg: ${{ steps.dmg.outputs.sha256 }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/build-inputs
+        id: tools
+        with:
+          version: ${{ needs.guest.outputs.version }}
+          sha256: ${{ needs.guest.outputs.sha256 }}
+          targets: aarch64-apple-darwin
+      - name: Restore Cargo dependencies
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with: *cargo
+      - name: Cross-build the Apple silicon app
+        run: |
+          xcodebuild -version
+          script/build_macos.sh --app-only
+          resources=apple/build/r86.app/Contents/Resources
+          cmp assets/r86_tools.iso "$resources/r86_tools.iso"
+          cmp tmp/freedos/share/dos.zip "$resources/dos.zip"
+          cmp "$R86_CRATE_LICENSES" "$resources/licenses/crates.txt"
+          (cd "$resources" && shasum -a 256 -c "$GITHUB_WORKSPACE/firmware/seabios/SHA256SUMS")
+      - name: Save dependencies before signing
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+      - name: Swift session lifecycle
+        run: sh script/apple_session_check.sh
+      - name: Package the DMG and notarize distribution builds
+        id: dmg
+        env:
+          SIGN: ${{ inputs.mode != 'build' || secrets.MACOS_DEVELOPER_ID_P12 != '' }}
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          dmg=apple/build/r86-macOS-arm64.dmg
+          if [[ $SIGN == true ]]; then
+            script/package_macos.sh --release
+          else
+            script/package_macos.sh
+            mv apple/build/r86.dmg "$dmg"
+          fi
+          hdiutil verify "$dmg"
+          echo "sha256=$(shasum -a 256 "$dmg" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-macOS-arm64.dmg
+          path: apple/build/r86-macOS-arm64.dmg
+          archive: false
+          if-no-files-found: error
+          overwrite: true
 
   publish:
-    needs: [windows, macos, linux]
-    if: inputs.mode == 'release' || inputs.mode == 'prerelease'
-    uses: ./.github/workflows/publish-desktop.yml
-    with:
-      windows: true
-      arm64: ${{ inputs.arm64 }}
-      macos: true
-      linux: true
-      prerelease: ${{ inputs.mode == 'prerelease' }}
+    name: Publish all five desktop packages
+    needs: [desktop, macos, windows-jit]
+    if: >-
+      !cancelled() && (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
+      needs.desktop.result == 'success' && needs.macos.result == 'success' &&
+      (!inputs.test_arm64 || needs.windows-jit.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /RELEASE_NOTES.md
+            /script/current-tree-version.sh
+            /script/release.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: r86-*
+          path: tmp/release
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify downloads, create a draft and check the uploaded files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+          WINDOWS_X64_SHA256: ${{ needs.desktop.outputs.x64 }}
+          WINDOWS_ARM64_SHA256: ${{ needs.desktop.outputs.arm64 }}
+          APPIMAGE_SHA256: ${{ needs.desktop.outputs.appimage }}
+          DEB_SHA256: ${{ needs.desktop.outputs.deb }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg }}
+        run: python3 -I script/release.py
+
+  # These modes build development artifacts or run native checks. They have
+  # no signing environment or publishing permission.
+  ios:
+    name: iOS and watchOS
+    if: inputs.mode == 'ios-simulator' || inputs.mode == 'ios-device'
+    needs: guest
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: tmp/target-intern
+    steps:
+      - *checkout
+      - uses: ./.github/actions/build-inputs
+        id: tools
+        with:
+          version: ${{ needs.guest.outputs.version }}
+          sha256: ${{ needs.guest.outputs.sha256 }}
+          targets: aarch64-apple-ios-sim,wasm32-unknown-unknown${{ inputs.mode == 'ios-device' && ',aarch64-apple-ios' || '' }}
+          rust-src: 'true'
+      - name: Cache Cargo dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with: *cargo
+      - name: Select the newest Xcode for the iPhone Duo APIs
+        run: |
+          xcode=$(printf '%s\n' /Applications/Xcode_*.app | sort -V | tail -n1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          echo "iOS simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version)"
+      - name: Build the simulator app and embedded Watch app
+        run: |
+          script/build_ios.sh simulator
+          cmp assets/r86_tools.iso apple/build/ios-simulator/r86.app/r86_tools.iso
+          cd apple/build/ios-simulator
+          zip -qry "r86-ios-simulator-$R86_VERSION.zip" r86.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r86-ios-simulator-${{ needs.guest.outputs.version }}.zip
+          path: apple/build/ios-simulator/r86-ios-simulator-${{ needs.guest.outputs.version }}.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+      - name: Build the unsigned device IPA
+        if: inputs.mode == 'ios-device'
+        run: |
+          script/build_ios.sh device
+          cmp assets/r86_tools.iso apple/build/ios-device/r86.app/r86_tools.iso
+          cd apple/build/ios-device
+          mkdir Payload
+          cp -R r86.app Payload/
+          zip -qry "r86-ios-$R86_VERSION-unsigned.ipa" Payload
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.mode == 'ios-device'
+        with:
+          name: r86-ios-${{ needs.guest.outputs.version }}-unsigned.ipa
+          path: apple/build/ios-device/r86-ios-${{ needs.guest.outputs.version }}-unsigned.ipa
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+  windows-jit:
+    name: Windows ARM64 native checks
+    needs: desktop
+    if: >-
+      !cancelled() && (inputs.mode == 'windows-jit' ||
+      (inputs.test_arm64 && needs.desktop.result == 'success'))
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.mode != 'windows-jit'
+        with:
+          name: r86-windows-arm64.zip
+          skip-decompress: true
+
+      - name: Start the packaged ARM64 app
+        if: inputs.mode != 'windows-jit'
+        shell: pwsh
+        run: |
+          Expand-Archive -LiteralPath r86-windows-arm64.zip -DestinationPath tmp/windows
+          $exe = Resolve-Path tmp/windows/r86-windows-arm64/r86-win.exe
+          $pe = [IO.File]::ReadAllBytes($exe)
+          $header = [BitConverter]::ToInt32($pe, 0x3c)
+          if ([BitConverter]::ToUInt16($pe, $header + 4) -ne 0xaa64) { throw "Expected ARM64" }
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            if (-not $app.WaitForInputIdle(30000)) { throw "VM library did not start" }
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "Missing VM library window" }
+          } finally {
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+
+      - name: Exercise Windows code mappings and compare native execution with interpretation
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable-aarch64-pc-windows-msvc test --locked --release --lib -- `
+            x86::jit::code::windows::tests x86::jit::a64::tests::native `
+            entry_tables_publish_to_native_alias_and_reset_without_overlapping_code `
+            jit_matches_interpreter_across_budgets_memory_boundaries_and_code_changes `
+            jit_code_writes_retain_only_identical_native_dependencies --test-threads=1
+
+  macos-jit:
+    name: Apple silicon native JIT checks
+    if: inputs.mode == 'macos-jit'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - name: Native arm64 tools
+        id: tools
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          brew install nasm
+          echo "::notice title=Mac host::arch=$(uname -m); macOS=$(sw_vers -productVersion); model=$(sysctl -n hw.model); rust=$(rustc -V); hosted runner, core placement unobserved"
+      # Ordinary cargo executables are not Hardened Runtime apps. MAP_JIT must
+      # work here without app entitlements; the signed app has its own build job.
+      - name: Native JIT and ABI tests
+        run: |
+          python3 script/apple_jit_check.py tests
+      - name: Build CLI, ReactOS observer and region probe
+        id: binaries
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          cargo build --locked --release --no-default-features --features apple,jit \
+            --bin r86-run --example reactos_boot_benchmark --example apple_jit_regions
+      - name: Deterministic boot, JIT against --no-jit
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          # Hosted runners are virtual machines; their PMU counters may read zero.
+          # The gate prints them; --require-host-counters is for real Macs.
+          python3 script/apple_jit_check.py rom target/release/r86-run
+      # Hosted macOS runners have SIP off: these signing/region observations
+      # cannot establish Hardened Runtime enforcement on a regular Mac.
+      - name: Observe signed JIT with and without allow-jit (SIP off)
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          python3 script/apple_jit_check.py hardened target/release/r86-run
+      - name: Observe sequential and concurrent MAP_JIT regions (SIP off)
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          python3 script/apple_jit_check.py regions target/release/examples/apple_jit_regions
+      - name: Pinned ReactOS LiveCD
+        id: reactos
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: |
+          python3 script/apple_jit_check.py download-reactos
+      - name: ReactOS language dialog and protection rate
+        if: ${{ !cancelled() && steps.reactos.outcome == 'success' }}
+        run: |
+          python3 script/apple_jit_check.py reactos \
+            target/release/examples/reactos_boot_benchmark \
+            tmp/apple-jit-ci/ReactOS.iso
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: mac-jit-evidence
+          overwrite: true
+          path: |
+            tmp/apple-jit-ci/*.log
+            tmp/apple-jit-ci/*.json
+            tmp/apple-jit-ci/*.ppm
+            tmp/apple-jit-ci/*.plist

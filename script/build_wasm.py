@@ -34,7 +34,7 @@ def main():
         features += ",bus-instruction-context"
     if args.profile:
         features += ",jit-profile"
-    command = ["cargo", "rustc", "--release", "--no-default-features",
+    command = ["cargo", "rustc", "--locked", "--release", "--no-default-features",
                "--features", features, "--bin", "r86-web",
                "--target", "wasm32-unknown-unknown", "--",
                "-C", "link-arg=-zstack-size=4194304", "-C", "link-arg=--max-memory=1073741824"]

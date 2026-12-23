@@ -1,0 +1,55 @@
+name: Verified build inputs
+description: Verify and unpack this run's guest media and licenses, then set up Rust.
+inputs:
+  sha256:
+    description: SHA-256 from the guest job
+    required: true
+  version:
+    description: Version derived from the selected commit
+    required: true
+  targets:
+    description: Comma-separated rustup targets
+    required: true
+  rust-src:
+    description: Install Rust sources for watchOS
+    default: 'false'
+outputs:
+  rust:
+    description: Rust compiler release for the dependency cache
+    value: ${{ steps.tools.outputs.rust }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: guest-assets.tar
+        path: ${{ runner.temp }}
+        skip-decompress: true
+    - name: Verify the commit and shared archive
+      shell: bash
+      env:
+        DIGEST: ${{ inputs.sha256 }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        test "$(script/current-tree-version.sh)" = "$VERSION"
+        archive="$RUNNER_TEMP/guest-assets.tar"
+        echo "$DIGEST  $archive" | shasum -a 256 -c -
+        tar -xf "$archive"
+        (cd firmware/seabios && shasum -a 256 -c SHA256SUMS)
+        (cd tmp/freedos/share && shasum -a 256 -c "$GITHUB_WORKSPACE/assets/freedos-kit.sha256")
+        echo "R86_VERSION=$VERSION" >> "$GITHUB_ENV"
+        echo "R86_CRATE_LICENSES=$GITHUB_WORKSPACE/tmp/guest-assets/crates.txt" >> "$GITHUB_ENV"
+    - name: Install Rust targets
+      id: tools
+      shell: bash
+      env:
+        RUST_TARGETS: ${{ inputs.targets }}
+        RUST_SRC: ${{ inputs.rust-src }}
+      run: |
+        rustup toolchain install stable --profile minimal
+        IFS=, read -ra targets <<< "$RUST_TARGETS"
+        rustup target add --toolchain stable "${targets[@]}"
+        if [[ $RUST_SRC == true ]]; then
+          rustup component add rust-src --toolchain stable
+        fi
+        echo "rust=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
