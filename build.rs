@@ -33,6 +33,13 @@ fn main() {
     {
         println!("cargo::rustc-cfg=whp");
     }
+    // The RV32 backend is built as `jit::runtime`.
+    println!("cargo::rustc-check-cfg=cfg(rv32_jit)");
+    if env::var_os("CARGO_FEATURE_JIT_RV32").is_some()
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32")
+    {
+        println!("cargo::rustc-cfg=rv32_jit");
+    }
     println!("cargo::rustc-check-cfg=cfg(a64_jit)");
     println!("cargo::rustc-check-cfg=cfg(arm32_pm16)");
     if env::var_os("CARGO_FEATURE_JIT_ARM32_PM16").is_some()

@@ -162,7 +162,7 @@ pub enum Op {
         kind: X87Op,
         address: Address,
     },
-    #[cfg(arm32_pm16)]
+    #[cfg(any(arm32_pm16, rv32_jit))]
     Xlat {
         address: Address,
     },
@@ -372,7 +372,7 @@ impl Op {
         match self {
             #[cfg(a64_jit)]
             Self::X87 { kind, .. } => !kind.is_store(),
-            #[cfg(arm32_pm16)]
+            #[cfg(any(arm32_pm16, rv32_jit))]
             Self::Xlat { .. } => true,
             Self::Mmx { opcode, rm, .. } => !matches!(opcode, 0x7e | 0x7f) && rm.is_memory(),
             Self::Mov { src, .. }
@@ -681,11 +681,14 @@ impl Reader<'_> {
         if repeat && !matches!(opcode, 0xa4..=0xa6 | 0xaa..=0xaf) {
             return None;
         }
-        // The ARM11 trial lowers single LODS/STOS with SI/DI. Its other
+        // ARM11 and RV32 lower single LODS/STOS with SI/DI. Their other
         // strings, including address-size overrides, use the interpreter.
         if self.code16
             && matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf)
-            && !(ARM11 && self.address16 && !repeat && matches!(opcode, 0xaa..=0xad))
+            && !((ARM11 || cfg!(rv32_jit))
+                && self.address16
+                && !repeat
+                && matches!(opcode, 0xaa..=0xad))
         {
             return None;
         }
@@ -710,8 +713,8 @@ impl Reader<'_> {
                 };
                 Op::X87 { kind, address }
             }
-            #[cfg(arm32_pm16)]
-            0xd7 if ARM11 && self.code16 => Op::Xlat {
+            #[cfg(any(arm32_pm16, rv32_jit))]
+            0xd7 if (ARM11 || cfg!(rv32_jit)) && self.code16 => Op::Xlat {
                 address: Address {
                     bits: if self.address16 { 16 } else { 32 },
                     segment: segment.unwrap_or(SegmentReg::Ds),

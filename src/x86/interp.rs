@@ -745,6 +745,7 @@ impl Interpreter {
     /// untaken Jcc on the same page. Ordinary batches specialize CONTROL away.
     #[cfg(any(
         a64_jit,
+        rv32_jit,
         all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
     ))]
     pub(crate) fn run_cold<B: Bus>(
@@ -776,17 +777,22 @@ impl Interpreter {
         Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(target))
     }
 
-    /// ARM11 shares the cold interpreter body for a precise one-step handoff.
+    /// ARM11 and RV32 share the cold interpreter body for a precise one-step
+    /// handoff, which leaves two copies of the interpreter instead of three.
     /// Other JITs use their single-instruction specialization.
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
+        all(rv32_jit, feature = "machine"),
         all(feature = "jit", feature = "machine", target_arch = "arm"),
         a64_jit
     ))]
     pub(crate) fn run_one<B: Bus>(cpu: &mut Cpu, bus: &mut B, start_step: u64) -> BatchResult {
         let shadowed = cpu.interrupt_shadow();
-        const ARM11: bool = cfg!(all(target_arch = "arm", not(feature = "jit-t32")));
-        let mut result = Self::run_counted_batch::<B, { !ARM11 }, ARM11>(
+        const SHARED: bool = cfg!(any(
+            rv32_jit,
+            all(target_arch = "arm", not(feature = "jit-t32"))
+        ));
+        let mut result = Self::run_counted_batch::<B, { !SHARED }, SHARED>(
             cpu,
             bus,
             start_step,
@@ -12151,7 +12157,11 @@ fn mark_segment_accessed<B: Bus>(
 /// all exceptional cases remain in the ordinary instruction path. v86's JIT
 /// (gen/generate_jit.js) instead spills GPR locals and calls the ordinary
 /// instructions.rs MOV Sreg helpers.
-#[cfg(any(all(feature = "wasm-jit", target_arch = "wasm32"), a64_jit))]
+#[cfg(any(
+    all(feature = "wasm-jit", target_arch = "wasm32"),
+    a64_jit,
+    rv32_jit
+))]
 #[cfg_attr(all(feature = "wasm-jit", target_arch = "wasm32"), inline(never))]
 pub(crate) fn try_load_cached_segment<B: Bus>(
     cpu: &mut Cpu,

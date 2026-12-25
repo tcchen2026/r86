@@ -1,0 +1,6 @@
+/* The loader (esp32/loader/main/app.c) reserves both ranges. */
+MEMORY {
+  PSRAM (rwx) : ORIGIN = 0x48010000, LENGTH = 1792K
+  SRAM (rwx) : ORIGIN = 0x4ff72000, LENGTH = 224K
+}
+INCLUDE esp32/firmware/sections.ld

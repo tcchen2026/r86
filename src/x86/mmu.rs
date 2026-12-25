@@ -443,7 +443,7 @@ fn fill_cached_write_translation<B: Bus>(
     user: bool,
 ) {
     cpu.fill_cached_write_translation(linear, backing, user);
-    #[cfg(a64_jit)]
+    #[cfg(any(a64_jit, rv32_jit))]
     bus.cached_write_translation_granted(linear, backing);
     #[cfg(not(a64_jit))]
     let _ = bus;

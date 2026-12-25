@@ -1,0 +1,25 @@
+//! i386 -> RV32 translation for microcontroller cores with IMC, Zba, Zbb and
+//! Zcb (Espressif ESP32-S31, and ESP32-P4 from revision 3). Selected by the
+//! `jit-rv32` feature.
+//!
+//! Scope: protected-mode integer code, 32-bit, or 16-bit with a 16-bit stack.
+//! Everything else, including real and virtual-8086 mode, runs in the
+//! shared interpreter, entered at a precise instruction boundary. The runtime,
+//! block index, arena and tests began as copies of the Thumb-2 backend's and
+//! are independent of it.
+//!
+//! Validation: `asm` is compared with the GNU assembler. The differential tests
+//! and a whole PC run on QEMU's RV32 `virt` machine; see
+//! `design/VALIDATION.md`. An ESP32-S31 boots Windows 95 with it, with guest RAM
+//! identical to QEMU's.
+
+#[cfg(all(feature = "machine", target_arch = "riscv32"))]
+pub mod arena;
+pub mod asm;
+pub mod lower;
+#[cfg(all(feature = "machine", target_arch = "riscv32"))]
+pub mod runtime;
+#[cfg(any(test, target_arch = "riscv32"))]
+pub mod store;
+#[cfg(all(feature = "jit-rv32-check", target_arch = "riscv32"))]
+pub mod tests;

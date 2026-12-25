@@ -403,7 +403,7 @@ pub struct Machine {
     boots: u64,
     boot_image: Option<BootImage>,
     roms: Vec<(usize, Vec<u8>)>,
-    #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+    #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
     jit: Option<crate::x86::jit::runtime::Engine>,
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
     chip_jit: Option<crate::chipjit::runtime::Engine>,
@@ -1268,7 +1268,7 @@ impl Machine {
             boots: 0,
             boot_image: None,
             roms: Vec::new(),
-            #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+            #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
             jit: None,
             #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
             chip_jit: None,
@@ -1290,7 +1290,7 @@ impl Machine {
         if self.wasm_jit.is_some() {
             return "[WASMJIT]";
         }
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if self.jit.is_some() {
             #[cfg(a64_jit)]
             return "[A64JIT]";
@@ -1298,6 +1298,8 @@ impl Machine {
             return "[A32JIT]";
             #[cfg(all(target_arch = "arm", feature = "jit-t32"))]
             return "[ThumbJIT]";
+            #[cfg(rv32_jit)]
+            return "[RV32JIT]";
         }
         "[Interpreter (slow!)]"
     }
@@ -1314,7 +1316,7 @@ impl Machine {
     /// Whether this Machine has a JIT enabled, independently of its display label.
     #[cfg(debug_assertions)]
     pub fn jit_enabled(&self) -> bool {
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if self.jit.is_some() {
             return true;
         }
@@ -1333,7 +1335,7 @@ impl Machine {
     /// selecting JIT must never silently select the interpreter instead.
     pub fn set_jit_enabled(&mut self, enabled: bool) -> Result<(), String> {
         self.clear_jit_code()?;
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         {
             self.jit = if enabled {
                 Some(crate::x86::jit::runtime::Engine::new()?)
@@ -1341,10 +1343,10 @@ impl Machine {
                 None
             };
         }
-        #[cfg(not(any(a64_jit, all(feature = "jit", target_arch = "arm"))))]
+        #[cfg(not(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm"))))]
         if enabled {
             return Err(
-                "the JIT engine requires an ARM64 Linux/macOS/Windows or 32-bit ARM build with --features jit"
+                "the JIT engine requires an ARM64 Linux/macOS/Windows or 32-bit ARM build with --features jit, or RV32 with jit-rv32"
                     .into(),
             );
         }
@@ -1429,7 +1431,7 @@ impl Machine {
         if let Some(jit) = &self.chip_jit {
             return format!("chipjit: {:?}\n", jit.stats);
         }
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if let Some(jit) = &self.jit {
             return jit.report();
         }
@@ -1453,7 +1455,7 @@ impl Machine {
         if let Some(jit) = &mut self.chip_jit {
             jit.clear(&mut self.bus);
         }
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if let Some(jit) = &mut self.jit {
             jit.clear(&mut self.bus)?;
         }
@@ -1618,7 +1620,7 @@ impl Machine {
         {
             return Err("B1 JIT instruction tracing/perf diagnostics are not implemented".into());
         }
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if self.jit.is_some()
             && !matches!(
                 (&self.trace, &self.perf),
@@ -1634,7 +1636,7 @@ impl Machine {
                     &mut self.bus,
                     &mut self.step,
                     budget,
-                    #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+                    #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
                     self.jit.as_mut(),
                     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
                     self.chip_jit.as_mut(),
@@ -1747,7 +1749,7 @@ fn run_steps_no_trace_no_perf<const YIELD_SERIAL: bool>(
     bus: &mut HostBus,
     step: &mut u64,
     budget: u64,
-    #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))] mut jit: Option<
+    #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))] mut jit: Option<
         &mut crate::x86::jit::runtime::Engine,
     >,
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))] mut chip_jit: Option<
@@ -1769,7 +1771,7 @@ fn run_steps_no_trace_no_perf<const YIELD_SERIAL: bool>(
         } else {
             Interpreter::run_batch(cpu, bus, *step, budget - ran)
         };
-        #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+        #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         let batch = if let Some(jit) = jit.as_deref_mut() {
             jit.run_batch(cpu, bus, *step, budget - ran)?
         } else {
@@ -1784,7 +1786,7 @@ fn run_steps_no_trace_no_perf<const YIELD_SERIAL: bool>(
         #[cfg(not(any(
             all(feature = "wasm-jit", target_arch = "wasm32"),
             all(feature = "r86chip", target_arch = "riscv32"),
-            any(a64_jit, all(feature = "jit", target_arch = "arm"))
+            any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm"))
         )))]
         let batch = Interpreter::run_batch(cpu, bus, *step, budget - ran);
         if was_halted {
@@ -3210,6 +3212,7 @@ impl HostBus {
     }
 
     #[cfg(any(
+        rv32_jit,
         all(feature = "jit", target_arch = "arm"),
         a64_jit,
         all(feature = "r86chip", target_arch = "riscv32")
@@ -3220,7 +3223,7 @@ impl HostBus {
             .map_or(0, |pages| pages.epoch())
     }
 
-    #[cfg(all(feature = "jit", target_arch = "arm"))]
+    #[cfg(any(rv32_jit, all(feature = "jit", target_arch = "arm")))]
     pub(crate) fn jit_single_retired_version(&self, previous_epoch: u64) -> Option<*const u64> {
         self.jit_code_pages
             .as_ref()
@@ -3240,6 +3243,7 @@ impl HostBus {
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
         a64_jit,
+        rv32_jit,
         all(feature = "jit", target_arch = "arm")
     ))]
     pub(crate) fn jit_release_code_pages(&mut self) {
@@ -3252,7 +3256,7 @@ impl HostBus {
         all(feature = "wasm-jit", target_arch = "wasm32"),
         any(
             all(feature = "r86chip", target_arch = "riscv32"),
-            any(a64_jit, all(feature = "jit", target_arch = "arm"))
+            any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm"))
         )
     ))]
     pub(crate) fn jit_code_stamp(
@@ -3266,7 +3270,7 @@ impl HostBus {
             .get_or_insert_with(|| crate::x86::jit::validity::CodePages::new(self.ram.len()));
         let (version, promoted) = pages.watch(offset >> 12);
         if promoted {
-            #[cfg(a64_jit)]
+            #[cfg(any(a64_jit, rv32_jit))]
             match pages.take_write_alias(offset >> 12).single() {
                 Some(Some(slot)) => cpu
                     .translation_cache
@@ -3276,7 +3280,7 @@ impl HostBus {
                     .translation_cache
                     .revoke_writable_aliases(self.ram.as_ptr() as u64 + (offset & !4095) as u64),
             }
-            #[cfg(not(a64_jit))]
+            #[cfg(not(any(a64_jit, rv32_jit)))]
             cpu.translation_cache
                 .revoke_writable_aliases(self.ram.as_ptr() as u64 + (offset & !4095) as u64);
         }
@@ -3315,7 +3319,7 @@ impl HostBus {
 
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
-        any(a64_jit, all(feature = "jit", target_arch = "arm"))
+        any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm"))
     ))]
     pub(crate) fn jit_code_bytes(&self, backing: u64, len: usize) -> &[u8] {
         // The execute-cache hit already approved this backing window. Borrowing
@@ -4741,7 +4745,7 @@ impl Bus for HostBus {
         index < self.frame_roles.len()
     }
 
-    #[cfg(a64_jit)]
+    #[cfg(any(a64_jit, rv32_jit))]
     #[inline]
     fn cached_write_translation_granted(&self, linear: LinearAddr, backing: BackingToken) {
         if let Some(pages) = &self.jit_code_pages {

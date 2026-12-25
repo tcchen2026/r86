@@ -100,6 +100,8 @@ pub mod frame;
 pub mod links;
 pub mod memory;
 pub mod soft;
+#[cfg(feature = "jit-rv32")]
+pub mod rv32;
 #[cfg(feature = "jit-t32")]
 pub mod t32;
 pub mod validity;
@@ -116,3 +118,5 @@ pub mod runtime;
 pub use arm32::runtime;
 #[cfg(all(feature = "machine", target_arch = "arm", feature = "jit-t32"))]
 pub use t32::runtime;
+#[cfg(all(feature = "machine", target_arch = "riscv32", feature = "jit-rv32"))]
+pub use rv32::runtime;

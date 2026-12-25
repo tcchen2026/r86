@@ -1,0 +1,8 @@
+# Chip revision 3.1 or later: older chips lack Zba and Zbb and map SRAM otherwise.
+CONFIG_ESP32P4_REV_MIN_301=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+CONFIG_SPIRAM_SPEED_200M=y
+# 256 KiB of the 768 KiB SRAM; the loader and r86's hot code need the rest.
+CONFIG_CACHE_L2_CACHE_256KB=y
+# Protection would make PSRAM and the rest of SRAM non-executable.
+CONFIG_ESP_SYSTEM_MEMPROT=n

@@ -432,6 +432,9 @@ pub struct Cpu {
     jit_mapping_epoch: u64,
     #[cfg(feature = "jit")]
     jit_global_epoch: u64,
+    /// Segments loaded since the RV32 JIT last refreshed its view of them.
+    #[cfg(rv32_jit)]
+    jit_changed_segments: u8,
     /// Rights, base and inclusive offset bounds used by ARM11 Win16 memory operands.
     #[cfg(arm32_pm16)]
     pub(crate) arm_pm16_segments: [[u32; 4]; 6],
@@ -694,7 +697,7 @@ impl LinearTranslationCache {
     }
 
     /// A reverse hint may name a reused row. Revoke only the original backing.
-    #[cfg(a64_jit)]
+    #[cfg(any(a64_jit, rv32_jit))]
     pub(crate) fn revoke_writable_row(&mut self, slot: usize, backing_page: u64) {
         let entry = &mut self.entries[slot];
         if entry
@@ -1325,6 +1328,8 @@ impl Cpu {
             jit_mapping_epoch: 0,
             #[cfg(feature = "jit")]
             jit_global_epoch: 0,
+            #[cfg(rv32_jit)]
+            jit_changed_segments: 0x3f,
             #[cfg(arm32_pm16)]
             arm_pm16_segments: [[0; 4]; 6],
             #[cfg(feature = "jit")]
@@ -1592,7 +1597,7 @@ impl Cpu {
         #[cfg(any(
             all(
                 feature = "jit",
-                not(any(a64_jit, all(feature = "jit-t32", target_arch = "arm")))
+                not(any(a64_jit, rv32_jit, all(feature = "jit-t32", target_arch = "arm")))
             ),
             all(feature = "r86chip-native", target_arch = "riscv32")
         ))]
@@ -1602,6 +1607,10 @@ impl Cpu {
             crate::chipinterp::native::disable_guest();
         }
         self.segments[seg as usize] = cache;
+        #[cfg(rv32_jit)]
+        {
+            self.jit_changed_segments |= 1 << seg as u8;
+        }
         #[cfg(arm32_pm16)]
         {
             let (rights, base, low, high) = self.jit_data_segment_range(seg);
@@ -1623,7 +1632,7 @@ impl Cpu {
             // qualifies the base in its context and admits only 32-bit, 4 GiB CS.
             #[cfg(all(
                 feature = "jit",
-                not(any(a64_jit, all(feature = "jit-t32", target_arch = "arm")))
+                not(any(a64_jit, rv32_jit, all(feature = "jit-t32", target_arch = "arm")))
             ))]
             if previous.base != cache.base
                 || previous.limit != cache.limit
@@ -1696,6 +1705,11 @@ impl Cpu {
             | (u32::from(flat_data_segment(cache, true)) << 1)
     }
 
+    #[cfg(rv32_jit)]
+    pub(crate) fn take_jit_changed_segments(&mut self) -> u8 {
+        core::mem::take(&mut self.jit_changed_segments)
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn jit_segment_masks(&self) -> (u32, u32) {
         // The frame view uses bit 6 for SS's flat 32-bit stack qualification.
@@ -1723,6 +1737,7 @@ impl Cpu {
     /// Empty expand-down ranges and unsupported descriptors get no permission.
     #[cfg(any(
         feature = "jit-t32",
+        feature = "jit-rv32",
         all(feature = "jit-arm32-pm16", target_arch = "arm")
     ))]
     pub(crate) fn jit_data_segment_range(&self, seg: SegmentReg) -> (u32, u32, u32, u32) {
@@ -1902,6 +1917,7 @@ impl Cpu {
     }
 
     #[cfg(any(
+        rv32_jit,
         all(feature = "jit", target_arch = "arm"),
         all(feature = "r86chip", target_arch = "riscv32"),
         any(all(feature = "wasm-jit", target_arch = "wasm32"), a64_jit)
@@ -1910,12 +1926,13 @@ impl Cpu {
         self.jit_mapping_epoch
     }
 
-    #[cfg(any(all(feature = "jit", target_arch = "arm"), a64_jit))]
+    #[cfg(any(rv32_jit, all(feature = "jit", target_arch = "arm"), a64_jit))]
     pub(crate) fn jit_global_epoch(&self) -> u64 {
         self.jit_global_epoch
     }
 
     #[cfg(any(
+        rv32_jit,
         all(feature = "jit", target_arch = "arm"),
         all(feature = "wasm-jit", target_arch = "wasm32"),
         a64_jit
@@ -1925,6 +1942,7 @@ impl Cpu {
     }
 
     #[cfg(any(
+        rv32_jit,
         all(feature = "jit", target_arch = "arm"),
         all(feature = "r86chip", target_arch = "riscv32"),
         any(all(feature = "wasm-jit", target_arch = "wasm32"), a64_jit)
