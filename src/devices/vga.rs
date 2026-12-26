@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 
 #[cfg(whp)]
 type Vram = crate::machine::Pages;
-#[cfg(not(whp))]
+#[cfg(all(chip_jit, feature = "mcu"))]
+type Vram = &'static mut [u8];
+#[cfg(not(any(whp, all(chip_jit, feature = "mcu"))))]
 type Vram = Vec<u8>;
 
 use font8x8::legacy::BASIC_LEGACY;
@@ -182,7 +184,8 @@ impl TextSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+#[cfg_attr(not(all(chip_jit, feature = "mcu")), derive(Clone))]
 pub struct PcVga {
     vram: Vram,
     mapping_generation: u64,
@@ -220,20 +223,27 @@ impl PcVga {
         let vram = Vram::new(VRAM_SIZE).expect("allocate VGA memory");
         #[cfg(not(whp))]
         let vram = alloc::vec![0; VRAM_SIZE];
+        #[cfg(all(chip_jit, feature = "mcu"))]
+        let vram = vram.leak();
         Self::with_backing(vram)
     }
 
     /// Move the buffers into a reset device while its owning bus is replaced.
     /// The caller must discard this emptied old device after taking the result.
     pub(crate) fn take_for_reset(&mut self) -> Self {
-        let mut vram = core::mem::take(&mut self.vram);
-        vram.fill(0);
-        let mut fresh = Self::with_backing(vram);
+        self.vram.fill(0);
+        let mut fresh = Self::with_backing(core::mem::take(&mut self.vram));
         fresh.mapping_generation = self.mapping_generation.wrapping_add(1);
         fresh
     }
 
-    fn with_backing(vram: Vram) -> Self {
+    #[cfg(all(chip_jit, feature = "mcu"))]
+    pub(crate) fn video_base(&self) -> u32 {
+        self.vram.as_ptr() as u32
+    }
+
+    pub(crate) fn with_backing(vram: Vram) -> Self {
+        debug_assert_eq!(vram.len(), VRAM_SIZE);
         let mut dev = Self {
             vram,
             mapping_generation: 1,

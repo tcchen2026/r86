@@ -960,6 +960,9 @@ impl LinearTranslationCache {
         }
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::flush();
+        // The chip can retain data grants between native invocations.
+        #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
+        crate::chipjit::native::flush_data();
         for (word, slots) in self.ioram_entries.iter_mut().enumerate() {
             let mut bits = core::mem::take(slots);
             self.global_entries[word] &= !bits;
@@ -2088,8 +2091,7 @@ impl Cpu {
 
     pub(crate) fn invalidate_ioram_translations(&mut self) {
         // Device data grants never certify instruction fetch. Retire their
-        // shared rows and resident rechecks; native refill proofs last only
-        // until the current invocation returns, before this sync can run.
+        // shared rows, resident rechecks and any hardware data grants.
         // Keep execute links qualified. Changes to executable backing (PAM,
         // PCI decode, A20) use invalidate_translation_context instead.
         self.translation_cache.invalidate_ioram();

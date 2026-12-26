@@ -9,16 +9,17 @@ use core::{
     fmt::Write,
     ptr::{read_volatile, write_volatile},
 };
-use r86::{machine::Machine, x86::Cpu};
+use r86::machine::Machine;
 
-#[cfg(feature = "r86chip")]
-#[path = "machine_heap.rs"]
-mod reusable_heap;
 #[cfg(all(feature = "mcu", feature = "r86chip"))]
 #[path = "pc_runtime.rs"]
 mod pc_runtime;
+#[cfg(feature = "r86chip")]
+#[path = "machine_heap.rs"]
+mod reusable_heap;
 
-global_asm!(include_str!("machine_entry.S"), replay = const REPLAY);
+global_asm!(include_str!("machine_entry.S"), replay = const REPLAY,
+    config = const CONFIG, stack = const STACK_TOP);
 
 // Single hart, no asynchronous allocator callers. One bounded VM lifetime;
 // buffers are allocated from RAM, not proposed on-chip hardware storage.
@@ -123,22 +124,34 @@ extern "C" fn machine_main() -> ! {
     emit(b"R86 RV32IM interpreter starting\n");
     assert_eq!(get(CONFIG), MAGIC);
     assert_eq!(get(CONFIG + 4), 1);
-    assert_eq!(get(CONFIG + 16), GUEST_BYTES as u32);
     let limit = u64::from(get(CONFIG + 20)) | (u64::from(get(CONFIG + 24)) << 32);
+    #[cfg(all(feature = "mcu", feature = "r86chip"))]
+    {
+        assert!(get(WORKLOAD_FLAGS) & WORKLOAD_PC != 0);
+        let bytes = get(CONFIG + 16) as usize;
+        assert!((0x100000..=MAX_GUEST_BYTES).contains(&bytes) && bytes % 0x100000 == 0);
+        // The loader owns this single disjoint, zero-filled region until entry.
+        let pages =
+            unsafe { core::slice::from_raw_parts_mut(VIDEO as *mut u8, GUEST - VIDEO + bytes) };
+        pc_runtime::run(pages, limit)
+    }
+    #[cfg(not(all(feature = "mcu", feature = "r86chip")))]
+    preloaded(limit)
+}
+
+#[cfg(not(all(feature = "mcu", feature = "r86chip")))]
+fn preloaded(limit: u64) -> ! {
+    assert_eq!(get(CONFIG + 16), GUEST_BYTES as u32);
     let marker = if get(WORKLOAD_FLAGS) & WORKLOAD_LUA != 0 {
         LUA_MARKER
     } else {
         MARKER
     };
-    let mut cpu = Cpu::new();
+    let mut cpu = r86::x86::Cpu::new();
     cpu.enter_protected_flat(get(CONFIG + 8), get(CONFIG + 12));
     // Simulation loader owns this disjoint region until execution stops. It is
     // guest data; the RV firmware, heap, stack and output live outside it.
     let ram = unsafe { core::slice::from_raw_parts_mut(GUEST as *mut u8, GUEST_BYTES) };
-    #[cfg(all(feature = "mcu", feature = "r86chip"))]
-    if get(WORKLOAD_FLAGS) & WORKLOAD_PC != 0 {
-        pc_runtime::run(ram, limit);
-    }
     let mut machine = Machine::from_preloaded(cpu, ram);
     #[cfg(feature = "r86chip")]
     machine

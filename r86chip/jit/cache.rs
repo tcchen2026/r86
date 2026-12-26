@@ -10,9 +10,17 @@ use alloc::{boxed::Box, vec, vec::Vec};
 
 // Keep kernel and user working sets across a task switch. The index,
 // undo log and translation arenas are in ordinary external RAM.
-const RECORDS: usize = 32768;
-const CODE_WORDS: usize = 8 * 1024 * 1024 / 4;
-const SOURCE_BYTES: usize = 4 * 1024 * 1024;
+// The PC shares one RAM with firmware, VGA and Windows. Keep all four
+// allocations bounded. Native pointers and saved patch offsets must not move.
+const SMALL: bool = cfg!(feature = "mcu");
+const RECORDS: usize = if SMALL { 8192 } else { 32768 };
+const CODE_WORDS: usize = if SMALL {
+    1536 * 1024 / 4
+} else {
+    8 * 1024 * 1024 / 4
+};
+const SOURCE_BYTES: usize = if SMALL { 384 * 1024 } else { 4 * 1024 * 1024 };
+const SITES: usize = if SMALL { 65536 } else { CODE_WORDS / 2 };
 pub(super) const BLOCK_INSTRUCTIONS: usize = 32;
 
 #[derive(Clone, Copy, Default)]
@@ -53,7 +61,7 @@ impl Cache {
             epoch: 0,
             code: Vec::with_capacity(CODE_WORDS),
             sources: Vec::with_capacity(SOURCE_BYTES),
-            sites: Vec::with_capacity(CODE_WORDS / 2),
+            sites: Vec::with_capacity(SITES),
             dirty: false,
         }
     }
@@ -71,7 +79,7 @@ impl Cache {
     pub fn fits(&self, block: &Block) -> bool {
         self.code.len() + block.words.len() <= CODE_WORDS
             && self.sources.len() + block.source_bytes <= SOURCE_BYTES
-            && self.sites.len() + block.instructions as usize <= CODE_WORDS / 2
+            && self.sites.len() + block.sites.len() <= SITES
     }
 
     /// The record already names the qualified page and its current version.

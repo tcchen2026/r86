@@ -16,10 +16,17 @@ fresh bytes through the native data path.
 
 The fetch and data tables have separate tags and grants. Publication
 replaces a row. The firmware checks the complete native page against
-the guest RAM window before publishing a translation. Segment changes
+the appropriate native window before publishing a translation. Segment changes
 republish affected descriptors. Context changes, invalidation and
 [write watches](CODE_CACHE.md) revoke stale proofs. The device aperture
 can never serve as guest RAM.
+
+For the PC, the data window starts one MiB before RAM. Only
+[direct_page](../../src/devices/vga.rs) can grant a whole video page.
+A changed VGA generation revokes the marked software rows and all chip
+data grants. Planar accesses, incomplete pages and devices with read
+side effects stay in software. The fetch window in firmware excludes
+all video storage. A device grant cannot authorize a code watch.
 
 ## Consumers
 

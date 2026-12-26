@@ -444,7 +444,7 @@ impl Machine {
         let regions = PhysRegionMap::ram(ram.len() as u64).expect("RAM region map fits");
         let mut machine = Self::from_parts(
             cpu,
-            HostBus::with_regions(ram, regions, false, FirmwareDisplay::Serial),
+            HostBus::with_regions(ram, regions, false, FirmwareDisplay::Serial, PcVga::new()),
             TraceMode::Off,
             PerfMode::Disabled,
         );
@@ -460,7 +460,27 @@ impl Machine {
     ) -> Result<Self, String> {
         Ok(Self::from_parts(
             Cpu::new(),
-            HostBus::firmware_with_ram(ram, display)?,
+            HostBus::firmware_with_ram(ram, display, PcVga::new())?,
+            TraceMode::Off,
+            PerfMode::Disabled,
+        ))
+    }
+
+    /// One page-aligned range. Only the first MiB belongs to VGA. The
+    /// remaining pages alone count as PC RAM and may hold translated code.
+    #[cfg(all(chip_jit, feature = "mcu"))]
+    pub fn new_chip_pc(pages: &'static mut [u8]) -> Result<Self, String> {
+        use crate::devices::vga::VRAM_SIZE;
+        if pages.as_ptr() as usize % 4096 != 0 || pages.len() % 4096 != 0 || pages.len() < VRAM_SIZE
+        {
+            return Err("invalid chip PC backing".into());
+        }
+        let (video, ram) = pages.split_at_mut(VRAM_SIZE);
+        let bus =
+            HostBus::firmware_with_ram(ram, FirmwareDisplay::Vga, PcVga::with_backing(video))?;
+        Ok(Self::from_parts(
+            Cpu::new(),
+            bus,
             TraceMode::Off,
             PerfMode::Disabled,
         ))
@@ -2519,6 +2539,7 @@ impl HostBus {
             PhysRegionMap::ram(size as u64).expect("RAM region map fits"),
             false,
             FirmwareDisplay::Serial,
+            PcVga::new(),
         )
     }
 
@@ -2528,10 +2549,14 @@ impl HostBus {
     }
 
     fn new_firmware_with_display(size: usize, display: FirmwareDisplay) -> Result<Self, String> {
-        Self::firmware_with_ram(allocate_ram(size)?, display)
+        Self::firmware_with_ram(allocate_ram(size)?, display, PcVga::new())
     }
 
-    fn firmware_with_ram(ram: MachineRam, display: FirmwareDisplay) -> Result<Self, String> {
+    fn firmware_with_ram(
+        ram: MachineRam,
+        display: FirmwareDisplay,
+        vga: PcVga,
+    ) -> Result<Self, String> {
         let size = ram.len();
         if size < 0x0010_0000 {
             return Err("--mem-mib must provide at least 1 MiB for firmware boot".to_string());
@@ -2570,7 +2595,7 @@ impl HostBus {
                 FirmwareShadow::HIGH_LEN,
             ))
             .map_err(|err| format!("failed to build firmware region map: {err:?}"))?;
-        Ok(Self::with_regions(ram, regions, true, display))
+        Ok(Self::with_regions(ram, regions, true, display, vga))
     }
 
     fn with_regions(
@@ -2578,6 +2603,7 @@ impl HostBus {
         regions: PhysRegionMap<8>,
         firmware_mode: bool,
         display: FirmwareDisplay,
+        vga: PcVga,
     ) -> Self {
         let size = ram.len();
         let frame_count = size.saturating_add(GUEST_PAGE_SIZE - 1) / GUEST_PAGE_SIZE;
@@ -2586,7 +2612,7 @@ impl HostBus {
             regions,
             firmware_mode,
             display,
-            PcVga::new(),
+            vga,
             vec![FrameRoleFlags::RAM; frame_count],
         );
         if firmware_mode {
@@ -3188,12 +3214,26 @@ impl HostBus {
         }
     }
 
-    /// Fixed backing bounds for chip RAM grants; tokens outside it remain shared
-    /// interpreter accesses (including MMIO/IORAM). No Rust layout is exposed.
+    /// Only ordinary RAM can be a translation source.
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
     pub(crate) fn chip_ram_bounds(&self) -> (u32, u32) {
         let start = self.ram.as_ptr() as u32;
         (start, start + self.ram.len() as u32)
+    }
+
+    /// Only extend the data window when the two allocations are adjacent.
+    /// The bus still has to certify each direct video page and its lifetime.
+    #[cfg(chip_jit)]
+    pub(crate) fn chip_data_bounds(&self) -> (u32, u32) {
+        let (start, end) = self.chip_ram_bounds();
+        #[cfg(feature = "mcu")]
+        {
+            let base = self.vga.video_base();
+            if base + self.vga.vram_len() as u32 == start {
+                return (base, end);
+            }
+        }
+        (start, end)
     }
 
     /// Native IN and PIC/PIT OUT must preserve all mapping and code proofs.

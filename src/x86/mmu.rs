@@ -497,6 +497,17 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
     if cpu.cr0 & CR0_PG == 0 {
         let phys = PhysAddr(u64::from(linear.0));
         let Some(token) = bus.jit_page_table_source(phys) else {
+            #[cfg(chip_jit)]
+            return cache_ioram_translation(
+                cpu,
+                bus,
+                linear,
+                AccessPriv::from_cpl(cpu.cpl()),
+                phys,
+                false,
+                write,
+            );
+            #[cfg(not(chip_jit))]
             return bus.jit_uncached_data_source(phys, write);
         };
         let writable = bus.cached_write_translation_allowed(phys);
@@ -523,9 +534,9 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
         // resident_page checked permissions and A/D bits for this access.
         // Ask the owner for a full page and track its mapping lifetime.
         // Never install a RAM recheck witness for a device-owned row.
-        #[cfg(a64_jit)]
+        #[cfg(any(a64_jit, chip_jit))]
         return cache_ioram_translation(cpu, bus, linear, priv_, phys, global, write);
-        #[cfg(not(a64_jit))]
+        #[cfg(not(any(a64_jit, chip_jit)))]
         return bus.jit_uncached_data_source(phys, write);
     };
     // On the chip a read fills only R, just as in the reference machine.

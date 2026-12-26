@@ -1,0 +1,12 @@
+# 32 MiB total. Frozen PC only. See B1_JIT.md.
+3800000000 e0 1f # Left Windows down
+3800100000 2d f0 2d # R
+3800200000 e0 f0 1f # Left Windows up
+4360000000 31 f0 31 44 f0 44 2c f0 2c 24 f0 24 4d f0 4d 1c f0 1c 23 f0 23 # notepad
+4520000000 5a f0 5a # Enter
+{"step":5690000000,"cmd":"mouse-move","dx":0,"dy":18}
+{"step":5710000000,"cmd":"mouse-button","button":"left","down":true}
+{"step":5720000000,"cmd":"mouse-button","button":"left","down":false}
+5870000000 2d f0 2d 3e f0 3e 36 f0 36 21 f0 21 33 f0 33 43 f0 43 4d f0 4d # r86chip
+6110000000 29 f0 29 16 f0 16 1e f0 1e # Space 1 2
+6260000000 26 f0 26 # 3

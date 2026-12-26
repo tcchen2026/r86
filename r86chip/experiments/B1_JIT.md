@@ -32,23 +32,30 @@ CARGO_PROFILE_RELEASE_DEBUG=2 cargo rustc --locked --release --no-default-featur
   -C link-arg=--no-relax -C relocation-model=static
 FW=$CARGO_TARGET_DIR/riscv32im-unknown-none-elf/release/r86chip-machine
 RUN=$CARGO_TARGET_DIR/release/r86-run
+W=r86chip/experiments/workloads
 "$RUN" r86chip "$FW" --hdd-frozen --hdd tmp/usb/win2000-clean.vhd \
-  --steps 2630196608 "$D/win2000" --replay r86chip/experiments/workloads/win2000-notepad.keys \
-  --rtl-at 0,160000000,950000000,1260000000,1360000000,1850000000,2260000000,2340000000,2600000000,2630000000
-"$RUN" r86chip "$FW" --hdd-frozen --hdd "$WIN98" --steps 930196608 "$D/win98" \
-  --replay r86chip/experiments/workloads/win98-notepad.keys \
-  --rtl-at 110000000,550000000,620000000,710000000,780000000,830000000,850000000,910000000,930000000
+  --steps 6270196608 "$D/win2000" --ram-mib 32 --replay "$W/win2000-small.keys" \
+  --rtl-at 0,160000000,950000000,1360000000,1950000000,2650000000,3800000000,4520000000,5710000000,5870000000,6110000000,6260000000
+"$RUN" r86chip "$FW" --hdd-frozen --hdd "$WIN98" \
+  --steps 1210196608 "$D/win98" --ram-mib 32 --replay "$W/win98-small.keys" \
+  --rtl-at 110000000,550000000,620000000,710000000,830000000,960000000,1040000000,1120000000,1140000000,1170000000,1180000000,1190000000,1200000000
 python3 -B r86chip/experiments/system_rtl.py --out "$D/rtl" "$D"/win*/rtl-*
 ```
 
-For desktop-only checks omit `--replay` and stop at 1,400,000,000
-or 800,000,000 steps respectively. Omit `--rtl-at` for the live
-comparison alone. Select only needed windows to bound disk and simulation
-time. Reuse an existing Verilator build with `--system PATH/TO/Vr86_system`.
+Select only the windows required for an experiment. Omit `--rtl-at`
+for the uninterrupted comparison alone. Reuse a build with `--system
+PATH/TO/Vr86_system`. The single RAM model supports independent
+`--latency` (request wait) and `--beat` (clocks per 32-bit transfer).
+Defaults are 24 and 1. A slow example is 48 and 8. Diagnostic write-back
+after the trap counts separately.
+
+For the 128 MiB guest comparisons, pass `--ram-mib 136`. Use
+`win2000-notepad.keys` through 2,630,196,608 steps and `win98-notepad.keys`
+through 930,196,608. A change in memory size changes boot and input timing.
 
 ## Live execution
 
-- [Boot and slicing](../firmware/pc.rs) select 128 MiB guest RAM, VGA,
+- [Boot and slicing](../firmware/pc.rs) use [one RAM](../design/ADDRESS_SPACE.md), VGA,
   disk first and the repository SeaBIOS ROMs. Time is deterministic.
   The device clock charges six ticks per step after 800 million, one
   before that, plus normal I/O waits. TSC follows guest steps.
@@ -56,11 +63,12 @@ time. Reuse an existing Verilator build with `--system PATH/TO/Vr86_system`.
   in-memory overlays. The [firmware](../firmware/pc_runtime.rs) accesses
   one native word port. A command selects a sector followed by 128 data
   words, or requests a flush. The emulator owns IDE commands and timing.
-- Key input uses the set-2 subset of the usual replay file. Both machines
+- Input accepts PS/2 set-2 bytes, `mouse-move` and `mouse-button`. Both machines
   stop before the next programmed input. Firmware consumes a length-bounded
   list in the loader area. The host oracle independently applies the
   original events. The scripts open Notepad and type `r86chip 123`.
-  They send no save command.
+  The small Win2000 workload clicks inside the edit area. The small Win98
+  workload then drags the Welcome window. No save command is sent.
 - Compare steps, TSC, EIP, effective EFLAGS, all eight guest GPRs, CR0 and
   CR3 every 4,096 steps or sooner on serial output, input or observation
   boundaries. Compare every guest RAM byte each 10 million steps and at
@@ -86,7 +94,9 @@ the uninterrupted run and independent interpreter. Only then publish
 with cold hardware caches. The RTL bench matches accepted I/O words,
 terminal trap PC, retirement count and synchronized native and guest RAM
 hashes. `window.ram` and `window.io` can contain private guest data.
-Keep them local.
+Keep them local. The `panel` field records a matching 640×340, packed
+RGB565 VGA image at the video base on both boundaries. This check does
+not implement periodic scanout or delivery to an LCD.
 
 [Measured intervals](JIT_COST.md) include compilation, services, interpreter
 work and device emulation in each sample. A sample with no disk traffic

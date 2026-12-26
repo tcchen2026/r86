@@ -85,32 +85,34 @@ then installs the final native page. A guest PTE is never copied into that table
 as an unchecked native pointer. The native RV fetch/load/store path does not go
 through guest paging, even while translated x86 code runs.
 
-## Present simulation layout
+## One physical memory for the PC
 
-The authoritative addresses are in [machine_abi.rs](../firmware/machine_abi.rs),
-with firmware placement and stack top in [machine.ld](../firmware/machine.ld).
-These are a 512 MiB simulation layout, not a board DDR-capacity or bus-map claim.
+[The native layout](../firmware/machine_abi.rs) supplies the loader,
+entry and allocator constants. The PC firmware uses one contiguous
+allocation. The firmware and native code at the bottom are inaccessible
+through guest mappings. The linker rejects an image reaching the loader.
+All offsets below are in native physical bytes, ends exclusive.
 
-| Native range (end exclusive) | Owner |
-|---|---|
-| `0x00001000 .. 0x00800000` | Firmware text/data/BSS |
-| `0x00800000` control area, `0x00900000 .. 0x00a00000` output | Simulation interface, replay cursor and optional key records |
-| `0x02000000 .. 0x06000000` | Runtime heap, including generated native code and metadata |
-| Stack grows down from `0x08000000` | RV firmware stack |
-| `0x10000000 .. 0x18000000` | Exclusive 128 MiB guest RAM backing |
-| `0x18000000 .. 0x1c000000` | Guest trace, histogram or final scanout scratch |
-| `0x80000000 .. 0x80000010` | [PC sector port](../firmware/pc.rs) |
+| Start | End | Owner |
+|---|---|---|
+| `0x00001000` | `0x00180000` | RV32 firmware, including both BIOS images |
+| `0x00180000` | `0x00190000` | Config, replay, PS/2 script, output and counters |
+| `0x00190000` | `0x00600000` | Bounded heap, devices, [translation cache](CODE_CACHE.md) and watches |
+| `0x00600000` | `0x00700000` | Downward stack, filled with a diagnostic pattern in simulation |
+| `0x00700000` | `0x00800000` | VGA storage, direct data grants only |
+| `0x00800000` | End of RAM | Guest RAM, including PC holes and shadow memory |
 
-For example, an x86 PTE mapping linear `0x00403000` to physical `0x00005000`
-produces native `0x10005000`. Guest physical zero refers to native `0x10000000`,
-not the firmware's address zero. A guest physical address numerically equal to
-`0x10000000` does not select native `0x10000000`: it lies outside this guest RAM
-allocation and goes to the guest bus's appropriate slow path.
+The PC harness bounds the full memory image with `--ram-mib N`, default
+32 MiB. The guest gets N minus 8 MiB. The stack watermark only measures
+bytes touched. The final RGBA comparison reuses the heap after dropping
+the JIT. Frozen disk overlays live on the storage side of the
+[native word port](../firmware/pc.rs) at `0x80000000`.
 
-The guest retains a 32-bit address space; allocating only 128 MiB of RAM does
-not reduce its address width. Its BIOS, PCI apertures and other devices remain
-guest bus mappings. Native SoC device addresses belong to trusted firmware and
-are not automatically exposed as guest MMIO.
+The direct-kernel fixture retains a separate 512 MiB simulation image
+for TinyCore, long boundary traces and the C study firmware. Its guest
+starts at `0x10000000` and occupies 128 MiB. Neither layout fixes a RAM
+technology, bus width or clock. The x86 physical bus still resolves
+PCI, firmware windows, A20 and holes before issuing any pointer.
 
 ## A small hardware boundary for the accelerated path
 

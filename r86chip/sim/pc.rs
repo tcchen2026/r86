@@ -82,18 +82,34 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Qualify the optional 2:1 LCD scanout against the host's visible rows.
+/// A different pitch, format or panned window needs a different scanout.
+fn direct_scanout(ram: &[u8], reference: &Machine) -> bool {
+    let mode = reference.vga().mode_info();
+    if mode.mode != r86::devices::RenderMode::Vbe
+        || (mode.width, mode.height, mode.bpp, mode.stride) != (640, 340, 16, 1280)
+    {
+        return false;
+    }
+    let rows = reference.vga().graphics_rows().unwrap();
+    let (pixels, _, _) = rows.span(0..mode.height);
+    pixels.len() == 340 * 1280 && pixels == &ram[VIDEO..VIDEO + pixels.len()]
+}
+
 /// A reset window starts at step zero. A later window starts just after
 /// a comparison ECALL with no generated code on the native call stack.
 struct Sample {
     start: u64,
     target: u64,
     image: Memory,
+    panel: bool,
 }
 
 impl Sample {
     fn begin(
         memory: &mut Memory,
         core: &rv32::Core,
+        reference: &Machine,
         start: u64,
         limit: u64,
     ) -> Result<Self, String> {
@@ -112,6 +128,7 @@ impl Sample {
             start,
             target: start + u64::from(steps),
             image,
+            panel: direct_scanout(&memory.ram, reference),
         })
     }
 
@@ -131,7 +148,8 @@ impl Sample {
                     .map_err(|e| e.to_string())?;
             }
         }
-        file.set_len(NATIVE_BYTES as u64)
+        let native_bytes = image.ram.len();
+        file.set_len(native_bytes as u64)
             .map_err(|e| e.to_string())?;
         let read = |ram: &[u8], at| u64::from_le_bytes(ram[at..at + 8].try_into().unwrap());
         let previous = read(&image.ram, X86_COMPLETED);
@@ -160,12 +178,12 @@ impl Sample {
         let actual = image.device.take().unwrap().trace.unwrap();
         let end = reference.step_count();
         let state = core::array::from_fn(|i| image.read((REPLAY_END + 4 * i) as u32, 32));
-        let guest = &image.ram[GUEST..GUEST + GUEST_BYTES];
+        let guest = &image.ram[GUEST..];
         if actual.len() != io_words
             || read(&image.ram, STEPS_LO) != end
             || state != boundary(end, reference.cpu())
             || guest != reference.ram()
-            || guest != &live.ram[GUEST..GUEST + GUEST_BYTES]
+            || image.ram[VIDEO..] != live.ram[VIDEO..]
         {
             return Err(format!("replay diverged at step {end} after {start}"));
         }
@@ -181,12 +199,13 @@ impl Sample {
         let native = read(&image.ram, JIT_NATIVE) - translated;
         let retired = replay.retired_steps;
         let pc = trap.pc;
+        let panel = self.panel && direct_scanout(&image.ram, reference);
         let ram = hash(&image.ram);
         let guest = hash(guest);
         // Publish the reference last, only after the uninterrupted firmware
         // and the independent PC have both checked this endpoint.
         let report = format!(
-            r#"{{"start":{start},"x86_steps":{end},"x86_completed":{completed},"jit_native_steps":{native},"retired_native":{retired},"pc":{pc},"io_words":{io_words},"ram_fnv64":"{ram:016x}","guest_ram_fnv64":"{guest:016x}"}}"#
+            r#"{{"panel":{panel},"native_bytes":{native_bytes},"guest_base":{GUEST},"config":{CONFIG},"heap":{HEAP},"video":{VIDEO},"start":{start},"x86_steps":{end},"x86_completed":{completed},"jit_native_steps":{native},"retired_native":{retired},"pc":{pc},"io_words":{io_words},"ram_fnv64":"{ram:016x}","guest_ram_fnv64":"{guest:016x}"}}"#
         );
         fs::write(dir.join("iss-run.json"), report).map_err(|e| e.to_string())?;
         println!(
@@ -196,35 +215,55 @@ impl Sample {
     }
 }
 
-/// Compile the raw set-2 subset of r86-run replay into the loader area.
-/// The host oracle still applies the original events through ReplaySchedule.
-fn keys(schedule: &super::ReplaySchedule, limit: u64) -> Result<Vec<u8>, String> {
+/// Encode PS/2 events for the loader. The host applies the original
+/// schedule independently. Each mouse packet carries all three buttons.
+fn inputs(schedule: &super::ReplaySchedule, limit: u64) -> Result<Vec<u8>, String> {
+    let mut buttons = r86::devices::Ps2ButtonState::default();
     let mut input = Vec::new();
     for event in &schedule.events {
-        if event.step >= limit
-            || super::json_string(&event.line, "cmd")?.as_deref() != Some("send-scancodes")
-        {
-            return Err("chip replay expects set-2 key events before the final step".into());
-        }
-        let hex = super::json_string(&event.line, "hex")?.ok_or("missing set-2 data")?;
-        let bytes = super::parse_hex_bytes(&hex)?;
-        if bytes.is_empty() || input.len() + 12 + bytes.len() > OUTPUT - KEY_INPUT - 4 {
-            return Err("invalid chip key input size".into());
+        if event.step >= limit {
+            return Err("input must precede the final step".into());
         }
         input.extend_from_slice(&event.step.to_le_bytes());
-        input.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        input.extend_from_slice(&bytes);
+        let line = &event.line;
+        match super::json_string(line, "cmd")?.as_deref() {
+            Some("send-scancodes") => {
+                let hex = super::json_string(line, "hex")?.ok_or("missing set-2 data")?;
+                let bytes = super::parse_hex_bytes(&hex)?;
+                if bytes.is_empty() {
+                    return Err("empty set-2 input".into());
+                }
+                input.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                input.extend_from_slice(&bytes);
+            }
+            Some(cmd @ ("mouse-move" | "mouse-button")) => {
+                let (x, y) = super::replay_mouse(cmd, line, &mut buttons)?;
+                input.extend_from_slice(&0u32.to_le_bytes());
+                input.extend_from_slice(&x.to_le_bytes());
+                input.extend_from_slice(&y.to_le_bytes());
+                input.push(
+                    buttons.left as u8 | (buttons.right as u8) << 1 | (buttons.middle as u8) << 2,
+                );
+            }
+            _ => return Err("chip replay requires PS/2 scancodes or mouse events".into()),
+        }
+        if input.len() > OUTPUT - INPUT - 4 {
+            return Err("PC input exceeds loader space".into());
+        }
     }
     Ok(input)
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [elf, flag, hdd, disk, steps, count, out, options @ ..] = args else {
-        return Err("r86chip FIRMWARE.elf --hdd-frozen --hdd DISK --steps N NEW_OUTPUT_DIR [--rtl-at START,...] [--replay KEYS]".into());
+        return Err("r86chip FIRMWARE.elf --hdd-frozen --hdd DISK --steps N NEW_OUTPUT_DIR [--ram-mib N] [--rtl-at START,...] [--replay FILE]".into());
     };
-    let (mut starts, mut replay) = (None, None);
+    let (mut starts, mut replay, mut mib) = (None, None, None);
     for pair in options.chunks(2) {
         match pair {
+            [option, value] if option == "--ram-mib" && mib.is_none() => {
+                mib = Some(value.parse::<usize>().map_err(|_| "invalid --ram-mib")?);
+            }
             [option, value] if option == "--rtl-at" && starts.is_none() => starts = Some(value),
             [option, value] if option == "--replay" && replay.is_none() => {
                 replay = Some(value.as_str())
@@ -235,13 +274,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if flag != "--hdd-frozen" || hdd != "--hdd" || steps != "--steps" {
         return Err("chip PC requires --hdd-frozen --hdd DISK --steps N".into());
     }
+    let native_bytes = mib
+        .unwrap_or(32)
+        .checked_mul(1 << 20)
+        .filter(|&bytes| bytes > GUEST && bytes <= GUEST + MAX_GUEST_BYTES)
+        .ok_or("--ram-mib must provide 9..136 MiB total PC RAM")?;
+    let guest_bytes = native_bytes - GUEST;
     let limit = count
         .parse::<u64>()
         .ok()
         .filter(|&n| n > 0)
         .ok_or("invalid step limit")?;
     let mut replay = super::ReplaySchedule::load(replay)?;
-    let input = keys(&replay, limit)?;
+    let input = inputs(&replay, limit)?;
     let mut windows = std::collections::BTreeSet::new();
     if let Some(starts) = starts {
         for start in starts.split(',') {
@@ -260,9 +305,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     fs::create_dir(out).map_err(|e| format!("create output directory: {e}"))?;
     let drive = frozen(disk)?;
     let sectors = u32::try_from(drive.sectors()).map_err(|_| "disk exceeds native LBA range")?;
-    let mut reference = Machine::new_firmware(GUEST_BYTES, FirmwareDisplay::Vga)?;
+    let mut reference = Machine::new_firmware(guest_bytes, FirmwareDisplay::Vga)?;
     pc::boot(&mut reference, frozen(disk)?);
-    let mut memory = Memory::new(NATIVE_BYTES);
+    let mut memory = Memory::new(native_bytes);
+    memory.ram[STACK_FLOOR..STACK_TOP].fill(0xa5);
     let mut core = rv32::Core::new(rv32::load_elf(
         &fs::read(elf).map_err(|e| e.to_string())?,
         &mut memory,
@@ -273,7 +319,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         1,
         sectors,
         0,
-        GUEST_BYTES as u32,
+        guest_bytes as u32,
         limit as u32,
         (limit >> 32) as u32,
         flags,
@@ -283,14 +329,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         memory.write((CONFIG + 4 * i) as u32, &n.to_le_bytes())?;
     }
-    memory.write(KEY_INPUT as u32, &(input.len() as u32).to_le_bytes())?;
-    memory.write((KEY_INPUT + 4) as u32, &input)?;
+    memory.write(INPUT as u32, &(input.len() as u32).to_le_bytes())?;
+    memory.write((INPUT + 4) as u32, &input)?;
     memory.device = Some(disk_port(drive));
     if windows.remove(&0) {
-        pending = Some(Sample::begin(&mut memory, &core, 0, limit)?);
+        pending = Some(Sample::begin(&mut memory, &core, &reference, 0, limit)?);
     }
     let mut frame = false;
-    let mut previous = [0; 8];
+    let mut previous = [0; 9];
     let mut last = 0;
     let mut observations = 0u64;
     loop {
@@ -355,7 +401,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     core.pc += 4;
                     continue;
                 }
-                let ram = &memory.ram[GUEST..GUEST + GUEST_BYTES];
+                let ram = &memory.ram[GUEST..];
                 if reference.ram() != ram {
                     let at = reference
                         .ram()
@@ -370,7 +416,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     ));
                 }
                 if windows.remove(&step) {
-                    pending = Some(Sample::begin(&mut memory, &core, step, limit)?);
+                    pending = Some(Sample::begin(&mut memory, &core, &reference, step, limit)?);
                 }
                 let read = |at| u64::from_le_bytes(memory.ram[at..at + 8].try_into().unwrap());
                 let now = [
@@ -382,6 +428,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     read(JIT_INVOKES),
                     read(JIT_INVALIDATIONS),
                     core.fences,
+                    read(JIT_CLEARS),
                 ];
                 let [
                     words,
@@ -392,10 +439,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     calls,
                     writes,
                     fences,
+                    clears,
                 ] = core::array::from_fn(|n| now[n] - previous[n]);
                 previous = now;
                 println!(
-                    "matched step={step} eip={:08x} tsc={} words={words} completed={completed} native={native} user={user} blocks={blocks} calls={calls} invalidations={writes} fences={fences} words/x86={:.2}",
+                    "matched step={step} eip={:08x} tsc={} words={words} completed={completed} native={native} user={user} blocks={blocks} calls={calls} invalidations={writes} fences={fences} clears={clears} words/x86={:.2}",
                     state[4],
                     reference.cpu().tsc(),
                     words as f64 / completed.max(1) as f64
@@ -433,6 +481,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if pending.is_some() || !windows.is_empty() {
         return Err("incomplete cold replay verification".into());
     }
+    let untouched = memory.ram[STACK_FLOOR..STACK_TOP]
+        .iter()
+        .take_while(|&&x| x == 0xa5)
+        .count();
+    if untouched < 4096 {
+        return Err("chip stack reached the heap guard".into());
+    }
+    let stack_used = STACK_TOP - STACK_FLOOR - untouched;
+    let heap_peak = memory.read(HEAP_PEAK as u32, 32);
+    println!(
+        "native_bytes={native_bytes} guest_bytes={guest_bytes} heap_peak={heap_peak}/{HEAP_BYTES} stack_touched={stack_used}"
+    );
     println!("PASS {limit} steps, {observations} CPU observations, RAM and final frame match");
     Ok(())
 }

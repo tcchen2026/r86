@@ -6,21 +6,48 @@
 //! contain native pointers. See design/ADDRESS_SPACE.md for ownership and limits.
 //! The native-primitives build configures that window for this guest backing.
 #![allow(dead_code)]
+// The PC packs all native storage below the end of guest RAM. The direct
+// kernel fixture keeps its larger, sparse image and full trace area.
+const PC: bool = cfg!(all(feature = "mcu", feature = "r86chip"));
+pub const CONFIG: usize = if PC { 0x0018_0000 } else { 0x0080_0000 };
+pub const OUTPUT: usize = if PC { CONFIG + 0x8000 } else { 0x0090_0000 };
+pub const OUTPUT_BYTES: usize = if PC { 0x4000 } else { 1024 * 1024 };
+pub const HEAP: usize = if PC { CONFIG + 0x10000 } else { 0x0200_0000 };
+pub const STACK_TOP: usize = if PC { 0x0070_0000 } else { 0x0800_0000 };
+pub const STACK_FLOOR: usize = STACK_TOP - 0x0010_0000;
+pub const HEAP_BYTES: usize = if PC {
+    STACK_FLOOR - HEAP
+} else {
+    64 * 1024 * 1024
+};
+pub const VIDEO: usize = STACK_TOP;
+pub const GUEST: usize = if PC { VIDEO + 0x0010_0000 } else { 0x1000_0000 };
+pub const BOUNDARIES: usize = if PC {
+    OUTPUT + OUTPUT_BYTES
+} else {
+    0x1800_0000
+};
+pub const BOUNDARY_BYTES: usize = if PC {
+    HEAP - BOUNDARIES
+} else {
+    64 * 1024 * 1024
+};
+pub const HEAP_PEAK: usize = CONFIG + 0x110;
+pub const JIT_CLEARS: usize = CONFIG + 0x118;
+pub const MAX_GUEST_BYTES: usize = 128 * 1024 * 1024;
+
+// The direct kernel fixtures have a fixed guest size. PC loaders pass
+// the actual number of guest bytes at CONFIG + 16.
+pub const GUEST_BYTES: usize = MAX_GUEST_BYTES;
 pub const NATIVE_BYTES: usize = 512 * 1024 * 1024;
-pub const CONFIG: usize = 0x0080_0000;
 /// Optional cold replay at the return from a PC observation ECALL.
 /// Slot zero is the resume PC, followed by x1..x30. t6 is call-clobbered.
 pub const REPLAY: usize = CONFIG + 0x200;
 pub const REPLAY_STEPS: usize = REPLAY + 128;
 pub const REPLAY_END: usize = REPLAY_STEPS + 4;
-/// PC test input. Byte count, then records (step u64, size u32, set-2 bytes).
-pub const KEY_INPUT: usize = CONFIG + 0x1000;
-pub const OUTPUT: usize = 0x0090_0000;
-pub const OUTPUT_BYTES: usize = 1024 * 1024;
-pub const HEAP: usize = 0x0200_0000;
-pub const HEAP_BYTES: usize = 64 * 1024 * 1024;
-pub const GUEST: usize = 0x1000_0000;
-pub const GUEST_BYTES: usize = 128 * 1024 * 1024;
+/// Byte count, then records of step u64, length u32 and set-2 bytes.
+/// A zero length introduces dx i16, dy i16 and L/R/M button bits in one byte.
+pub const INPUT: usize = CONFIG + 0x1000;
 pub const MAGIC: u32 = 0x5238_364d;
 pub const WORKLOAD_FLAGS: usize = CONFIG + 28;
 pub const WORKLOAD_LUA: u32 = 1;
@@ -41,8 +68,6 @@ pub const CPU_FLAGS: usize = CONFIG + 0xa0;
 pub const JIT_INVALIDATIONS: usize = CONFIG + 0xa8;
 pub const CPU_TSC: usize = CONFIG + 0xb0;
 pub const BOUNDARY_LEN: usize = CONFIG + 0xb8;
-pub const BOUNDARIES: usize = 0x1800_0000;
-pub const BOUNDARY_BYTES: usize = 64 * 1024 * 1024;
 pub const BOUNDARY_WORDS: usize = 16;
 /// Build identity, not a runtime execution-engine switch.
 pub const CHIP_EXTENSIONS: usize = CONFIG + 0xc0;
@@ -77,3 +102,5 @@ pub fn boundary(step: u64, cpu: &r86::x86::Cpu) -> [u32; BOUNDARY_WORDS] {
 pub const WORKLOAD_JIT_HISTOGRAM: u32 = 8;
 pub const JIT_HIST_MAGIC: u32 = 0x4a49_5432;
 pub const JIT_HIST_BYTES: usize = 4352; // 16-byte header + 536 u64 counters, padded to 64.
+
+const _: () = assert!(JIT_HIST_BYTES <= BOUNDARY_BYTES);

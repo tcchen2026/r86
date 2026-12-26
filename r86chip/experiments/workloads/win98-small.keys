@@ -1,0 +1,38 @@
+# 32 MiB total. Frozen PC only. See B1_JIT.md.
+960000000 e0 1f 2d f0 2d e0 f0 1f # Win+R
+1020000000 31 f0 31 44 f0 44 2c f0 2c 24 f0 24 4d f0 4d 1c f0 1c 23 f0 23 # notepad
+1040000000 5a f0 5a # Enter
+1120000000 2d f0 2d 3e f0 3e 36 f0 36 21 f0 21 33 f0 33 43 f0 43 4d f0 4d # r86chip
+1130000000 29 f0 29 16 f0 16 1e f0 1e # Space 1 2
+1140000000 26 f0 26 # 3
+{"step":1150000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1150500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1151000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1151500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1152000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1152500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1153000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1153500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1154000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1154500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1155000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1155500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1156000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1156500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1157000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1157500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1158000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1158500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1159000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1159500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1160000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1160500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1161000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1161500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1162000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1162500000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1163000000,"cmd":"mouse-move","dx":0,"dy":-5}
+{"step":1170000000,"cmd":"mouse-button","button":"left","down":true}
+{"step":1180000000,"cmd":"mouse-move","dx":25,"dy":17}
+{"step":1190000000,"cmd":"mouse-move","dx":20,"dy":3}
+{"step":1200000000,"cmd":"mouse-button","button":"left","down":false}

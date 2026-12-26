@@ -49,14 +49,17 @@ def build(out, sources):
     return out / "obj/Vr86_system"
 
 
-def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None):
+def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1):
     iss = json.loads((image / "iss-run.json").read_text())
-    command = [executable, image, str(cycles), str(latency)]
+    command = [executable, image, str(cycles), str(latency), str(beat)]
     if "start" in iss:
-        if ((image / "window.ram").stat().st_size != 512 << 20
+        layout = [iss[key] for key in ("config", "heap", "video", "guest_base", "native_bytes")]
+        if (not all(isinstance(n, int) and n % 4096 == 0 and 0 < n <= 136 << 20 for n in layout)
+                or any(x >= y for x, y in zip(layout, layout[1:]))
+                or (image / "window.ram").stat().st_size != layout[-1]
                 or (image / "window.io").stat().st_size != 8 * iss["io_words"]):
-            raise ValueError(f"{image}: invalid replay size")
-        command.append("--window")
+            raise ValueError(f"{image}: invalid PC replay layout")
+        command.extend(map(str, layout))
     elif "cause: Breakpoint" not in iss["trap"] or iss["status"] not in (3, 4):
         raise ValueError(f"{image}: require a completed boot or bounded ISS run")
     result = json.loads(subprocess.check_output(command, timeout=seconds))
@@ -162,12 +165,13 @@ def main():
     parser.add_argument("--pnr", metavar="NEXTPNR", help="map and route the Tang Console 138K timing probe")
     parser.add_argument("--yosys-data", type=Path, default=Path(shutil.which("yosys") or "/usr/bin/yosys")
                         .resolve().parent.parent / "share/yosys")
-    parser.add_argument("--latency", type=int, default=24)
+    parser.add_argument("--latency", type=int, default=24, help="request wait in core clocks per burst")
+    parser.add_argument("--beat", type=int, default=1, help="core clocks per 32-bit RAM transfer")
     parser.add_argument("--cycles", type=int, default=100_000_000_000)
     parser.add_argument("images", type=Path, nargs="*")
     args = parser.parse_args()
-    if args.latency < 0 or args.cycles <= 0:
-        parser.error("require nonnegative latency and positive cycle limit")
+    if not 0 <= args.latency <= 0xffffffff or not 1 <= args.beat <= 0xffffffff or args.cycles <= 0:
+        parser.error("require nonnegative latency, positive beat period and positive cycle limit")
     if args.system:
         if args.gowin or args.pnr or args.sets or not args.images:
             parser.error("--system needs image directories and cannot synthesize")
@@ -186,7 +190,7 @@ def main():
         if args.gowin or args.pnr:
             gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None)
     for image in args.images:
-        verify(executable, image, args.cycles, args.latency)
+        verify(executable, image, args.cycles, args.latency, beat=args.beat)
 
 
 if __name__ == "__main__":

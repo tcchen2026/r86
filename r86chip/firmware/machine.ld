@@ -11,6 +11,7 @@ SECTIONS {
         . = ALIGN(4); __bss_end = .;
     } > ROMRAM
     __global_pointer$ = ADDR(.data) + 0x800;
-    __stack_top = 0x08000000;
+    PROVIDE(__image_limit = 0x00800000);
+    ASSERT(__bss_end <= __image_limit, "firmware overlaps loader config")
     /DISCARD/ : { *(.eh_frame*) }
 }

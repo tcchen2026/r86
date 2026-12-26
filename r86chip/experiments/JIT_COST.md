@@ -85,6 +85,7 @@ for the smaller pair. Subtract cumulative endpoints before division.
 
 ## Windows
 
+The following reference uses `b93ccff` with 128 MiB guest RAM.
 See [the PC procedure](B1_JIT.md) for the frozen disks, boot parameters,
 inputs and observation rules. The first 527,310 Win2000 steps include the
 SeaBIOS ROM-to-shadow copy. Qualifying the actual PAM write direction

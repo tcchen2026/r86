@@ -12,15 +12,21 @@ includes EIP, CS base, CS limit and the actual RAM byte backing the entry.
 The block checks dynamic segment and access rights at execution. A page
 version cannot qualify a different backing after a remap.
 
-The 32,768 heat slots record visits. The sixteenth visit can promote a
+A direct-mapped heat table counts eligible visits. The sixteenth visit can promote a
 root. Cold hits confer no permissions and install no watches. Compile
 up to eight blocks of up to 32 guest instructions from an approved page.
 A speculative successor cannot walk a second page. A [split
 instruction](TRANSLATOR.md) validates its continuation on each execution.
 
-The four-way index holds 32,768 records. The 8 MiB native arena, 4 MiB
-source arena, 8 MiB service-site arena and link undo records use external
-RAM. Evicting a key leaves its native code and restart information
+| External RAM use | PC | Direct kernel |
+|---|---:|---:|
+| Heat slots and four-way index records, each | 8,192 | 32,768 |
+| Native words in bytes | 1.5 MiB | 8 MiB |
+| Source copies | 384 KiB | 4 MiB |
+| Restart sites | 512 KiB | 8 MiB |
+| Link undo records | 128 KiB | 512 KiB |
+
+Evicting a key leaves its native code and restart information
 intact. Before reusing an arena, invalidate hardware transfers, clear the
 index and release watches. Requalify the root before publishing it.
 

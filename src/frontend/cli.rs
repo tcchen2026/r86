@@ -703,6 +703,18 @@ struct ReplayEvent {
     line: String,
 }
 
+fn replay_mouse(cmd: &str, line: &str, buttons: &mut Ps2ButtonState) -> Result<(i16, i16), String> {
+    if cmd == "mouse-move" {
+        let dx = clamp_i64_to_i16(json_i64(line, "dx")?.unwrap_or(0));
+        let dy = clamp_i64_to_i16(json_i64(line, "dy")?.unwrap_or(0));
+        Ok((dx, dy))
+    } else {
+        let button = json_string(line, "button")?.ok_or("mouse-button event missing button")?;
+        set_mouse_button(buttons, &button, json_bool(line, "down")?.unwrap_or(false))?;
+        Ok((0, 0))
+    }
+}
+
 impl ReplaySchedule {
     fn load(path: Option<&str>) -> Result<Self, String> {
         let Some(path) = path else {
@@ -841,17 +853,9 @@ impl ReplaySchedule {
                 let add = json_bool(line, "add")?.unwrap_or(false);
                 machine.request_display_mode(width, height, bits, add)?;
             }
-            "mouse-move" => {
-                let dx = clamp_i64_to_i16(json_i64(line, "dx")?.unwrap_or(0));
-                let dy = clamp_i64_to_i16(json_i64(line, "dy")?.unwrap_or(0));
+            "mouse-move" | "mouse-button" => {
+                let (dx, dy) = replay_mouse(&cmd, line, &mut self.mouse_buttons)?;
                 machine.inject_mouse(dx, dy, self.mouse_buttons);
-            }
-            "mouse-button" => {
-                let button = json_string(line, "button")?
-                    .ok_or_else(|| "mouse-button event missing button".to_string())?;
-                let down = json_bool(line, "down")?.unwrap_or(false);
-                set_mouse_button(&mut self.mouse_buttons, &button, down)?;
-                machine.inject_mouse(0, 0, self.mouse_buttons);
             }
             other => return Err(format!("unsupported replay event command {other}")),
         }

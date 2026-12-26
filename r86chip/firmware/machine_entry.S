@@ -1,4 +1,8 @@
 .section .text.entry
+.global __image_limit
+.set __image_limit, {config}
+.global __stack_top
+.set __stack_top, {stack}
 .global _start
 _start:
     .option push

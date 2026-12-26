@@ -17,7 +17,7 @@ use crate::x86::cpu::{CR0_PE, SEGMENT_FLAG_DEFAULT_BIG, SegmentReg};
 use crate::x86::{BackingToken, BatchResult, BatchStop, Bus, Cpu, Interpreter, LinearAddr, mmu};
 use alloc::{boxed::Box, vec};
 
-const HEAT: usize = 32768;
+const HEAT: usize = if cfg!(feature = "mcu") { 8192 } else { 32768 };
 const HOT: u8 = 16;
 const FIRST_BATCH: u64 = 16;
 
@@ -182,7 +182,7 @@ impl Engine {
         if self.mapping != Some(next) {
             self.revoke_jumps();
             if self.mapping.is_none() {
-                let (start, end) = bus.chip_ram_bounds();
+                let (start, end) = bus.chip_data_bounds();
                 native::region(start, end);
             } else {
                 // Also covers identical low 32 bits after epoch rollover.
@@ -476,7 +476,11 @@ impl Engine {
                 .chip_store_once(phys, &bytes[..1 << (f & 3)])
                 .then_some(retry + 4);
         };
-        let (start, end) = bus.chip_ram_bounds();
+        let (start, end) = if fetch {
+            bus.chip_ram_bounds()
+        } else {
+            bus.chip_data_bounds()
+        };
         let page = (token.0 & !4095) as u32;
         if token.0 > u64::from(u32::MAX)
             || page < start

@@ -2,7 +2,7 @@
 //! interpreter oracle. All disk writes terminate in independent frozen overlays.
 use r86::{
     disk::Disk,
-    machine::{BootOrder, Machine},
+    machine::{BootOrder, GuestStepStatus, Machine},
 };
 
 pub const WINDOW: u64 = 10_000_000;
@@ -42,8 +42,11 @@ pub fn slice(machine: &mut Machine, limit: u64) {
     let step = machine.step_count();
     let budget = (limit - step).min(4096).min(WINDOW - step % WINDOW);
     let report = machine.run_until_serial_output(budget).unwrap();
+    // A HLT at the last step of a slice returns before the next timer poll.
     assert!(
-        report.stop.is_none() && machine.step_count() > step,
+        (report.stop.is_none()
+            || (matches!(report.stop, Some(GuestStepStatus::Halted)) && report.ran == budget))
+            && machine.step_count() > step,
         "PC stopped at {step}: {report:?}"
     );
 }
