@@ -122,6 +122,31 @@ work and device emulation in each sample. A sample with no disk traffic
 says nothing about storage throughput. No window measures physical media
 latency, interactive input-to-display time or a continuous RTL boot.
 
+### Timing framebuffer stores
+
+Use `--video-box X Y WIDTH HEIGHT` with a `panel: true` PC window.
+Coordinates start at the upper left. Build the simulator with this option
+once, then reuse it with other rectangles. The [store monitor](../rtl/tests/video_box.sv)
+binds to the core in Verilator only. It adds no ports to the board design.
+
+```sh
+python3 -B r86chip/experiments/system_rtl.py --out "$D/video-rtl" \
+  --latency 48 --beat 8 --video-box 116 70 6 9 "$D/win98/rtl-1140000000"
+python3 -B r86chip/experiments/system_rtl.py --system "$D/video-rtl/sys/obj/Vr86_system" \
+  --latency 48 --beat 8 --video-box 220 178 5 9 "$D/win2000/rtl-6260000000"
+```
+
+The [testbench](../rtl/tests/video_box.h) follows byte enables on committed
+cache stores. It checks all 640×340 RGB565 pixels against synchronized RAM.
+In `rtl-run.json`, `video_box.first_change` and `last_change` count clocks
+from reset release to the first and last value changes inside the rectangle.
+Zero means no change. These include temporary changes. `changed_pixels`
+counts pixels whose final value differs from the starting image.
+`stale_pixels` counts pixels whose final value differs from external RAM
+just before the diagnostic write-back. A reader of external RAM alone
+can miss updates still resident in the data cache. Neither timestamp
+includes display scanout.
+
 ## Focused faults
 
 [jit_checks.py](jit_checks.py) runs the same ELF with JIT disabled and

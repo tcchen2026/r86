@@ -43,9 +43,13 @@ def testbench(directory, sources, four_state=False):
     return directory / "obj/Vsystem_tb"
 
 
-def build(out, sources):
+def build(out, sources, video=False):
+    flags = "-O3 -std=c++17"
+    if video:
+        flags += " -DR86_VIDEO_BOX"
+        sources = [*sources, RTL / "tests/video_box.sv"]
     subprocess.run(["verilator", "--cc", "--exe", "--build", "--top-module", "r86_system",
-                    "-O3", "-CFLAGS", "-O3 -std=c++17", "--Mdir", out / "obj", *sources,
+                    "-O3", "-CFLAGS", flags, "--Mdir", out / "obj", *sources,
                     RTL / "tests/system_machine_tb.cpp"], check=True)
     return out / "obj/Vr86_system"
 
@@ -71,19 +75,29 @@ def check_result(image, iss, result):
             raise ValueError(f"{image}: {field} differs, RTL {result[field]}, ISS {iss[field]}")
 
 
-def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1):
+def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1, video_box=None):
     iss = json.loads((image / "iss-run.json").read_text())
     command = [executable, image, str(cycles), str(latency), str(beat)]
     if "start" in iss:
         command.extend(map(str, pc_layout(image, iss)))
     elif "cause: Breakpoint" not in iss["trap"] or iss["status"] not in (3, 4):
         raise ValueError(f"{image}: require a completed boot or bounded ISS run")
+    if video_box is not None:
+        if "start" not in iss or iss.get("panel") is not True:
+            raise ValueError(f"{image}: require a checked 640x340 RGB565 PC window")
+        command.extend(map(str, video_box))
     result = json.loads(subprocess.check_output(command, timeout=seconds))
     check_result(image, iss, result)
+    if video_box is not None:
+        box = result.get("video_box", {})
+        if [box.get(k) for k in ("x", "y", "width", "height")] != list(video_box):
+            raise ValueError(f"{image}: missing or incorrect video rectangle")
     (image / "rtl-run.json").write_text(json.dumps(result, indent=2) + "\n")
     completed = iss["x86_completed"]
     cost = f"{result['cycles'] / completed:.2f} clocks/x86" if completed else "no completed x86 instructions"
     print(f"PASS {image} {result['cycles']} clocks, {cost}", flush=True)
+    if video_box is not None:
+        print("Video stores", result["video_box"], flush=True)
     return result
 
 
@@ -189,9 +203,15 @@ def main():
                         .resolve().parent.parent / "share/yosys")
     parser.add_argument("--latency", type=int, default=24, help="request wait in core clocks per burst")
     parser.add_argument("--beat", type=int, default=1, help="core clocks per 32-bit RAM transfer")
+    parser.add_argument("--video-box", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                        help="time changed RGB565 pixels in a PC window (build with this option)")
     parser.add_argument("--cycles", type=int, default=100_000_000_000)
     parser.add_argument("images", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.video_box is not None:
+        x, y, width, height = args.video_box
+        if not (0 <= x < x + width <= 640 and 0 <= y < y + height <= 340):
+            parser.error("--video-box must lie inside the 640x340 image")
     if args.seed is not None and (not args.pnr or args.seed < 0):
         parser.error("--seed requires --pnr and a nonnegative seed")
     if not 0 <= args.latency <= 0xffffffff or not 1 <= args.beat <= 0xffffffff or args.cycles <= 0:
@@ -210,11 +230,11 @@ def main():
         if not all(3 <= bits <= 15 for bits in (i_bits, d_bits)):
             parser.error("cache set widths must be in 3..15")
         sources = generate(out / "sys", bits=i_bits, data_bits=d_bits)
-        executable = build(out / "sys", sources)
+        executable = build(out / "sys", sources, video=args.video_box is not None)
         if args.gowin or args.pnr:
             gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None, args.seed)
     for image in args.images:
-        verify(executable, image, args.cycles, args.latency, beat=args.beat)
+        verify(executable, image, args.cycles, args.latency, beat=args.beat, video_box=args.video_box)
 
 
 if __name__ == "__main__":

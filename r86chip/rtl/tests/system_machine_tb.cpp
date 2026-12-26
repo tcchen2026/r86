@@ -13,6 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef R86_VIDEO_BOX
+#include "video_box.h"
+#endif
 
 static void load(std::vector<uint8_t>& ram, const std::string& name, size_t address) {
     std::ifstream in(name, std::ios::binary | std::ios::ate);
@@ -62,12 +65,12 @@ static uint64_t hash_bytes(const uint8_t* bytes, size_t len) {
     return hash;
 }
 int main(int argc, char** argv) try {
-    if (argc != 5 && argc != 10)
-        throw std::runtime_error("usage: system_machine_tb DIR LIMIT RAM_LATENCY BEAT [CONFIG HEAP VIDEO GUEST TOTAL]");
+    if (argc != 5 && argc != 10 && argc != 14)
+        throw std::runtime_error("usage: system_machine_tb DIR LIMIT RAM_LATENCY BEAT [CONFIG HEAP VIDEO GUEST TOTAL [X Y WIDTH HEIGHT]]");
     const std::string dir = argv[1];
     const uint64_t limit = std::stoull(argv[2]);
     const unsigned latency = std::stoul(argv[3]), beat = std::stoul(argv[4]);
-    const bool window = argc == 10;
+    const bool window = argc >= 10;
     const size_t config = window ? std::stoul(argv[5]) : 0x00800000;
     const size_t heap = window ? std::stoul(argv[6]) : 0x02000000;
     const size_t video = window ? std::stoul(argv[7]) : 0x10000000;
@@ -90,6 +93,13 @@ int main(int argc, char** argv) try {
         load(ram, dir + "/firmware.bin", 0x1000);
         load(ram, dir + "/guest.ram", guest);
         load(ram, dir + "/config.bin", config);
+    }
+    if (argc == 14) {
+#ifdef R86_VIDEO_BOX
+        screen.start(ram, video, guest, argv + 10);
+#else
+        throw std::runtime_error("rebuild the system testbench with --video-box");
+#endif
     }
     VerilatedContext context;
     context.threads(1);
@@ -160,7 +170,13 @@ int main(int argc, char** argv) try {
             sys.io_dev_rdata = device.data;
         }
         if (!sys.io_trap) run_cycles = cycles;
-        else sys.io_sync = 1;
+        else if (!sys.io_sync) {
+#ifdef R86_VIDEO_BOX
+            if (!screen.pixels.empty())
+                screen.before_sync.assign(ram.begin() + video, ram.begin() + video + VideoBox::bytes);
+#endif
+            sys.io_sync = 1;
+        }
         sys.io_ram_req_ready = 0; sys.io_ram_w_ready = 0; sys.io_ram_rsp_valid = 0;
         if (phase == 0 && request && !req_fire) { phase = 1; wait = latency; }
         if (phase == 1) {
@@ -184,7 +200,11 @@ int main(int argc, char** argv) try {
     }
     if (device.available) throw std::runtime_error("unconsumed native I/O after " + std::to_string(device.count) + " words");
     const uint64_t steps = uint64_t(word(ram, config+0x44)) | uint64_t(word(ram, config+0x48)) << 32;
-    std::cout << "{\"engine\":\"verilator-system\",\"ram_latency\":" << latency
+    std::cout << "{";
+#ifdef R86_VIDEO_BOX
+    if (!screen.pixels.empty()) screen.report(ram);
+#endif
+    std::cout << "\"engine\":\"verilator-system\",\"ram_latency\":" << latency
               << ",\"ram_beat\":" << beat << ",\"native_bytes\":" << size << ",\"cycles\":" << run_cycles
               << ",\"read_words\":" << read_words << ",\"write_words\":" << write_words
               << ",\"sync_bursts\":" << drain
