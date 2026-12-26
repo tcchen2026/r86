@@ -903,6 +903,60 @@ fault_handler:
 """
 
 
+# A 16-bit caller enters a 32-bit interrupt gate. Later the 32-bit
+# caller temporarily uses a 16-bit stack. The instruction after MOV SS
+# belongs to the interrupt shadow even when the JIT becomes eligible.
+CASES["resume-cs32"] = interrupt_tables(0x30, "handler") + """
+    mov dword [0x6020], 0x0000ffff
+    mov dword [0x6024], 0x00009b00
+    mov dword [0x6028], 0x0000ffff
+    mov dword [0x602c], 0x00009300
+    mov word [0x6200], 47
+    lgdt [0x6200]
+    mov esp, 0xf000
+    xor ebx, ebx
+    xor edx, edx
+    mov ecx, 96
+    jmp 0x20:legacy
+bits 16
+legacy:
+    int 0x30
+    dec cx
+    jnz legacy
+    push word 0x10
+    push word resumed
+    retf
+bits 32
+handler:
+    inc ebx
+    add edx, ebx
+    iretd
+resumed:
+    cmp ebx, 96
+    jne fail
+    cmp edx, 4656
+    jne fail
+    mov ecx, 96
+    xor edi, edi
+.stack:
+    mov ax, 0x28
+    mov ss, ax
+    mov ax, 0x18
+    mov ss, ax
+    inc edi
+    add edx, edi
+    dec ecx
+    jnz .stack
+    cmp edi, 96
+    jne fail
+    cmp edx, 9312
+    jne fail
+    cmp esp, 0xf000
+    jne fail
+    jmp success
+"""
+
+
 # A warm near RET must leave ESP unchanged on a CS limit fault. The
 # descriptor has D=1 and a byte limit, as opposed to a 16-bit code segment.
 CASES["bounded-cs"] = interrupt_tables(13, "fault_handler") + """

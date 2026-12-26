@@ -721,6 +721,8 @@ impl Interpreter {
             budget,
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             None,
+            #[cfg(chip_jit)]
+            false,
             #[cfg(a64_jit)]
             None,
         )
@@ -761,22 +763,33 @@ impl Interpreter {
             bus,
             start_step,
             budget,
+            #[cfg(chip_jit)]
+            false,
             #[cfg(a64_jit)]
             None,
         )
     }
 
-    /// At a successful CS or SS load the A64 engine may already have a body
-    /// for the new context. Ordinary instructions keep the usual batch loop.
-    #[cfg(a64_jit)]
+    /// Reconsider native execution after a CS or SS load restores an
+    /// eligible mode. A64 also checks that a body already exists.
+    #[cfg(any(a64_jit, chip_jit))]
     pub(crate) fn run_ineligible<B: Bus>(
         cpu: &mut Cpu,
         bus: &mut B,
         start_step: u64,
         budget: u64,
-        target: &mut SegmentTarget<'_, B>,
+        #[cfg(a64_jit)] target: &mut SegmentTarget<'_, B>,
     ) -> BatchResult {
-        Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(target))
+        Self::run_counted_batch::<B, false, false>(
+            cpu,
+            bus,
+            start_step,
+            budget,
+            #[cfg(chip_jit)]
+            true,
+            #[cfg(a64_jit)]
+            Some(target),
+        )
     }
 
     /// ARM11 and RV32 use the cold execution rules for a precise one-step
@@ -801,6 +814,8 @@ impl Interpreter {
             1,
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             None,
+            #[cfg(chip_jit)]
+            false,
             #[cfg(a64_jit)]
             None,
         );
@@ -829,6 +844,7 @@ impl Interpreter {
         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
             &mut crate::x86::jit::wasm::runtime::ColdEntries,
         >,
+        #[cfg(chip_jit)] resume_on_segment: bool,
         #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
         bus.sync_ioram(cpu);
@@ -850,6 +866,8 @@ impl Interpreter {
                 CONTROL,
                 #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                 until_control.as_deref_mut(),
+                #[cfg(chip_jit)]
+                resume_on_segment,
                 #[cfg(a64_jit)]
                 segment_target.as_deref_mut(),
             )
@@ -909,10 +927,13 @@ impl Interpreter {
         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
             &mut crate::x86::jit::wasm::runtime::ColdEntries,
         >,
+        #[cfg(chip_jit)] resume_on_segment: bool,
         #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
         #[cfg(not(chip_jit))]
         let stop_at_control = CONTROL;
+        #[cfg(a64_jit)]
+        let resume_on_segment = segment_target.is_some();
         let budget = if SINGLE { 1 } else { u64::from(budget) };
         if budget != 0 && cpu.halted {
             #[cfg(feature = "r86chip")]
@@ -983,26 +1004,28 @@ impl Interpreter {
             }
             macro_rules! segment_loaded {
                 () => {
-                    #[cfg(a64_jit)]
-                    if !SINGLE && !stop_at_control && chunk_left > 1 {
-                        if let Some(target) = segment_target.as_deref_mut() {
-                            if cpu.jit_code_eligible()
-                                && (!cpu.interrupt_shadow() || bus.batch_interrupts_quiet())
-                            {
-                                let due = if attention_plan.is_some() {
-                                    bus.batch_attention_raised()
-                                } else {
-                                    bus.instruction_attention_due(instruction_step)
-                                };
-                                if due {
-                                    stop!(BatchStepStop::Attention);
-                                }
-                                if target(cpu, bus) {
-                                    loop_budget = instruction_step.wrapping_sub(start_step) + 1;
-                                    attention_at_limit = false;
-                                    break 'batch None;
-                                }
-                            }
+                    #[cfg(any(a64_jit, chip_jit))]
+                    if resume_on_segment
+                        && chunk_left > 1
+                        && cpu.jit_code_eligible()
+                        && (!cpu.interrupt_shadow() || bus.batch_interrupts_quiet())
+                    {
+                        let due = if attention_plan.is_some() {
+                            bus.batch_attention_raised()
+                        } else {
+                            bus.instruction_attention_due(instruction_step)
+                        };
+                        if due {
+                            stop!(BatchStepStop::Attention);
+                        }
+                        #[cfg(a64_jit)]
+                        let resume = segment_target.as_deref_mut().unwrap()(cpu, bus);
+                        #[cfg(chip_jit)]
+                        let resume = true;
+                        if resume {
+                            loop_budget = instruction_step.wrapping_sub(start_step) + 1;
+                            attention_at_limit = false;
+                            break 'batch None;
                         }
                     }
                 };
@@ -2900,9 +2923,8 @@ impl Interpreter {
                                 opcode,
                                 opcode2,
                             ));
-                            #[cfg(a64_jit)]
-                            if !SINGLE && !stop_at_control && matches!(opcode2, 0x34 | 0x35 | 0xb2)
-                            {
+                            #[cfg(any(a64_jit, chip_jit))]
+                            if matches!(opcode2, 0x34 | 0x35 | 0xb2) {
                                 segment_loaded!();
                             }
                         }

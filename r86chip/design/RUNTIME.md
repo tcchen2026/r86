@@ -13,6 +13,12 @@ An initially cold entry can take a short batch. Subsequent cold visits
 stop at the next control transfer or instruction cap. An unsupported
 instruction or a shadow uses one shared interpreter step.
 
+In an ineligible batch, recheck PM32 eligibility after a far return,
+software interrupt, SYSENTER, SYSEXIT or SS load. Resume dispatch only
+at the completed instruction boundary. Keep any pending attention and
+the shadow after loading SS. Dispatch still checks the current mapping,
+heat and block budget.
+
 XTICK never runs a partial block on expiry. Completed steps advance the
 guest TSC and the normal event scheduler. The CPU exports live state
 before a guest fault, interpreter instruction or event boundary. Real

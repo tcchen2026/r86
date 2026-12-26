@@ -13,7 +13,7 @@ use super::{
     store::Record,
 };
 use crate::machine::HostBus;
-use crate::x86::cpu::{CR0_PE, SEGMENT_FLAG_DEFAULT_BIG, SegmentReg};
+use crate::x86::cpu::SegmentReg;
 use crate::x86::{BackingToken, BatchResult, BatchStop, Bus, Cpu, Interpreter, LinearAddr, mmu};
 use alloc::{boxed::Box, vec};
 
@@ -769,14 +769,6 @@ impl Engine {
         }
         (u64::from(completed), attention)
     }
-    fn eligible(cpu: &Cpu) -> bool {
-        !cpu.halted
-            && cpu.cr0 & CR0_PE != 0
-            && !cpu.code_default16()
-            && cpu.seg(SegmentReg::Ss).flags & SEGMENT_FLAG_DEFAULT_BIG != 0
-            && !cpu.interrupt_shadow()
-            && cpu.eflags & ((1 << 8) | (1 << 17)) == 0
-    }
 
     #[inline(never)]
     pub(crate) fn run_batch(
@@ -791,7 +783,7 @@ impl Engine {
         while ran < budget {
             let mut step = start.wrapping_add(ran);
             let remaining = budget - ran;
-            let eligible = Self::eligible(cpu);
+            let eligible = cpu.jit_code_eligible() && !cpu.interrupt_shadow();
             let mut cold = None;
             if eligible {
                 self.sync(cpu, bus);
@@ -842,7 +834,7 @@ impl Engine {
                     Interpreter::run_cold(cpu, bus, step, remaining.min(BLOCK_INSTRUCTIONS as u64))
                 }
                 None if eligible || cpu.interrupt_shadow() => Interpreter::run_one(cpu, bus, step),
-                None => Interpreter::run_batch(cpu, bus, step, remaining),
+                None => Interpreter::run_ineligible(cpu, bus, step, remaining),
             };
             ran += batch.ran;
             self.stats.interpreted_steps += batch.ran;
