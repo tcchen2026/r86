@@ -1232,8 +1232,8 @@ fault_handler:
     iretd
 """
 
-# The CALL and RET stubs share their pages with writable data. Replacing
-# the RET with a longer function must still allow later invalidation.
+# Promote a RET stub to a longer body and then replace it with RET again.
+# Discarding the stale body must leave the adjacent data writable.
 CASES["return-stub"] = """
     mov byte [0x18000], 0xc3
     mov byte [0x19000], 0xe8
@@ -1254,11 +1254,16 @@ CASES["return-stub"] = """
     call 0x18000
     dec ecx
     jnz .body
-    mov byte [0x18000], 0x48
+    mov byte [0x18000], 0xc3
+    mov ecx, 96
+.again:
     call 0x18000
-    cmp eax, 95
+    inc dword [0x18800]
+    dec ecx
+    jnz .again
+    cmp eax, 96
     jne fail
-    cmp dword [0x18800], 96
+    cmp dword [0x18800], 192
     jne fail
     cmp dword [0x19800], 96
     jne fail

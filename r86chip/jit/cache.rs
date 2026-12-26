@@ -124,15 +124,9 @@ impl Cache {
         pc
     }
 
-    /// A write anywhere on the page expired its prior version. Hardware
-    /// transfers have already been revoked. A negative entry has no byte copy.
-    pub fn revalidate(
-        &mut self,
-        slot: usize,
-        bytes: &[u8],
-        version: u64,
-        cell: *const u64,
-    ) -> bool {
+    /// Hardware transfers are revoked. Check the saved bytes and unlink
+    /// stale successors before the caller promotes the page again.
+    pub fn prepare_reuse(&mut self, slot: usize, bytes: &[u8]) -> bool {
         let record = self.index.get(slot);
         // SAFETY: install copies each source into the fixed-capacity arena.
         // clear drops every index entry before reusing those bytes.
@@ -149,7 +143,6 @@ impl Cache {
                 self.dirty = true;
             }
         }
-        self.index.revalidate(slot, version, cell);
         true
     }
 
@@ -213,13 +206,12 @@ mod tests {
         assert_ne!(c.code, block.words);
         c.dirty = false;
         let slot = c.index.find(0x2000, 0, 0x2000).unwrap();
-        assert!(c.revalidate(slot, &bytes, 9, &VERSION));
+        assert!(c.prepare_reuse(slot, &bytes));
         assert!(c.dirty);
         assert_eq!(c.code, block.words);
-        assert_eq!(c.index.get(slot).version, 9);
         let mut changed = bytes;
         changed[2] ^= 1;
-        assert!(!c.revalidate(slot, &changed, 11, &VERSION));
+        assert!(!c.prepare_reuse(slot, &changed));
         assert!(c.index.find(0x2000, 0, 0x2000).is_none());
     }
 

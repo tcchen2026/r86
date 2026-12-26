@@ -45,8 +45,9 @@ index and release watches. Requalify the root before publishing it.
    entries. A change to the mapping or CS assumptions also revokes
    transfers. A targeted invalidation tests the published code range.
 3. A stale index hit compares the exact saved source bytes. Discard
-   changed or negative entries. Before reusing a matching caller, restore
-   its original exits. A same-page callee may have changed independently.
+   changed or negative entries without taking a new watch. Restore a
+   matching caller's original exits before renewing its watch and version.
+   A same-page callee may have changed independently.
 4. GLINK stays on the qualified guest page and within native displacement
    range. The patch uses the target record's instruction count. For a
    conditional taken edge it replaces the branch itself and retains the

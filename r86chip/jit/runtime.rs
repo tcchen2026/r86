@@ -258,12 +258,14 @@ impl Engine {
             // SAFETY: the stable CodePages allocation outlives all records.
             // Machine clears the index before replacing the owner.
             if unsafe { *record.version_ptr } != record.version {
-                let (offset, version, cell) = bus.jit_code_stamp(cpu, backing);
+                let offset = bus.jit_ram_offset(backing);
                 let bytes = bus.jit_code_bytes(offset, record.source_len as usize);
-                if !self.cache.revalidate(slot, bytes, version, cell) {
+                if !self.cache.prepare_reuse(slot, bytes) {
                     return Lookup::Cold(false);
                 }
+                let (_, version, cell) = bus.jit_code_stamp(cpu, backing);
                 bus.chip_cover_code(offset, record.source_len as usize);
+                self.cache.index.revalidate(slot, version, cell);
                 self.stats.revalidations += 1;
             }
             if record.address == 0 {
