@@ -1,6 +1,7 @@
 //! Basic blocks for the resident bank-1 ABI: x8..x15 = EAX..EDI, x16 = exit EIP,
 //! x17 = +1/-1 from DF, x18 = control flags, x19 = quiet POPFD mask.
-//! x1..x7 are scratch, dead at guest boundaries.
+//! x1..x7 are scratch, dead at guest boundaries. x20..x23 hold constants.
+//! x24..x29 hold zero-extended selectors in segment encoding order.
 //! No Cpu layout or frame pointer enters generated code. XTICK reserves a whole
 //! block; runtime uses the per-instruction native offsets to refund an unfinished
 //! suffix on a service/fallback. Unsupported instructions execute in the shared
@@ -22,6 +23,8 @@ pub const OUT: u32 = 13;
 // Six MOVS source segments, then STOS. Each has byte, word and dword forms.
 pub const REP: u32 = 14;
 pub const REP_LAST: u32 = REP + 7 * 3 - 1;
+pub const SEGMENT: u32 = REP_LAST + 1;
+pub const SEGMENT_LAST: u32 = SEGMENT + 5;
 pub const TICK: u32 = 0xfff;
 pub const PC: u32 = 16;
 /// An unexecuted source-EIP word precedes XTICK for constant-time expiry.
@@ -44,6 +47,10 @@ const EDI: u32 = 15;
 const STEP: u32 = 17;
 const CONTROL: u32 = 18;
 const POP_MASK: u32 = 19;
+/// Common narrow increments, sign bits and masks. The firmware restores
+/// this small literal bank once after reset, including a RAM window resume.
+pub const LITERALS: [u32; 4] = [1, 0x7fff, 0x8000, 0x00ff_ffff];
+pub const SELECTOR: u32 = 24;
 const IF: u32 = 1 << 9;
 const DF: u32 = 1 << 10;
 const RF: u32 = 1 << 16;
@@ -206,18 +213,18 @@ impl Asm {
             }
         }
     }
-    fn address(&mut self, address: Address) -> (u32, u32) {
+    fn address(&mut self, address: Address, out: u32) -> (u32, u32) {
         let mut base = address.base.map_or(0, |r| u32::from(r) + EAX);
         if let Some(index) = address.index {
-            self.indexed(A, base, u32::from(index) + EAX, address.scale);
-            base = A;
+            self.indexed(out, base, u32::from(index) + EAX, address.scale);
+            base = out;
         }
         let disp = address.displacement;
         if address.bits == 16 {
             // Wrap the complete offset before any segment checks or base add.
-            self.add_imm(A, base, disp);
-            self.extend(A, 16, false);
-            return (A, 0);
+            self.add_imm(out, base, disp);
+            self.extend(out, 16, false);
+            return (out, 0);
         }
         if small(disp) {
             return (base, disp);
@@ -228,16 +235,16 @@ impl Asm {
         if base == 0 {
             return (T, low);
         }
-        self.add(A, base, T);
-        (A, low)
+        self.add(out, base, T);
+        (out, low)
     }
-    fn offset(&mut self, address: Address) -> u32 {
-        let (base, imm) = self.address(address);
+    fn offset(&mut self, address: Address, out: u32) -> u32 {
+        let (base, imm) = self.address(address, out);
         if imm == 0 {
             base
         } else {
-            self.add_imm(A, base, imm);
-            A
+            self.add_imm(out, base, imm);
+            out
         }
     }
     /// GLD encodes the source address and the old destination container.
@@ -287,7 +294,7 @@ impl Asm {
             _ => unreachable!(),
         };
         if matches!(address.segment, SegmentReg::Ds | SegmentReg::Ss) {
-            let (base, imm) = self.address(address);
+            let (base, imm) = self.address(address, A);
             let f = if write {
                 [6, 7, 3][width as usize]
             } else if width == 2 || signed {
@@ -307,7 +314,7 @@ impl Asm {
                 imm,
             );
         } else {
-            let base = self.offset(address);
+            let base = self.offset(address, A);
             self.r(
                 0x5b,
                 width,
@@ -329,7 +336,7 @@ impl Asm {
             _ => unreachable!(),
         };
         if matches!(address.segment, SegmentReg::Ds | SegmentReg::Ss) {
-            let (base, imm) = self.address(address);
+            let (base, imm) = self.address(address, A);
             self.s(
                 if address.segment == SegmentReg::Ss {
                     0x77
@@ -342,7 +349,7 @@ impl Asm {
                 imm,
             );
         } else {
-            let base = self.offset(address);
+            let base = self.offset(address, A);
             self.r(0x5b, width + 4, address.segment as u32, 0, base, src);
         }
     }
@@ -394,7 +401,18 @@ impl Asm {
                 }
             }
         }
-        let (rhs, high_rhs) = self.raw(rhs, R);
+        let (rhs, high_rhs) = match rhs {
+            Value::Immediate(0) => (0, false),
+            Value::Immediate(value) => {
+                if let Some(n) = LITERALS.iter().position(|&v| v == value) {
+                    (20 + n as u32, false)
+                } else {
+                    self.literal(R, value);
+                    (R, false)
+                }
+            }
+            other => self.raw(other, R),
+        };
         self.r(
             0x0b,
             Self::lane(bits, high),
@@ -488,7 +506,7 @@ impl Asm {
         }
     }
     fn compare_exchange8(&mut self, address: Address) {
-        let base = self.offset(address);
+        let base = self.offset(address, A);
         self.copy(A, base);
         self.literal(T, u32::MAX - 7);
         self.guard(7, T, A); // no offset wrap between the two segment checks
@@ -700,6 +718,50 @@ impl Asm {
             self.guard(7, T, target); // BGEU before changing ESP or the return stack
         }
     }
+    fn push_all(&mut self, bits: u8) {
+        let size = u32::from(bits / 8);
+        let slot = |i: u32| Address {
+            displacement: (size * (i + 1)).wrapping_neg(),
+            ..Address::stack()
+        };
+        // Require a write proof for every slot before changing the stack.
+        // They occupy at most two adjacent pages, with distinct TLB rows.
+        // An unaligned slot can itself straddle the page boundary.
+        for i in 0..8 {
+            self.load(slot(i), bits, false, true, 0);
+        }
+        for i in 0..8 {
+            self.store(slot(i), bits, EAX + i);
+        }
+        self.add_imm(ESP, ESP, (8 * size).wrapping_neg());
+    }
+    fn pop_all(&mut self, bits: u8) {
+        // Read the skipped SP slot too, as in the shared interpreter.
+        // The seven other values stay in scratch until the last load.
+        let size = u32::from(bits / 8);
+        let temps = [1, 2, 3, 0, 4, 5, 6, 7];
+        for (i, dst) in temps.into_iter().enumerate() {
+            let slot = Address {
+                displacement: size * i as u32,
+                ..Address::stack()
+            };
+            self.load(slot, bits, false, false, dst);
+        }
+        for (i, src) in temps.into_iter().enumerate() {
+            if src != 0 {
+                self.write(
+                    Register {
+                        index: 7 - i as u8,
+                        shift: 0,
+                        bits,
+                    },
+                    src,
+                    false,
+                );
+            }
+        }
+        self.add_imm(ESP, ESP, 8 * size);
+    }
     fn push_flags(&mut self, bits: u8) {
         self.i(0x0b, V, CONTROL, 5, 0);
         if bits == 32 {
@@ -778,6 +840,12 @@ fn supported(op: Op) -> bool {
         | Op::ClearInterrupt
         | Op::SetInterrupt
         | Op::PushFlags { .. }
+        | Op::PushAll { .. }
+        | Op::PopAll { .. }
+        | Op::ReadSegment { .. }
+        | Op::PushSegment { .. }
+        | Op::LoadSegment { .. }
+        | Op::PopSegment { .. }
         | Op::PopFlags { bits: 32 }
         | Op::Mov { .. }
         | Op::Store { .. }
@@ -828,7 +896,7 @@ fn supported(op: Op) -> bool {
         | Op::Shift {
             dst: Value::Memory { .. },
             kind: 0..=2,
-            count: Value::Immediate(_),
+            ..
         } => true,
         Op::Push { .. }
         | Op::Pop { .. }
@@ -946,7 +1014,7 @@ fn lower(
             || instruction.op.accesses_memory()
             || matches!(
                 instruction.op,
-                Op::ClearInterrupt | Op::SetInterrupt | Op::Divide { .. }
+                Op::ClearInterrupt | Op::SetInterrupt | Op::Divide { .. } | Op::LoadSegment { .. }
             )
             || (cs_limit != u32::MAX && matches!(instruction.op, Op::IndirectJump { .. }))
         {
@@ -1002,6 +1070,43 @@ fn lower(
                 } else {
                     a.i(0x13, CONTROL, CONTROL, 7, !DF);
                 }
+            }
+            Op::PushAll { bits } => a.push_all(bits),
+            Op::PopAll { bits } => a.pop_all(bits),
+            Op::ReadSegment { segment, dst } => {
+                let selector = SELECTOR + segment as u32;
+                match dst {
+                    Value::Register(r) => a.write(r, selector, false),
+                    Value::Memory { address, .. } => {
+                        a.copy(V, selector);
+                        a.store(address, 16, V);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Op::PushSegment { bits, segment } => {
+                // A dword slot still writes only its low selector word.
+                a.s(
+                    0x77,
+                    5,
+                    ESP,
+                    SELECTOR + segment as u32,
+                    u32::from(bits / 8).wrapping_neg(),
+                );
+            }
+            Op::LoadSegment { segment, src } => {
+                let (selector, _) = a.raw(src, PC);
+                a.copy(PC, selector);
+                a.leave(SEGMENT + segment as u32);
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
+            }
+            Op::PopSegment { bits, segment } => {
+                a.load(Address::stack(), 16, false, false, PC);
+                a.leave(SEGMENT + segment as u32);
+                a.add_imm(ESP, ESP, u32::from(bits / 8));
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
             }
             Op::PushFlags { bits } => a.push_flags(bits),
             Op::PopFlags { .. } => a.pop_flags(),
@@ -1202,19 +1307,32 @@ fn lower(
             } => {
                 let (input, high) = a.raw(src, V);
                 let out = if dst.bits == 32 { guest(dst) } else { V };
-                // Select and extend once. Shifting AH directly into the
-                // sign bit also works when the input aliases the output.
-                if !high && source_bits == 8 && !signed {
+                if !signed && !high && source_bits == 8 {
+                    // ANDI also forwards from the address stage.
                     a.i(0x13, out, input, 7, 255);
+                } else if !signed {
+                    // XMERGE with a zero container extracts a word or
+                    // either byte without changing arithmetic status.
+                    a.r(
+                        0x0b,
+                        Asm::lane(source_bits, false),
+                        0x40 | (u32::from(high) << 4),
+                        out,
+                        0,
+                        input,
+                    );
                 } else {
                     let shift = 32 - u32::from(source_bits);
                     a.i(0x13, out, input, 1, shift - u32::from(high) * 8);
-                    a.i(0x13, out, out, 5, shift | (u32::from(signed) << 10));
+                    a.i(0x13, out, out, 5, shift | 0x400);
                 }
                 a.write(dst, out, false);
             }
             Op::Lea { dst, address } => {
-                let src = a.offset(address);
+                // An address has no later fallible access. Use the final
+                // dword destination for Zba even if a source aliases it.
+                let out = if dst.bits == 32 { guest(dst) } else { A };
+                let src = a.offset(address, out);
                 a.write(dst, src, false);
             }
             Op::Shift {
@@ -1230,6 +1348,26 @@ fn lower(
                     _ => unreachable!(),
                 };
                 a.r(0x3b, kind, control, guest(dst), guest(dst), src);
+            }
+            Op::Shift {
+                dst: Value::Memory { address, bits },
+                kind,
+                count: Value::Register(cl),
+            } => {
+                // A zero count must read without demanding write access.
+                // Let the interpreter handle that case at the original EIP.
+                a.i(0x13, T, guest(cl), 7, 31);
+                a.guard(1, T, 0);
+                a.load(address, bits, false, true, L);
+                a.r(
+                    0x3b,
+                    u32::from(kind),
+                    Asm::lane(bits, false) * 2,
+                    V,
+                    L,
+                    guest(cl),
+                );
+                a.store(address, bits, V);
             }
             Op::Shift {
                 dst: Value::Memory { address, bits },
@@ -1438,7 +1576,7 @@ fn lower(
             // software operations continue with the following jump stub.
             match operation {
                 decode::ChipService::Invlpg(address) => {
-                    let offset = a.offset(address);
+                    let offset = a.offset(address, A);
                     a.copy(PC, offset);
                     a.leave(INVLPG + address.segment as u32);
                 }

@@ -108,10 +108,14 @@ latency, interactive input-to-display time or a continuous RTL boot.
 [jit_checks.py](jit_checks.py) runs the same ELF with JIT disabled and
 enabled. The guests check memory, code writes, aliases, remaps, narrow
 operands, split instructions, paired page walks, string restart, precise
-exceptions and interrupt boundaries. Compare final guest RAM hash, GPRs,
-flags, EIP, steps and TSC. For example, after a TinyCore JIT preparation
+exceptions and interrupt boundaries. The indexed load and PUSHAD cases
+check restart after a missing page. The selector case changes a descriptor
+behind the same selector. The CL shift case checks a read-only page with
+a masked count of zero. Compare final guest RAM hash, GPRs, flags, EIP,
+steps and TSC. After a TinyCore JIT preparation, select the affected cases.
 
 ```sh
 python3 -B r86chip/experiments/jit_checks.py --template tmp/r86chip/tiny-jit \
-  --case rep-paired-walk --case cmpxchg8b-high-fault --case link-collision
+  --case indexed-load-restart --case pushad-restart --case resident-selectors \
+  --case shift-cl-readonly --case link-collision
 ```

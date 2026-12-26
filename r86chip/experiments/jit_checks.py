@@ -522,6 +522,121 @@ target:
     mov edx, [fs:0x80]
     ret
 """
+# The first six stores would fit. The missing page is needed only by
+# the last two slots. Keep sentinels below the four-word fault frame.
+CASES["pushad-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov esp, 0x9018
+    mov ecx, 96
+    mov edi, 0x11223344
+target:
+    pushad
+    xor edi, edi
+    popad
+    cmp edi, 0x11223344
+    jne fail
+    cmp esp, 0x9018
+    jne fail
+    dec ecx
+    jnz target
+    cmp dword [0x10000], 1
+    je success
+    mov dword [0x9004], 0xfeedcafe
+    mov dword [0x9000], 0xabcd1234
+    mov dword [0x4020], 0
+    invlpg [0x8000]
+    mov ecx, 1
+    jmp target
+fault_handler:
+    cmp esp, 0x9008
+    jne fail
+    cmp dword [esp], 2
+    jne fail
+    cmp dword [esp+4], target
+    jne fail
+    cmp dword [0x9004], 0xfeedcafe
+    jne fail
+    cmp dword [0x9000], 0xabcd1234
+    jne fail
+    mov edx, cr2
+    cmp edx, 0x8ffc
+    jne fail
+    inc dword [0x10000]
+    mov dword [0x4020], 0x8003
+    invlpg [0x8000]
+    add esp, 4
+    iretd
+"""
+
+# Enter through the same CS while changing descriptors behind the same
+# selector. Dword slot size does not give PUSH FS a dword store.
+CASES["resident-selectors"] = PAGING + """
+    mov dword [0x6020], 0x000000ff
+    mov dword [0x6024], 0x00409301
+    mov word [0x6200], 39
+    mov dword [0x6202], 0x6000
+    lgdt [0x6200]
+    mov dword [0x10080], 0x11223344
+    mov dword [0x20080], 0x55667788
+    mov eax, 0xdead0020
+    mov ebx, 0x11223344
+    mov ecx, 192
+.loop:
+    mov fs, ax
+    mov dword [esp-4], 0xfeedcafe
+    push fs
+    cmp dword [esp], 0xfeed0020
+    jne fail
+    pop gs
+    mov edx, gs
+    cmp edx, 0x20
+    jne fail
+    cmp ebx, [gs:0x80]
+    jne fail
+    cmp ecx, 96
+    jne .next
+    mov dword [0x6024], 0x00409202
+    mov ebx, 0x55667788
+.next:
+    dec ecx
+    jnz .loop
+    test byte [0x6025], 1
+    jz fail
+    cmp esp, 0x200000
+    jne fail
+    jmp success
+"""
+
+CASES["shift-cl-readonly"] = PAGING + """
+    mov dword [0xa000], 1
+    mov eax, cr0
+    or eax, 0x10000
+    mov cr0, eax
+    mov ebx, 0x9ffc
+    mov ecx, 1
+    mov esi, 96
+.loop:
+    mov dword [0xa000], 1
+    call target
+    cmp dword [0xa000], 2
+    jne fail
+    dec esi
+    jnz .loop
+    mov dword [0x4028], 0xa001
+    invlpg [0xa000]
+    mov ecx, 32
+    stc
+    call target
+    jnc fail
+    cmp dword [0xa000], 2
+    jne fail
+    test byte [0x4028], 0x40
+    jnz fail
+    jmp success
+target:
+    shl dword [ebx+4], cl
+    ret
+"""
+
 CASES["rmw-write-fault"] = interrupt_tables(14, "fault_handler") + PAGING + """
     mov dword [0x5800], 0xa003
     mov dword [0xa000], 7

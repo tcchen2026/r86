@@ -12162,6 +12162,7 @@ fn mark_segment_accessed<B: Bus>(
 #[cfg(any(
     all(feature = "wasm-jit", target_arch = "wasm32"),
     a64_jit,
+    chip_jit,
     rv32_jit
 ))]
 #[cfg_attr(all(feature = "wasm-jit", target_arch = "wasm32"), inline(never))]

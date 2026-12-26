@@ -7,6 +7,20 @@ pub(super) unsafe extern "C" fn service() {
     naked_asm!(".insn i 0x7b, 5, x0, x0, 2");
 }
 
+pub(super) fn literals() {
+    let [one, low, sign, mask] = super::compile::LITERALS;
+    unsafe {
+        asm!(
+            ".insn i 0x7b, 7, x20, {one}, 0",
+            ".insn i 0x7b, 7, x21, {low}, 0",
+            ".insn i 0x7b, 7, x22, {sign}, 0",
+            ".insn i 0x7b, 7, x23, {mask}, 0",
+            one = in(reg) one, low = in(reg) low,
+            sign = in(reg) sign, mask = in(reg) mask, options(nostack)
+        );
+    }
+}
+
 pub(super) fn import(regs: &[u32; 8], flags: u32, pop_mask: u32) {
     let step = if flags & EFLAGS_DF == 0 { 1i32 } else { -1 };
     unsafe {
@@ -161,7 +175,12 @@ pub(super) fn context(control: u32, identity: u32) {
         asm!(".insn r 0x2b, 5, 0, x0, {0}, {1}", in(reg) control, in(reg) identity, options(nostack));
     }
 }
-pub(super) fn segment<const S: u32>(base: u32, limit: u32, rights: u32) {
+pub(super) fn segment<const S: u32>(base: u32, limit: u32, rights: u32, selector: u16) {
+    unsafe {
+        asm!(".insn i 0x7b, 7, x{slot}, {selector}, 0",
+            slot = const super::compile::SELECTOR + S,
+            selector = in(reg) u32::from(selector), options(nostack));
+    }
     // rd and funct7 are fields, not values read from the current bank.
     macro_rules! publish { ($r:literal) => { unsafe {
         asm!(".insn r 0x2b, 6, {rights}, x{seg}, {base}, {limit}",

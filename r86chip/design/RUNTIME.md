@@ -36,6 +36,14 @@ makes another guest access. Use the [shared proofs](GUEST_MEMORY.md)
 to retry, complete a qualified scalar store once or return the whole
 instruction to the interpreter. Unexpected native traps are errors.
 
+MOV and POP into ES, DS, FS or GS can use the interpreter's
+[`try_load_cached_segment`](../../src/x86/interp.rs). It accepts a null
+selector of zero or a loadable, present descriptor in cached RAM with
+its accessed bit set. Republish the changed segment before resuming
+bank 1. The POP continuation advances ESP only on success. The selector
+access is always a word, even in a dword stack slot. SS loads and any
+required walk, accessed-bit write or exception stay in the interpreter.
+
 REP MOVS and STOS skip memory entirely at zero count. Otherwise
 `cached_string` accepts a complete forward operation only with flat
 segments, eligible alignment, one page per range, and the shared
@@ -47,5 +55,6 @@ use the interpreter's original chunk and restart rules.
 
 [PC validation](../experiments/B1_JIT.md) runs the same setup and slice
 boundaries in both machines. Snapshot replay starts at a firmware
-observation, outside any native invocation. Hardware context and jump
-proofs are republished before re-entry.
+observation, outside any native invocation. Rebuild the hardware context
+and [bank constants](TRANSLATOR.md) on first entry. Repopulate the jump
+table only from qualified lookups.

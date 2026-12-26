@@ -81,6 +81,14 @@ fn native_fixture(
     );
     word(&mut core, &mut memory, r(0x2b, 5, 0, 0, 1, 2), 1, 1);
     for (seg, base) in bases.into_iter().enumerate() {
+        // Match enter_protected_flat, including FS and GS.
+        word(
+            &mut core,
+            &mut memory,
+            i(0x7b, 7, compile::SELECTOR + seg as u32, 1, 0),
+            if seg == 1 { 0x10 } else { 0x18 },
+            0,
+        );
         word(
             &mut core,
             &mut memory,
@@ -112,6 +120,15 @@ fn native_fixture(
     word(&mut core, &mut memory, i(0x7b, 7, 17, 1, 0), step, 0);
     word(&mut core, &mut memory, i(0x7b, 7, 18, 1, 0), flags, 0);
     word(&mut core, &mut memory, i(0x7b, 7, 19, 1, 0), 0x257fd5, 0);
+    for (n, value) in compile::LITERALS.into_iter().enumerate() {
+        word(
+            &mut core,
+            &mut memory,
+            i(0x7b, 7, 20 + n as u32, 1, 0),
+            value,
+            0,
+        );
+    }
     word(&mut core, &mut memory, i(0x0b, 4, 0, 1, 0), flags, 0);
     word(&mut core, &mut memory, i(0x6b, 5, 0, 1, 0), ticks, 0);
     words(&mut memory, 0x1000, &[i(0x7b, 4, 0, 10, 0), 0x00100073]);
@@ -1109,6 +1126,90 @@ fn b1_linked_condition_reserves_only_the_selected_block() {
             assert_eq!(c.x[3], tick);
         } else {
             assert_eq!(bank[16], if ran == 0 { 0x1003 } else { 0x1015 });
+        }
+    }
+}
+
+#[test]
+fn b1_narrow_and_mask_literals_survive_aliases_and_preserve_carry() {
+    for code in [
+        &[0x66, 0x41][..],                           // inc cx
+        &[0x66, 0x81, 0xf9, 0x00, 0x80],             // cmp cx, 8000h
+        &[0x81, 0xe1, 0xff, 0x7f, 0x00, 0x00],       // and ecx, 7fffh
+        &[0x25, 0xff, 0xff, 0xff, 0x00],             // and eax, 00ffffffh
+        &[0x0f, 0xb6, 0xc4, 0x0f, 0xb7, 0xc9],       // movzx eax, ah / movzx ecx, cx
+        &[0x66, 0x0f, 0xb6, 0xc4],                   // movzx ax, ah
+        &[0x8d, 0x8c, 0x49, 0x44, 0x33, 0x22, 0x11], // lea ecx, [ecx+ecx*2+disp32]
+    ] {
+        for x in [0, 0xdead_7fff, 0x1234_8000, u32::MAX] {
+            differential(code, [x; 8], 0xad7, 16);
+        }
+    }
+}
+
+#[test]
+fn b1_register_frames_and_segment_slots_obey_operand_width() {
+    let mut regs = [0xabc0_0234, 0x8899_aabb, 3, 0x48d0, 0x4010, 5, 6, 7];
+    for bytes in [
+        &[0x60][..],
+        &[0x61],
+        &[0x66, 0x60],
+        &[0x66, 0x61],
+        &[0x60, 0x31, 0xc0, 0x61],
+        &[0x66, 0x60, 0x31, 0xc9, 0x66, 0x61],
+        &[0x0f, 0xa0],
+        &[0x66, 0x1e],
+        &[0x0e],
+        &[0x8c, 0xc8],
+        &[0x66, 0x8c, 0xe1],
+        &[0x8c, 0x2b],
+    ] {
+        for esp in [0x4010, 0x3ff0, 0x4802] {
+            regs[4] = esp;
+            let frame = core::array::from_fn::<_, 10, _>(|n| {
+                (esp as usize - 4 + n * 4, 0xabcd_0100 + n as u32)
+            });
+            differential_memory(bytes, regs, 0xad7, 16, &frame, [0; 6]);
+        }
+    }
+}
+
+#[test]
+fn b1_late_stack_service_does_not_expose_a_partial_register_frame() {
+    for (op, esp, missing) in [(0x60, 0x4018, 0x3000), (0x61, 0x3fe8, 0x4000)] {
+        let block = compile::block(&[op], 0x1000, 0, u32::MAX, 1).unwrap();
+        let regs = [1, 2, 3, 4, esp, 6, 7, 8];
+        let ram = vec![0xa5; 65536];
+        let (mut c, mut m) = native_fixture(&block, regs, 0xad7, &ram, [0; 6], 1);
+        word(&mut c, &mut m, i(0x2b, 2, 0, 1, 0), missing, 0);
+        words(&mut m, 0x9000, &[i(0x7b, 5, 0, 0, compile::SERVICE)]);
+        word(&mut c, &mut m, r(0x2b, 7, 0, 0, 1, 0), 0x9000, 0);
+        c.pc = 0x1000;
+        assert_eq!(c.run(&mut m, 1000).unwrap().cause, Cause::Breakpoint);
+        assert_eq!(&c.register_banks()[1][8..16], &regs);
+        assert_eq!(&m.ram[BACKING..], &ram);
+        word(&mut c, &mut m, r(0x2b, 7, 1, 3, 0, 0), 0, 0);
+        assert_eq!(block.site(c.x[3] - 0x2000).eip, 0x1000);
+        word(&mut c, &mut m, r(0x2b, 7, 1, 3, 1, 0), 0, 0);
+        assert_eq!(c.x[3], if op == 0x60 { 0x3ffc } else { 0x4000 });
+    }
+}
+
+#[test]
+fn b1_memory_shifts_use_masked_cl_with_overlapping_address_inputs() {
+    for count in [1, 7, 8, 16, 31, 33, 63] {
+        let mut regs = [0; 8];
+        regs[1] = count;
+        regs[3] = 0x4800 - count;
+        for op in [0x23, 0x2b, 0x3b] {
+            let sib = (op & 0x38) | 4;
+            for bytes in [
+                &[0xd2, sib, 0x0b][..],
+                &[0x66, 0xd3, sib, 0x0b],
+                &[0xd3, sib, 0x0b],
+            ] {
+                differential_memory(bytes, regs, 0xad7, 1, &[(0x4800, 0x807f_8183)], [0; 6]);
+            }
         }
     }
 }

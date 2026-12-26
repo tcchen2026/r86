@@ -19,17 +19,21 @@ strings remain in software.
 | --- | --- |
 | Bank 0 | Firmware, PC devices, page walker and interpreter |
 | Bank 1 x8 through x15 | Guest EAX through EDI in encoding order |
-| x16 | Exit EIP or service argument, including a port, offset or repeat count |
+| x16 | Exit EIP or service argument, including a port, offset, selector or repeat count |
 | x17 | String stride in elements, +1 or -1 |
 | x18 | Non-arithmetic EFLAGS |
 | x19 | Allowed POPFD changes for a quiet interrupt window |
+| x20 through x23 | Common arithmetic constants from `compile::LITERALS` |
+| x24 through x29 | Zero-extended selectors in ES, CS, SS, DS, FS, GS order |
 | x1 through x7 | Temporaries, dead at guest boundaries |
 | Committed hardware status | CF, PF, AF, ZF, SF, OF |
 
 [native.rs](../jit/native.rs) imports and exports explicit GPR arrays.
 Generated code never addresses a Rust CPU object. A bank switch leaves the
 guest registers in place. A lookup or a successful service can resume the
-same invocation without an export.
+same invocation without an export. Firmware loads the constants on first
+entry after reset, including [cold replay](../experiments/B1_JIT.md).
+It publishes each selector with its segment bounds and access rights.
 
 ## Blocks
 
@@ -39,8 +43,8 @@ Both paths reserve the entire block before any guest effect. On expiry
 the saved PC identifies the destination XTICK and its preceding EIP.
 Every operation that can request service or decline a guard names its
 starting EIP and unconsumed instruction count in a side table. Refills
-resume the native word. Interpreter handoff refunds
-the unexecuted suffix, including the current instruction.
+resume the native word. Interpreter handoff refunds the unexecuted suffix,
+including the current instruction.
 
 For DS and SS the emitter can combine a 32-bit address, a load and a
 register operation in GLD. This handles scaled indices and partial
@@ -52,13 +56,24 @@ fallible operation. CMPXCHG8B verifies both halves, rejects offset wrap
 and writes the original values on a failed comparison. LOCK uses the same
 single-owner memory rule as the shared decoder.
 
+PUSHA probes all eight slots for write access before the first store.
+The frame touches at most two adjacent linear pages with distinct data
+TLB rows. A page-split slot hands off before any store. No mapping change
+can intervene between the final probe and the stores. POPA reads the
+entire frame, including the skipped SP slot, before publishing any GPR.
+Both use the original ESP until the frame succeeds.
+
+Memory shifts by CL test the masked count before requesting write access.
+At zero the interpreter still performs the required read. A nonzero count
+uses the ordinary RMW proof.
+
 For a conditional branch the taken and fallthrough exits link
 independently. See [code validity](CODE_CACHE.md) for the page and
 version checks. Unlinked exits use XJT and a firmware lookup on a miss.
 A CALL records a return EIP and a nearby continuation stub only after
-the stack write succeeds. RET tests the
-actual stacked EIP. A hardware prediction never authorizes execution
-without the corresponding validity checks.
+the stack write succeeds. RET tests the actual stacked EIP. A hardware
+prediction never authorizes execution without the corresponding validity
+checks.
 
 A branch whose displacement starts on the next page reads that displacement
 through CS on every execution, including the untaken path. Other split

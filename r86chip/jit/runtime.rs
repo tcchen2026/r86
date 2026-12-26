@@ -184,6 +184,7 @@ impl Engine {
             if self.mapping.is_none() {
                 let (start, end) = bus.chip_data_bounds();
                 native::region(start, end);
+                native::literals();
             } else {
                 // Also covers identical low 32 bits after epoch rollover.
                 native::flush_data();
@@ -223,7 +224,7 @@ impl Engine {
                     } else {
                         (0, 0) // 16-bit expand-down data
                     };
-                    native::segment::<$n>(base, limit, grant);
+                    native::segment::<$n>(base, limit, grant, cpu.seg(seg).selector);
                 }
             };
         }
@@ -638,6 +639,28 @@ impl Engine {
                     break (
                         site.eip,
                         done.checked_sub(site.count).expect("invalid guard refund"),
+                    );
+                }
+                compile::SEGMENT..=compile::SEGMENT_LAST => {
+                    let segment = SEGMENTS[(exit.reason - compile::SEGMENT) as usize];
+                    // The shared descriptor helper accepts data segments with
+                    // no walk, accessed-bit write, fault or device access.
+                    if crate::x86::interp::try_load_cached_segment(
+                        cpu,
+                        bus,
+                        segment,
+                        exit.eip as u16,
+                    ) {
+                        let changed = cpu.take_jit_changed_segments();
+                        Self::sync_segments(cpu, changed, self.alignment_check);
+                        pc = exit.pc;
+                        continue;
+                    }
+                    let site = self.cache.site(exit.pc - 4);
+                    break (
+                        site.eip,
+                        done.checked_sub(site.count)
+                            .expect("invalid segment refund"),
                     );
                 }
                 compile::IN | compile::OUT => {
