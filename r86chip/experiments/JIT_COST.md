@@ -27,7 +27,7 @@ core, caches, prediction, all guest tables and the native ports.
 | LRU and 4,096 prediction rows | 86 | 9,978 | 3,183 | 204 | 77.53 |
 | LRU and 4,096 prediction rows | 87 | 9,987 | 3,183 | 204 | 75.26 |
 
-Use the routed LUT4 occupancy for the 10K and 15K comparisons. Mapped
+Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
 calibration, storage, display, I/O bridges and board startup. All builds
@@ -130,8 +130,12 @@ from clocks.
 | 1,140 | 239,551 | 0 | 59,439,065 | 50,072,679 | 47,760,646 |
 | 1,180 | 524,275 | 0 | 35,340,409 | 31,281,704 | 29,884,953 |
 
-The Windows 2000 boot and input samples use the same memory layout, burst
-costs and cache sizes. Each matches its baseline guest RAM digest,
+The Windows 2000 runs completed 6,150,667,127 x86 instructions in
+6,270,196,608 steps through the final key. Both matched 1,536,654 CPU
+observations, guest RAM and the final frame. Total RV32 instructions
+fell from 228,763,487,837 at `de98ef5` to 214,106,043,085 at `49483c9`.
+The boot and input samples use the same memory layout, burst costs and
+cache sizes as Windows 98. Each matches its baseline guest RAM digest,
 instruction count and disk transcript.
 
 | Windows 2000 start (M steps) | Completed | Disk words | `de98ef5` clocks | `49483c9` clocks | LRU clocks |
@@ -140,13 +144,14 @@ instruction count and disk transcript.
 | 1,360 | 524,267 | 28,896 | 162,111,070 | 110,161,723 | 104,201,176 |
 | 3,800 | 527,655 | 111,843 | 80,731,978 | 69,867,202 | 67,597,215 |
 | 4,520 | 524,285 | 8,901 | 23,896,578 | 20,782,548 | 19,874,142 |
+| 6,260 | 524,283 | 4,128 | 80,759,775 | 70,986,163 | 67,029,770 |
 
 ### Branch target table
 
 Both systems use per-set LRU. Replay the same RAM image and I/O stream
 for each table size. Windows 98 uses firmware `cba8991`.
-Windows 2000 uses `49483c9`. These are sums of the five
-and four windows above, respectively. All nine windows take fewer clocks
+Windows 2000 uses `49483c9`. Sum the five Windows 98 windows and the
+first four Windows 2000 windows. All nine windows take fewer clocks
 with the larger table at the cost of eight more BSRAMs.
 
 | Workload | Completed x86 | 1,024 rows, clocks | 4,096 rows, clocks | Change |

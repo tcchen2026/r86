@@ -3,8 +3,8 @@
 One in-order RV32IM core runs the shared Rust PC, x86 interpreter and
 translator. One execution thread owns the machine. The current FPGA
 target is the Sipeed Tang Retro Console 138K. Budget the **core, tables,
-prediction and cache controllers together** at 15,000 LUT4 sites, with
-10,000 preferred. Count block RAM and the board interfaces separately.
+prediction and cache controllers together** at 15,000 routed LUT4 sites.
+Count block RAM and the board interfaces separately.
 
 ## Current system
 
@@ -94,11 +94,10 @@ Verilator, Icarus, GW5A-capable Yosys and the Rust
   decode, dispatch, execution and amortized misses/services, and report cycles
   and whole-machine costs too. Do not substitute ALU-only measurements for this
   target or hide software work inside an unmeasured long-latency instruction.
-  The core budget is now 15,000 LUT4s (see the status above); 300 MHz and 100 x86
-  MIPS are targets, not established timing or permission to inflate the core. The intended memory
-  acceleration needs a small software-filled guest TLB; a hardware page walker
-  is not required. Fix workloads, endpoints and counting rules before measuring;
-  use total native / total guest counts, including misses and fallbacks. JIT
+  The 300 MHz and 100 x86 MIPS goals remain unverified under the core budget
+  above. Memory acceleration uses a small software-filled guest TLB.
+  Fix workloads, endpoints and counting rules before measuring.
+  Use total native / total guest counts, including misses and fallbacks. JIT
   execution cannot satisfy the interpreter target. See
   [the objective and acceptance criteria](design/INTERPRETER.md#performance-objective-and-acceptance).
 - Follow **different instructions, different views**:
