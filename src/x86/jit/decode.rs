@@ -1051,7 +1051,7 @@ impl Reader<'_> {
                     7 => 2,
                     _ => return None,
                 };
-                if dst.is_memory() && matches!(kind, 3 | 4) {
+                if !CHIP && dst.is_memory() && matches!(kind, 3 | 4) {
                     return None;
                 }
                 let mut count = match opcode {

@@ -573,9 +573,33 @@ fn b1_shifts_preserve_neighbour_bytes_and_read_zero_count_memory() {
             &[0xc0, 0x38, count],
             &[0x66, 0xc1, 0x20, count],
             &[0xc1, 0x28, count],
+            &[0xc0, 0x08, count],
+            &[0x66, 0xc1, 0x00, count],
+            &[0xc1, 0x08, count],
         ] {
             differential_memory(bytes, regs, 0xad7, 16, &[(0x4080, 0xdead81ff)], [0; 6]);
         }
+    }
+}
+
+#[test]
+fn b1_rotate_full_turn_reads_without_a_write_grant() {
+    let regs = [0x4080, 0, 0, 0, 0, 0, 0, 0];
+    for (count, cause) in [
+        (0, Cause::Breakpoint),
+        (8, Cause::Breakpoint),
+        (1, Cause::GuestService),
+    ] {
+        let code = [0xc0, 0x08, count]; // ROR byte [EAX], imm8
+        let block = compile::block(&code, 0x1000, 0, u32::MAX, 1).unwrap();
+        let (mut c, mut m) = native_fixture(&block, regs, 0x202, &[0; 65536], [0; 6], 1);
+        m.ram[0x14080] = 0x81;
+        word(&mut c, &mut m, r(0x2b, 1, 0, 0, 1, 2), 0x4000, 0x14001);
+        c.pc = 0x1000;
+        assert_eq!(c.run(&mut m, 1000).unwrap().cause, cause);
+        assert_eq!(m.ram[0x14080], 0x81);
+        word(&mut c, &mut m, i(0x0b, 5, 3, 1, 0), 0x202, 0);
+        assert_eq!(c.x[3], if count == 8 { 0xa03 } else { 0x202 });
     }
 }
 
@@ -1204,6 +1228,16 @@ fn b1_memory_shifts_use_masked_cl_with_overlapping_address_inputs() {
         let mut regs = [0; 8];
         regs[1] = count;
         regs[3] = 0x4800 - count;
+        for sib in [4, 12] {
+            differential_memory(
+                &[0xd3, sib, 0x0b],
+                regs,
+                0xad7,
+                1,
+                &[(0x4800, 0x807f_8183)],
+                [0; 6],
+            );
+        }
         for op in [0x23, 0x2b, 0x3b] {
             let sib = (op & 0x38) | 4;
             for bytes in [

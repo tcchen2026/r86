@@ -80,6 +80,8 @@ pub struct Block {
     pub sites: Vec<Site>,
     pub links: Vec<Link>,
     pub end: End,
+    /// All guest work is one transfer through the stack or a pointer.
+    pub entry_stub: bool,
 }
 impl Block {
     /// Resolve a native memory service to the x86 instruction it interrupted.
@@ -169,6 +171,40 @@ impl Asm {
             32 => 0,
             16 => 1,
             8 => 2 + u32::from(high),
+            _ => unreachable!(),
+        }
+    }
+    fn shift(&mut self, dst: Value, kind: u8, count: Value) {
+        let op = [0, 1, 2, 4, 3][kind as usize]; // XSH exchanges ROR and ROL.
+        let (immediate, n) = match count {
+            Value::Immediate(n) => (true, n & 31),
+            Value::Register(reg) => (false, guest(reg)),
+            _ => unreachable!(),
+        };
+        let control = |bits, high| Self::lane(bits, high) * 2 + u32::from(immediate);
+        match dst {
+            Value::Register(reg) => {
+                let mode = control(reg.bits, reg.shift != 0);
+                self.r(0x3b, op, mode, guest(reg), guest(reg), n);
+            }
+            Value::Memory { address, bits } => {
+                // A zero count still reads. Whole byte/word turns change
+                // CF and OF without a store. Guard dynamic counts before
+                // the RMW probe so the interpreter can do a read alone.
+                let mask = if op >= 3 { u32::from(bits) - 1 } else { 31 };
+                if !immediate {
+                    self.i(0x13, T, n, 7, mask);
+                    self.guard(1, T, 0);
+                }
+                let write = !immediate || n & mask != 0;
+                self.load(address, bits, false, write, L);
+                if !immediate || n != 0 {
+                    self.r(0x3b, op, control(bits, false), V, L, n);
+                }
+                if write {
+                    self.store(address, bits, V);
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -888,16 +924,7 @@ fn supported(op: Op) -> bool {
         | Op::Not { .. }
         | Op::Negate { .. }
         | Op::SetCondition { .. } => true,
-        Op::Shift {
-            dst: Value::Register(_),
-            kind: 0..=4,
-            ..
-        }
-        | Op::Shift {
-            dst: Value::Memory { .. },
-            kind: 0..=2,
-            ..
-        } => true,
+        Op::Shift { kind: 0..=4, .. } => true,
         Op::Push { .. }
         | Op::Pop { .. }
         | Op::Call { bits: 32, .. }
@@ -984,6 +1011,12 @@ fn lower(
     let split = bytes.len() > watched;
     let limit = limit.min(4095);
     let decoded = decode::block_chip(bytes, eip, limit);
+    let entry_stub = decoded.instructions.first().is_some_and(|ins| {
+        matches!(
+            ins.op,
+            Op::Call { .. } | Op::Return { .. } | Op::IndirectJump { .. }
+        )
+    });
     let mut a = Asm {
         words: alloc::vec![eip, 0],
         links: Vec::new(),
@@ -1335,60 +1368,7 @@ fn lower(
                 let src = a.offset(address, out);
                 a.write(dst, src, false);
             }
-            Op::Shift {
-                dst: Value::Register(dst),
-                kind,
-                count,
-            } => {
-                let kind = [0, 1, 2, 4, 3][kind as usize]; // decoder ROR/ROL order
-                let lane = Asm::lane(dst.bits, dst.shift != 0) << 1;
-                let (control, src) = match count {
-                    Value::Immediate(n) => (lane | 1, n & 31),
-                    Value::Register(reg) => (lane, guest(reg)),
-                    _ => unreachable!(),
-                };
-                a.r(0x3b, kind, control, guest(dst), guest(dst), src);
-            }
-            Op::Shift {
-                dst: Value::Memory { address, bits },
-                kind,
-                count: Value::Register(cl),
-            } => {
-                // A zero count must read without demanding write access.
-                // Let the interpreter handle that case at the original EIP.
-                a.i(0x13, T, guest(cl), 7, 31);
-                a.guard(1, T, 0);
-                a.load(address, bits, false, true, L);
-                a.r(
-                    0x3b,
-                    u32::from(kind),
-                    Asm::lane(bits, false) * 2,
-                    V,
-                    L,
-                    guest(cl),
-                );
-                a.store(address, bits, V);
-            }
-            Op::Shift {
-                dst: Value::Memory { address, bits },
-                kind,
-                count: Value::Immediate(count),
-            } => {
-                // Even a zero count must read. Require a write grant only
-                // when the instruction will actually perform the store.
-                a.load(address, bits, false, count != 0, L);
-                if count != 0 {
-                    a.r(
-                        0x3b,
-                        u32::from(kind),
-                        Asm::lane(bits, false) * 2 + 1,
-                        V,
-                        L,
-                        count,
-                    );
-                    a.store(address, bits, V);
-                }
-            }
+            Op::Shift { dst, kind, count } => a.shift(dst, kind, count),
             Op::SetCondition {
                 dst: Value::Register(dst),
                 condition,
@@ -1645,5 +1625,6 @@ fn lower(
         sites,
         links: a.links,
         end,
+        entry_stub,
     })
 }

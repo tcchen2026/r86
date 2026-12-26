@@ -13,9 +13,10 @@ The block checks dynamic segment and access rights at execution. A page
 version cannot qualify a different backing after a remap.
 
 A direct-mapped heat table counts eligible visits. The sixteenth visit
-can promote a root. A one-byte near RET at a root can compile only on
-an already watched page. This preserves write grants for data pages
-containing a lone callback stub.
+can promote a root. A block consisting of a single CALL, RET or indirect
+jump can start a group only on an already watched page. This preserves
+write grants for data pages containing callback stubs. Compile the root
+before taking the watch, then stamp the page before installing the group.
 Cold hits confer no permissions and install no watches. Compile
 up to eight blocks of up to 32 guest instructions from an approved page.
 A speculative successor cannot walk a second page. A [split

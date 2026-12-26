@@ -300,13 +300,9 @@ impl Engine {
         backing: BackingToken,
     ) -> Lookup {
         const BLOCKS: usize = 8;
-        // A lone RET can be a callback stub embedded in writable data.
-        // Do not revoke a whole page of writes just for that one byte.
         let offset = bus.jit_ram_offset(backing);
-        if bus.jit_code_bytes(offset, 1)[0] == 0xc3 && !bus.chip_code_watched(offset) {
-            return Lookup::Cold(false);
-        }
-        let (offset, mut version, mut cell) = bus.jit_code_stamp(cpu, backing);
+        let mut version = 0;
+        let mut cell = core::ptr::null();
         let page = cs.wrapping_add(eip) & !4095;
         let limit = cpu.seg(SegmentReg::Cs).limit;
         let source = |target: u32| {
@@ -323,10 +319,11 @@ impl Engine {
             let target = targets[head];
             head += 1;
             let byte = source(target);
-            if let Some(slot) = self.cache.index.find(target, cs, byte) {
-                if self.cache.index.get(slot).version == version {
-                    continue;
-                }
+            if built != 0
+                && let Some(slot) = self.cache.index.find(target, cs, byte)
+                && self.cache.index.get(slot).version == version
+            {
+                continue;
             }
             let within = cs.wrapping_add(target) & 4095;
             let window = (4096 - within)
@@ -349,7 +346,16 @@ impl Engine {
                 let tail = bus.jit_code_bytes(next.backing.0 - u64::from(ram), 15 - bytes.len());
                 block = compile::split_block(bytes, tail, target, cs, limit);
             }
-            if block.as_ref().is_some_and(|b| !self.cache.fits(b)) {
+            // An isolated callback can be embedded in hot writable data.
+            // Admit it only if another block already needs the page watch.
+            let reclaim = block.as_ref().is_some_and(|b| !self.cache.fits(b));
+            if built == 0
+                && block.as_ref().is_some_and(|b| b.entry_stub)
+                && (reclaim || !bus.chip_code_watched(offset))
+            {
+                return Lookup::Cold(false);
+            }
+            if reclaim {
                 if built != 0 {
                     break;
                 }
@@ -359,8 +365,10 @@ impl Engine {
                 self.cache.clear();
                 bus.jit_release_code_pages();
                 self.code_epoch = bus.jit_code_epoch();
-                (_, version, cell) = bus.jit_code_stamp(cpu, backing);
                 self.stats.cache_clears += 1;
+            }
+            if built == 0 {
+                (_, version, cell) = bus.jit_code_stamp(cpu, backing);
             }
             built += 1;
             let record = Record {

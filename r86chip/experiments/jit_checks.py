@@ -653,6 +653,9 @@ CASES["shift-cl-readonly"] = PAGING + """
     call target
     cmp dword [0xa000], 2
     jne fail
+    call rotate
+    cmp dword [0xa000], 1
+    jne fail
     dec esi
     jnz .loop
     mov dword [0x4028], 0xa001
@@ -661,13 +664,21 @@ CASES["shift-cl-readonly"] = PAGING + """
     stc
     call target
     jnc fail
-    cmp dword [0xa000], 2
+    mov ecx, 8
+    call rotate
+    jnc fail
+    cmp dword [0xa000], 1
     jne fail
     test byte [0x4028], 0x40
     jnz fail
     jmp success
 target:
     shl dword [ebx+4], cl
+    ret
+rotate:
+    ror byte [ebx+4], cl
+    jc fail
+    rol byte [ebx+4], 8
     ret
 """
 
@@ -1167,17 +1178,22 @@ fault_handler:
     iretd
 """
 
-# A single RET on its own page can share that page with hot writable data.
-# Replacing it with a longer function must still allow later invalidation.
+# The CALL and RET stubs share their pages with writable data. Replacing
+# the RET with a longer function must still allow later invalidation.
 CASES["return-stub"] = """
     mov byte [0x18000], 0xc3
+    mov byte [0x19000], 0xe8
+    mov dword [0x19001], 0x18000 - 0x19005
+    mov byte [0x19005], 0xc3
     xor eax, eax
     mov ecx, 96
 .stub:
-    call 0x18000
+    call 0x19000
     inc dword [0x18800]
+    inc dword [0x19800]
     dec ecx
     jnz .stub
+    mov byte [0x19000], 0xc3
     mov word [0x18000], 0xc340
     mov ecx, 96
 .body:
@@ -1189,6 +1205,8 @@ CASES["return-stub"] = """
     cmp eax, 95
     jne fail
     cmp dword [0x18800], 96
+    jne fail
+    cmp dword [0x19800], 96
     jne fail
     jmp success
 """

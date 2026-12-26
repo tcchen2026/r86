@@ -63,9 +63,11 @@ can intervene between the final probe and the stores. POPA reads the
 entire frame, including the skipped SP slot, before publishing any GPR.
 Both use the original ESP until the frame succeeds.
 
-Memory shifts by CL test the masked count before requesting write access.
-At zero the interpreter still performs the required read. A nonzero count
-uses the ordinary RMW proof.
+Memory shifts and rotates by CL test the effective count before requesting
+write access. A zero count still reads. A nonzero whole turn of a byte
+or word updates CF and OF with no store. The interpreter handles those
+read-only cases for dynamic counts. Immediate counts select the required
+grant at translation time.
 
 For a conditional branch the taken and fallthrough exits link
 independently. See [code validity](CODE_CACHE.md) for the page and
