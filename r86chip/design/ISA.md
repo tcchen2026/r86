@@ -19,7 +19,7 @@ unfinished.
 |---|---|
 | Current native ISA and private extensions | [rv32.rs](../sim/rv32.rs): `Core::new`, `Core::step`, `Cause`, `Trap` |
 | Native and context behavior tests | [rv32_tests.rs](../sim/rv32_tests.rs) |
-| GLINK budget and destination, XJcc, XMERGE and RV32 Zba | [jit_isa_tests.rs](../sim/jit_isa_tests.rs) |
+| GCMP status, link budgets and destinations, XJcc, XMERGE and RV32 Zba | [jit_isa_tests.rs](../sim/jit_isa_tests.rs) |
 | Guest TLB/window and composed-address tests | [tlb_tests.rs](../sim/tlb_tests.rs) |
 | GLD aliases and rejection, guest context, service and store/flags publication | [guest_memory_tests.rs](../sim/guest_memory_tests.rs) |
 | Fresh-byte address calculation, current native GPR array, rejection and faults | [ea_tests.rs](../sim/ea_tests.rs) |

@@ -256,8 +256,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // with the index and base, then read the old destination on port B.
   val scalePending = RegInit(false.B)
   val scaledBase = Reg(UInt(32.W))
-  val headRA = Cat(headCross || bank, Mux(H.gld, Mux(H.indexed, H.index, H.base), H.rs1))
-  val headRB = Cat(bank, Mux(H.gld, Mux(H.indexed, H.base, H.container), H.rs2))
+  val headRA = Cat(headCross || bank,
+    Mux(H.gld, Mux(H.indexed, H.index, H.base), Mux(H.gcmp, H.cmpLeft, H.rs1)))
+  val headRB = Cat(bank,
+    Mux(H.gld, Mux(H.indexed, H.base, H.container), Mux(H.gcmp, H.cmpRight, H.rs2)))
   val aDest = Cat(A.crossWrite || aBank, A.dest)
   val aWrites = A.writes && A.dest =/= 0.U
   // Where the newest producer of register r is after this clock edge. The
@@ -520,7 +522,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mRasMatch = M.xjt && mWord(20) && rasCount =/= 0.U && rasTopEip === mA
   val mTarget = Mux(M.is(0x67), (mA + M.immI) & "hfffffffe".U,
     Mux(M.xjt, Cat(Mux(mRasMatch, rasTopNative, jt.payload(29, 0)), 0.U(2.W)),
-      mPC + Mux(M.glink, M.linkOffset, Mux(M.is(0x6f), M.immJ, M.immB))))
+      mPC + Mux(M.guestLink, M.linkOffset, Mux(M.is(0x6f), M.immJ, M.immB))))
   // Faults that depend only on the word, its bank and (for a segment named
   // by a register) rs2, which such a word already had in A.
   def staticDecode(F: Fields, w: UInt, bk: Bool, b: UInt): Bool = {
@@ -602,7 +604,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
           3.U -> (rs1(4) || rs2 =/= 0.U)))
       }
     }
-    Mux(F.gld, !bk || !F.readLegal, Mux(F.glink, !bk || rs1 > 16.U, bad))
+    Mux(F.gld, !bk || !F.readLegal,
+      Mux(F.guestLink, !bk || Mux(F.gcmp, !w.orR, rs1 > 16.U), bad))
   }
   val mBad = staticDecode(M, mWord, mBank, mB)
   // Never send a second beat into the device region, including a
@@ -649,7 +652,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       Mux(mMisaligned, mAddr, Mux(mEcall, 0.U, Mux(mEbreak, mPC, mWord)))))
     xTargetBad := mTarget(1, 0) =/= 0.U
     xUnit := Mux(mDone, 0.U, Cat(!units.reduce(_ || _), Cat(units.reverse)))
-    xLane := Mux(M.is(0x0b), M.f3(1, 0),
+    xLane := Mux(M.is(0x0b) || M.gcmp, M.f3(1, 0),
       Mux(M.is(0x3b) && M.f3 =/= 7.U, M.f7(2, 1), 0.U))
     // XALUI is XALU on the dword lane with an immediate, always committed.
     // funct3 7 is INC (imm 1) or DEC (imm -1): ADD or SUB of one, CF kept.
@@ -659,6 +662,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       xLane := M.lane
       xControl := Mux(M.copyLane, "h40".U, M.operation)
     }
+    when(M.gcmp) { xControl := 13.U }
     xShiftKind := Mux(M.is(0x3b), M.f3, Mux(M.f3 === 1.U, 0.U(3.W), Mux(mWord(30), 2.U(3.W), 1.U(3.W))))
     // RV operations select the dword lane and never write status.
     when(rvAlu) {
@@ -807,7 +811,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val load = Mux(slowDone, slowValue, xLoad)
 
   val xjtReturn = X.xjt && xWord(20)
-  val charge = RegEnable(Mux(M.glink, mWord(11, 7) +& 1.U, mWord(31, 20)), mGo)
+  val charge = RegEnable(Mux(M.guestLink, mWord(11, 7) +& M.glink.asUInt, mWord(31, 20)), mGo)
   val tickExpired = tick < charge
 
   val done = WireDefault(true.B)
@@ -826,8 +830,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val transfer = WireDefault(false.B)
   val forced = WireDefault(false.B)
   val target = WireDefault(xTarget)
-  val conditional = WireDefault(false.B)
-  val taken = WireDefault(false.B)
+  // Only B and XJcc have halfword displacements. Keep the word-aligned
+  // link decision off the fault path into the next data access.
+  val branchTaken = WireDefault(false.B)
+  val conditional = X.is(0x63) || (X.is(0x7b) && f3 === 3.U) || X.guestLink
   val enterBank = WireDefault(false.B)
   val leaveBank = WireDefault(false.B)
   val statusWrite = WireDefault(false.B)
@@ -855,14 +861,13 @@ class Core(banks: Int, d: CacheShape) extends Module {
     is("h37".U, "h17".U) { writeRD := true.B }
     is("h6f".U, "h67".U) { writeRD := true.B; jump := true.B; transfer := true.B }
     is("h63".U) {
-      conditional := true.B
       switch(f3) {
-        is(0.U) { taken := a === b }
-        is(1.U) { taken := a =/= b }
-        is(4.U) { taken := a.asSInt < b.asSInt }
-        is(5.U) { taken := a.asSInt >= b.asSInt }
-        is(6.U) { taken := a < b }
-        is(7.U) { taken := a >= b }
+        is(0.U) { branchTaken := a === b }
+        is(1.U) { branchTaken := a =/= b }
+        is(4.U) { branchTaken := a.asSInt < b.asSInt }
+        is(5.U) { branchTaken := a.asSInt >= b.asSInt }
+        is(6.U) { branchTaken := a < b }
+        is(7.U) { branchTaken := a >= b }
       }
     }
     is("h13".U, "h33".U) {
@@ -975,7 +980,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
           eaConfigure := true.B
         }
         // XJcc's rd bits are a B-immediate, not a register write.
-        is(3.U) { conditional := true.B; taken := xCondition }
+        is(3.U) { branchTaken := xCondition }
         is(4.U) {
           enterBank := true.B; jump := true.B; forced := true.B; transfer := true.B; target := a
         }
@@ -983,7 +988,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320005".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320006".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
@@ -995,9 +1000,13 @@ class Core(banks: Int, d: CacheShape) extends Module {
     statusWrite := !X.copyLane
     statusCommit := true.B
   }
-  when(X.glink) {
-    conditional := true.B
-    taken := rs1(4) || xCondition
+  // GCMP tests the subtraction in X. Both status values commit even
+  // when the target cannot reserve its next block.
+  val compare = Mux(xWord(19), guestStatus(6), guestStatus(0)) ^ xWord(18)
+  val taken = branchTaken || (X.gcmp && compare) || (X.glink && (rs1(4) || xCondition))
+  when(X.guestLink) {
+    statusWrite := X.gcmp
+    statusCommit := X.gcmp
     tickOp := taken
     when(taken && tickExpired) { forced := true.B; target := runtimeReturn }
   }
@@ -1020,7 +1029,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // from operands must be word aligned.
   val eaWord = X.ea
   val valueFault = Mux(xSystem, dynamicR, eaWord && dynamic)
-  val targetFault = !valueFault && Mux(xSystem, transfer && misalignedR, conditional && taken && xTargetBad)
+  val targetFault = !valueFault && Mux(xSystem, transfer && misalignedR, branchTaken && xTargetBad)
   val fault = xStatic || valueFault || targetFault
   val cause = Mux(xStatic, xCause, Mux(targetFault, 0.U, Mux(eaWord && eaEncodingOk, 5.U, 2.U)))
   val faultValue = Mux(xStatic, xFaultValue,
@@ -1155,7 +1164,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       pendingFlags := a & "h8d5".U
     }
     when(flagsCommit || storeCommitsFlags) { guestFlags := pendingFlags }
-    when(leaveBank || tickLeave) { pendingFlags := flagsNow }
+    when(leaveBank || (tickLeave && !X.gcmp)) { pendingFlags := flagsNow }
     when(tickOp && !tickExpired) { tick := tick - charge }
     when(tickSet) { tick := a }
     when(jtFill || jtInvalidate) { jt.write := true.B; jt.writeLive := jtFill }
@@ -1222,7 +1231,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }
     when(leaveBank || tickLeave) {
       bank := false.B
-      guestReturn := Mux(X.glink, xTarget - 4.U, Mux(tickOp, xPC, xPC + 4.U))
+      guestReturn := Mux(X.guestLink, xTarget - 4.U, Mux(tickOp, xPC, xPC + 4.U))
       exitReason := Mux(tickOp, "hfff".U, xWord(31, 20))
     }
   }

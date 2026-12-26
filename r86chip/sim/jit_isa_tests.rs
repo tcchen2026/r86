@@ -237,6 +237,73 @@ fn zba_scales_then_adds_with_wrapping_and_old_operand_aliases() {
 }
 
 #[test]
+fn gcmp_commits_compare_flags_even_on_fallthrough_and_expiry() {
+    // (lane, lhs, right register, rhs, arithmetic flags)
+    for (lane, lhs, reg, rhs, flags) in [
+        (0, 0x8000_0000, 3, 1, 0x814),
+        (1, 0x1234_7fff, 22, 0x8000, 0x885),
+        (2, 0x1234_ff00, 0, 0, 0x044),
+        (3, 0x5678_10fe, 15, 0x101, 0x014),
+    ] {
+        for (cc, mask) in [(0, 1), (1, 1), (2, 64), (3, 64)] {
+            let taken = (flags & mask != 0) ^ (cc & 1 != 0);
+            for (words, cost, budget) in [(-8192i32, 31, 30), (8191, 31, 31), (-3, 1, 7), (5, 0, 0)]
+            {
+                let mut c = Core::new(0x100);
+                let mut m = Memory::new(0x200);
+                let off = words as u32;
+                let word = (off & 31) << 2
+                    | cost << 7
+                    | lane << 12
+                    | (off & 32) << 9
+                    | 2 << 15
+                    | cc << 18
+                    | (reg & 15) << 20
+                    | (off >> 6) << 24;
+                c.bank = true;
+                c.tick = budget;
+                c.return_pc = 0x40;
+                c.flags = flags ^ 0x8d5;
+                c.pending_flags = 1;
+                c.x[10] = lhs;
+                c.x[reg as usize] = rhs;
+                let before = c.register_banks();
+                put(&mut m, c.pc, word);
+                assert_eq!(c.step(&mut m).unwrap(), None);
+                assert_eq!(c.register_banks(), before);
+                assert_eq!((c.flags, c.pending_flags), (flags, flags));
+                let body = 0x100u32.wrapping_add(off << 2);
+                if taken && budget < cost {
+                    assert_eq!((c.bank, c.pc, c.tick), (false, 0x40, budget));
+                    assert_eq!((c.bank_pc, c.bank_reason), (body.wrapping_sub(4), 0xfff));
+                } else {
+                    assert!(c.bank);
+                    assert_eq!(c.pc, if taken { body } else { 0x104 });
+                    assert_eq!(c.tick, if taken { budget - cost } else { budget });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gcmp_rejects_zero_words_and_bank_zero_before_changing_status() {
+    for (bank, word) in [(true, 0), (false, 0), (false, 0x8000_0084)] {
+        let mut c = Core::new(0);
+        let mut m = Memory::new(64);
+        c.bank = bank;
+        c.flags = 1;
+        c.pending_flags = 0x800;
+        c.tick = 2;
+        put(&mut m, 0, word);
+        let trap = c.step(&mut m).unwrap().unwrap();
+        assert_eq!((trap.cause, trap.value), (Cause::IllegalInstruction, word));
+        assert_eq!((c.bank, c.pc, c.tick), (bank, 0, 2));
+        assert_eq!((c.flags, c.pending_flags), (1, 0x800));
+    }
+}
+
+#[test]
 fn glink_charges_only_taken_edges_and_reports_the_destination_on_expiry() {
     for (cc, taken) in [(4, true), (5, false), (16, true)] {
         for words in [-524288i32, -3, 0, 1, 524287] {

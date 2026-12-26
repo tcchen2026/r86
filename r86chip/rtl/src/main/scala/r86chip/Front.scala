@@ -98,8 +98,11 @@ class Front extends Module {
   // Ignore reads that coincide with training or the last reset write.
   // A block RAM has no portable same-address collision value.
   val sweeping = ways.head.sweeping
-  val collision = RegNext(sweeping || (lastWay.io.write_enable &&
-    lastWay.io.read_addr === lastWay.io.write_addr), true.B)
+  // For a valid F1 word, pc already holds the exact read address.
+  // Compare here to keep the collision test off the fetch address adder.
+  val trained = RegNext(lastWay.io.write_enable, false.B)
+  val trainedSet = RegNext(lastWay.io.write_addr)
+  val collision = RegNext(sweeping, true.B) || (trained && pc(tagLow - 1, 2) === trainedSet)
   val hits = ways.map(t => t.live && (t.payload >> io.train_row.getWidth) === pc(31, tagLow))
   val row = Mux(hits.head, ways.head.payload, ways.last.payload)
   val rowHit = !collision && !sweeping && (hits.head || hits.last)

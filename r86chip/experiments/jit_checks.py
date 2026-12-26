@@ -835,6 +835,42 @@ fault_handler:
     iretd
 """
 
+# A short loop crosses budgets. Rewrite only the taken target of a hot
+# comparison and reuse its caller with both outgoing links.
+CASES["compare-link"] = """
+    mov esi, 1
+.round:
+    mov ecx, 96
+.again:
+    mov edx, 0x7ff0
+.count:
+    inc dx
+    cmp dx, 0x8000
+    jb .count
+    jne fail
+    jc fail
+    mov eax, 0x12ab
+    mov ebx, 0x12
+    call compare
+    cmp eax, esi
+    jne fail
+    dec ecx
+    jnz .again
+    inc esi
+    cmp esi, 3
+    je success
+    mov [hit + 1], esi
+    jmp .round
+compare:
+    cmp ah, bl
+    je hit
+    jmp fail
+hit:
+    mov eax, 1
+    jne fail
+    ret
+"""
+
 # Five entries in the same four-way set. An evicted entry can still have
 # live callers until the arena or its backing page is retired.
 CASES["link-collision"] = """

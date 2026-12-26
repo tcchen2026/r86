@@ -25,8 +25,8 @@ the last write to this set. A bank-0
 `jalr x0,0(x1)` sets the return bit. Such a row predicts from the last
 bank-0 x1 write, which can lag a nearby restore. Jumps train the counter
 to three. A matching row predicts taken when the high counter bit is set.
-Reset sweeps the table.
-Training collisions suppress prediction. A can correct direction early and
+Reset sweeps the table. In F1 compare the registered training set with the
+fetch PC to suppress collisions. A can correct direction early and
 X checks the actual target even when the direction was correct. A failed
 fetch queues an error with zero instruction bits. A squashed fault has no
 effect.
@@ -51,10 +51,12 @@ bank-1 x9 supplies a variable count without a third read port. Update
 it on the same edge as the W registers for every committed write to
 that register, including cross-bank writes and guest loads.
 
-M forms the GLINK body target and captures the charge. X resolves the
-condition using committed flags. A taken edge with insufficient budget
-redirects to firmware and records the destination XTICK. Prediction
-cannot reserve a block.
+M forms the link target and captures the charge. X tests committed flags
+for GLINK or the current subtraction's CF or ZF for GCMP. Both links
+have word displacements. Only native B and XJcc need a taken-branch
+alignment check. A taken edge with insufficient budget redirects to
+firmware and records the destination XTICK. Prediction cannot reserve
+a block.
 
 A single asynchronous segment port serves fixed operands at D and
 register-selected segments on a held A cycle. The four-entry fetch table

@@ -122,6 +122,11 @@ def glink(cc, count, words):
     return (words >> 8 & 4095) << 20 | cc << 15 | (words >> 5 & 7) << 12 | (count - 1) << 7 | (words & 31) << 2 | 2
 
 
+def gcmp(cc, lhs, rhs, lane, count, words):
+    return ((words >> 6 & 255) << 24 | (rhs & 15) << 20 | (cc - 2) << 18 |
+            (lhs - 8) << 15 | (words & 32) << 9 | lane << 12 | count << 7 | (words & 31) << 2)
+
+
 def guest_words():
     # Exercise simultaneous base, index and destination dependencies. Fold
     # results and flags into checksums before the next lane overwrites them.
@@ -199,8 +204,29 @@ def guest_words():
         p.at(BANK1, i(0x13, 0, 8, 0, 3), i(0x1b, 7, 8, 8, -1),
              glink(5, 2, -1), glink(16, 32, 2), EBREAK, i(0x7b, 5, 0, 0, 7))
         yield f"guest-word-link-{budget}", p.finish()
+
+    # Back edge fed by the preceding ADDI. The two far edges cover both
+    # displacement limits. Read pending as well as committed flags on expiry.
+    for budget in (0, 2, 33):
+        p = Program(35)
+        p.li(1, budget)
+        p.li(31, BANK1)
+        p.emit(r(0x6b, 5, 0, rs1=1), r(0x7b, 4, 0, rs1=31),
+               r(0x7b, 6, 1, rd=10), r(0x7b, 6, 1, rd=11, rs1=1),
+               r(0x6b, 6, 0, rd=12), r(0x7b, 6, 0, rd=13, rs1=8),
+               XFGET(14), r(0x0b, 6, 0), XFGET(15))
+        p.at(BANK1, i(0x13, 0, 8, 0, 3), i(0x13, 0, 22, 0, 1),
+             i(0x13, 0, 8, 8, -1), gcmp(3, 8, 22, 1, 1, -1),
+             gcmp(5, 8, 22, 2, 0, 2), EBREAK, i(0x13, 0, 15, 0, 256),
+             gcmp(4, 15, 22, 3, 31, 8191), EBREAK, i(0x7b, 5, 0, 0, 7))
+        p.at(BANK1 + (7 + 8191) * 4, XFGET(14), i(0x13, 0, 3, 0, 1),
+             i(0x13, 0, 10, 8, 0), gcmp(2, 10, 3, 0, 0, -8192), EBREAK)
+        yield f"guest-word-compare-{budget}", p.finish()
+    p = Program(36)
+    p.emit(gcmp(2, 8, 0, 0, 1, 1))
+    yield "guest-word-illegal-compare", p.finish()
     for n, bad in enumerate([glink(17, 1, 1), gld(7, 3, 0, 0, 0, discard=True),
-                             r(0x3b, 7, 1), r(0x3b, 6, 1, rs2=2)]):
+                             r(0x3b, 7, 1), r(0x3b, 6, 1, rs2=2), 0]):
         p = Program(33)
         p.li(31, BANK1)
         p.emit(r(0x7b, 4, 0, rs1=31))

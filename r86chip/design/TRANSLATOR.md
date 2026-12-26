@@ -38,7 +38,7 @@ It publishes each selector with its segment bounds and access rights.
 ## Blocks
 
 A header holds the source EIP. Firmware and XJT enter at XTICK. A linked
-edge uses GLINK to reserve the same block and enter its body directly.
+edge uses GLINK or GCMP to reserve the same block and enter its body.
 Both paths reserve the entire block before any guest effect. On expiry
 the saved PC identifies the destination XTICK and its preceding EIP.
 Every operation that can request service or decline a guard names its
@@ -73,7 +73,10 @@ Use XSH for one-bit rotates through carry. Other carry counts stay
 in the interpreter. Register SHLD and SHRD on dwords use XSHD. Omit a
 masked-zero immediate while retaining the guest instruction charge.
 
-For a conditional branch the taken and fallthrough exits link
+GCMP combines a final register CMP and JB, JAE, JE or JNE when the
+operands fit. Keep any earlier operand loads at their original service
+sites. A comparison commits its flags on both paths, including when the
+successor cannot run. The taken and fallthrough exits link
 independently. See [code validity](CODE_CACHE.md) for the page and
 version checks. Unlinked exits use XJT and a firmware lookup on a miss.
 A CALL records a return EIP and a nearby continuation stub only after

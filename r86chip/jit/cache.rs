@@ -162,16 +162,8 @@ impl Cache {
 
     pub fn link(&mut self, source: u32, target: u32, count: u32) {
         let at = (source.wrapping_sub(self.code.as_ptr() as u32) / 4) as usize;
-        let old = self.code[at];
-        let cc = if old & 0x707f == 0x307b || old & 3 == 2 {
-            (old >> 15) & 31
-        } else {
-            16
-        };
-        if let Some(word) = compile::link(i64::from(target) - i64::from(source), count, cc) {
-            self.code[at] = word;
-            self.dirty = true;
-        }
+        let to_tick = i64::from(target) - i64::from(source);
+        self.dirty |= compile::patch_link(&mut self.code, at, to_tick, count);
     }
 }
 
@@ -213,6 +205,24 @@ mod tests {
         changed[2] ^= 1;
         assert!(!c.prepare_reuse(slot, &changed));
         assert!(c.index.find(0x2000, 0, 0x2000).is_none());
+    }
+
+    #[test]
+    fn compare_link_revalidation_bypasses_the_distant_callee() {
+        let mut c = Cache::new();
+        let bytes = [0x66, 0x81, 0xfa, 0x00, 0x80, 0x72, 0x10];
+        let block = compile::block(&bytes, 0x2000, 0, u32::MAX, 32).unwrap();
+        let pc = c.install(key(0x2000), &block, &bytes);
+        let link = block.links.iter().find(|l| l.eip == 0x2017).unwrap();
+        let source = pc - ENTRY_OFFSET + link.start;
+        let at = link.start as usize / 4;
+        let record = c.index.find(0x2000, 0, 0x2000).unwrap();
+        for target in [source ^ 0x10000, pc] {
+            c.link(source, target, 2);
+            assert_ne!(c.code[at], block.words[at]);
+            assert!(c.prepare_reuse(record, &bytes));
+            assert_eq!(c.code[at], block.words[at]);
+        }
     }
 
     #[test]

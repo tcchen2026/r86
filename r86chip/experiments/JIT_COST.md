@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,290 LUT1–4, 1,316 ALU, 2,958 FF, 325 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,232 LUT1–4, 1,311 ALU, 2,971 FF, 325 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -48,9 +48,12 @@ core, caches, prediction, all guest tables and the native ports.
 | Carry rotates and double shifts | 87 | 11,146 | 3,269 | 322 | 82.82 |
 | CPL-tagged jump table and local I refill rows | 86 | 11,175 | 3,314 | 325 | 77.66 |
 | CPL-tagged jump table and local I refill rows | 87 | 11,151 | 3,314 | 325 | 71.01 |
+| GCMP and registered predictor collision check | 86 | 11,274 | 3,327 | 325 | 68.57 |
+| GCMP and registered predictor collision check | 87 | 11,246 | 3,327 | 325 | 65.82 |
 
-Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
-logic primitives alone omit packing and the timing fixture. The probe
+The larger GCMP result uses 75.16% of the [core budget](../README.md),
+leaving 3,726 routed sites. The 325 BSRAMs leave 15 on this device.
+Mapped primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
 calibration, storage, display, I/O bridges and board startup. All builds
 fit the same 60 MHz constraint. The frequency ordering reverses across

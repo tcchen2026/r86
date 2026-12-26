@@ -1025,6 +1025,58 @@ pub fn link(to_tick: i64, count: u32, cc: u32) -> Option<u32> {
     )
 }
 
+// Replace only XALU.C SUB to x0 with a low right operand. A preceding
+// load or literal stays in place, including its original service site.
+fn compare_fields(word: u32, cc: u32) -> Option<u32> {
+    if !(2..=5).contains(&cc) || word & 0xfe00_4fff != (13 << 25 | 0x0b) {
+        return None;
+    }
+    let lhs = (word >> 15) & 31;
+    let rhs = (word >> 20) & 31;
+    if !(EAX..=EDI).contains(&lhs) || !matches!(rhs, 0..=3 | 8..=15 | 20..=23) {
+        return None;
+    }
+    Some((word & 0x3000) | (lhs - EAX) << 15 | (cc - 2) << 18 | (rhs & 15) << 20)
+}
+
+/// GCMP can branch to a local slow exit for free or reserve a linked body.
+fn compare_link(word: u32, bytes: i64, count: u32) -> Option<u32> {
+    if !(-32768..32768).contains(&bytes) || bytes & 3 != 0 || count > 31 {
+        return None;
+    }
+    let off = bytes as u32;
+    Some((word & 0x00ff_b000) | (off & 0x7c) | count << 7 | (off & 0x80) << 7 | (off >> 8) << 24)
+}
+
+/// Patch a qualified edge. A rejected patch leaves the XJT exit intact.
+pub fn patch_link(code: &mut [u32], at: usize, to_tick: i64, count: u32) -> bool {
+    let old = code[at];
+    let patch = if old & 3 == 0 {
+        compare_link(old, to_tick + 4, count).or_else(|| {
+            // The uncharged branch to the local exit has a short positive
+            // displacement. Redirect it one word earlier. Restoring the
+            // original branch makes this GLINK unreachable.
+            let offset = (old & 0x7c) - 4;
+            let link = link(to_tick - i64::from(offset), count, 16)?;
+            code[at + offset as usize / 4] = link;
+            Some(old - 4)
+        })
+    } else {
+        let cc = if old & 0x707f == 0x307b || old & 3 == 2 {
+            (old >> 15) & 31
+        } else {
+            16
+        };
+        link(to_tick, count, cc)
+    };
+    if let Some(word) = patch {
+        code[at] = word;
+        true
+    } else {
+        false
+    }
+}
+
 fn jump(offset: i64) -> Option<u32> {
     if !(-1048576..1048576).contains(&offset) || offset & 3 != 0 {
         return None;
@@ -1101,6 +1153,7 @@ fn lower(
     let mut end = End::Window;
     let mut terminal = false;
     let mut return_stub = None;
+    let mut previous_cmp = false;
     for instruction in decoded.instructions {
         let outside = match instruction.op {
             Op::Call {
@@ -1563,15 +1616,27 @@ fn lower(
                 terminal = true;
             }
             Op::Branch { condition, target } => {
-                let at = a.words.len();
                 let cc = match condition {
                     Some(BranchCondition::Flags(c)) => u32::from(c),
                     None => 16,
                     _ => unreachable!(),
                 };
-                if target == eip && instructions < 32 {
+                let cmp = if previous_cmp {
+                    compare_fields(*a.words.last().unwrap(), cc)
+                } else {
+                    None
+                };
+                if cmp.is_some() {
+                    a.words.pop();
+                }
+                let at = a.words.len();
+                let max_count = if cmp.is_some() { 31 } else { 32 };
+                if target == eip && instructions < max_count {
                     let back = i64::from(ENTRY_OFFSET) - at as i64 * 4;
-                    a.words.push(link(back, instructions + 1, cc).unwrap());
+                    a.words.push(match cmp {
+                        Some(word) => compare_link(word, back + 4, instructions + 1).unwrap(),
+                        None => link(back, instructions + 1, cc).unwrap(),
+                    });
                     if cc != 16 {
                         a.exit(instruction.next_eip, MISS);
                     }
@@ -1579,7 +1644,19 @@ fn lower(
                     if cc != 16 {
                         a.words.push(0);
                         a.exit(instruction.next_eip, MISS);
-                        a.branch(at, cc as u8);
+                        if let Some(word) = cmp {
+                            // The slow taken exit starts just past one unused
+                            // word. A distant link can put GLINK there without
+                            // moving either exit or extending the undo record.
+                            if target != eip {
+                                a.words.push(0);
+                            }
+                            let bytes = (a.words.len() - at) as i64 * 4;
+                            assert!(bytes < 128);
+                            a.words[at] = compare_link(word, bytes, 0).unwrap();
+                        } else {
+                            a.branch(at, cc as u8);
+                        }
                     }
                     a.exit(target, MISS);
                     if cc != 16 && target != eip {
@@ -1594,6 +1671,10 @@ fn lower(
             }
             _ => unreachable!(),
         }
+        previous_cmp = matches!(
+            instruction.op,
+            Op::Alu { kind: Alu::Cmp, .. } | Op::Compare { test: false, .. }
+        );
         instructions += 1;
         end_eip = instruction.next_eip;
         if terminal {

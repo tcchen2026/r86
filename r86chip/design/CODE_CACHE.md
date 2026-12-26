@@ -50,12 +50,13 @@ index and release watches. Requalify the root before publishing it.
    changed or negative entries without taking a new watch. Restore a
    matching caller's original exits before renewing its watch and version.
    A same-page callee may have changed independently.
-4. GLINK stays on the qualified guest page and within native displacement
-   range. The patch uses the target record's instruction count. For a
-   conditional taken edge it replaces the branch itself and retains the
-   condition. Restoring that word recovers the original slow taken stub.
-   The fallthrough has its own patch. A miss can patch the caller only
-   if the arena generation survived lookup.
+4. Direct links stay on the qualified guest page and reserve the target
+   record's instruction count. GLINK replaces the branch while retaining
+   its condition. GCMP can reach a nearby body directly. For a farther
+   body or a 32-instruction target, put GLINK in the reserved word before
+   the slow exit and redirect GCMP there with zero charge. Restoring the
+   original branch bypasses that word. The fallthrough has its own patch.
+   A miss can patch the caller only if the arena generation survived lookup.
 5. Publish emitted and patched words with FENCE.I before resuming bank 1.
    [Native instruction coherence](RTL.md) and guest source validity have
    separate lifetimes.

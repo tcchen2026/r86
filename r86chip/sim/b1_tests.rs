@@ -1245,6 +1245,76 @@ fn b1_linked_condition_reserves_only_the_selected_block() {
 }
 
 #[test]
+fn b1_compare_branches_match_interpreter_flags_and_targets() {
+    for cc in 2..=5 {
+        for value in [0x7fff, 0x8000, 0x8001] {
+            let regs = [0x0000_8001, value, value, 0x80, 0x4800, 0, 0, 0];
+            for cmp in [
+                &[0x66, 0x81, 0xfa, 0x00, 0x80][..], // DX, resident literal
+                &[0x39, 0xc1],                       // ECX, EAX
+                &[0x38, 0xdc],                       // AH, BL
+                &[0x80, 0xf9, 0x7e],                 // CL, scratch literal
+                &[0x38, 0xe1],                       // CL, AH needs the full form
+            ] {
+                let mut bytes = cmp.to_vec();
+                bytes.extend([0x70 + cc, 0x10]);
+                differential(&bytes, regs, 0xad7, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_compare_links_reach_near_and_distant_blocks_with_the_same_budget() {
+    let code = [0x66, 0x81, 0xfa, 0, 0x80, 0x72, 0x10];
+    let callee = compile::block(&[0x89, 0xd0, 0x89, 0xc1], 0x1017, 0, u32::MAX, 32).unwrap();
+    for dest in [0x2400, 0xb000] {
+        let mut block = compile::block(&code, 0x1000, 0, u32::MAX, 32).unwrap();
+        let link = block.links.iter().find(|l| l.eip == 0x1017).unwrap();
+        let at = link.start as usize / 4;
+        let tick = dest + compile::ENTRY_OFFSET;
+        let offset = i64::from(tick) - i64::from(0x2000 + link.start);
+        assert!(compile::patch_link(&mut block.words, at, offset, 2));
+        for (dx, budget) in [(0x8000, 4), (0x7fff, 3), (0x7fff, 4)] {
+            let mut regs = [0; 8];
+            regs[2] = dx;
+            let (mut c, mut m) = native_fixture(&block, regs, 2, &[], [0; 6], budget);
+            words(&mut m, dest, &callee.words);
+            assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+            let bank = c.register_banks()[1];
+            let ran = dx < 0x8000 && budget == 4;
+            assert_eq!(bank[8..10], [if ran { dx } else { 0 }; 2]);
+            word(&mut c, &mut m, i(0x6b, 6, 3, 0, 0), 0, 0);
+            assert_eq!(c.x[3], budget - 2 - 2 * u32::from(ran));
+            if budget == 3 {
+                word(&mut c, &mut m, r(0x7b, 6, 1, 3, 1, 0), 0, 0);
+                assert_eq!(c.x[3], tick);
+            } else {
+                assert_eq!(bank[16], if ran { 0x101b } else { 0x1007 });
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_compare_back_edge_leaves_at_the_next_tick_with_fresh_flags() {
+    // INC DX, CMP DX,8000h, JB back. Two iterations fit, the third cannot start.
+    let bytes = [0x66, 0x42, 0x66, 0x81, 0xfa, 0, 0x80, 0x72, 0xf7];
+    let block = compile::block(&bytes, 0x1000, 0, u32::MAX, 32).unwrap();
+    let mut regs = [0; 8];
+    regs[2] = 0x7ffd;
+    let (mut c, mut m) = native_fixture(&block, regs, 2, &[], [0; 6], 8);
+    assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(c.register_banks()[1][10], 0x7fff);
+    word(&mut c, &mut m, i(0x6b, 6, 3, 0, 0), 0, 0);
+    assert_eq!(c.x[3], 2);
+    word(&mut c, &mut m, r(0x7b, 6, 1, 3, 1, 0), 0, 0);
+    assert_eq!(c.x[3], 0x2000 + compile::ENTRY_OFFSET);
+    word(&mut c, &mut m, i(0x0b, 5, 3, 1, 0), 2, 0);
+    assert_eq!(c.x[3], 0x887);
+}
+
+#[test]
 fn b1_narrow_and_mask_literals_survive_aliases_and_preserve_carry() {
     for code in [
         &[0x66, 0x41][..],                           // inc cx

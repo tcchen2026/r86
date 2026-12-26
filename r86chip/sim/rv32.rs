@@ -10,7 +10,8 @@
 //! and bank-control (0x7b) instructions, plus the translator words described
 //! under "Translator words" below. All instructions occupy one little-endian
 //! 32-bit word. Low bits select RV/custom (11), bank-1 GLD (01),
-//! bank-1 GLINK (10) or illegal (00). `step` fetches one word, reads its
+//! bank-1 GLINK (10) or bank-1 GCMP (00, except the illegal zero word).
+//! `step` fetches one word, reads its
 //! operands, checks effects and completes it or returns a precise native trap.
 //!
 //! `Core` documents the architectural state. `address` and the beginning/end of
@@ -490,6 +491,16 @@
 //! Firmware qualifies the entire block and its length before linking.
 //! As for JAL, an instruction access fault occurs on the subsequent fetch.
 //!
+//! GCMP (bits 1:0 = 00, word nonzero) compares and branches in bank 1.
+//! Commit XALU.C SUB status without writing a GPR. Lane 13:12 selects
+//! the left operand in x8 + bits 17:15. Take the low lane of the right
+//! register named by bits 23:20 (4..7 select x20..23, others unchanged).
+//! Test the new flags for cc = 2 + bits 19:18 (B, AE, E, NE). On a taken
+//! edge, add signed word offset {31:24,14,6:2} to this PC and charge
+//! bits 11:7 as in GLINK. Zero charges nothing and can reach a local
+//! exit stub. An expired charge leaves with the comparison committed.
+//! An untaken edge keeps the new status and falls through at no charge.
+//!
 //! XLDD/XSWD apply the XLD/XSW checks in the same order, with two differences.
 //! The offset is (rs1+imm) modulo 2^32, and it is the value a service records.
 //! An access need not be naturally aligned: it must lie inside one linear
@@ -737,7 +748,7 @@ pub struct Core {
     ea_info: u32,
     /// (guest EIP, native target, CPL).
     jump_table: Box<[Option<(u32, u32, u32)>; JUMP_ROWS]>,
-    /// Guest instruction budget consumed by XTICK and taken GLINK.
+    /// Guest instruction budget consumed by XTICK and taken links.
     tick: u32,
     /// XPUSHRET records, oldest first: (return EIP, native entry).
     return_stack: Vec<(u32, u32)>,
@@ -1119,6 +1130,21 @@ impl Core {
             };
         }
         match word & 127 {
+            op if op & 3 == 0 && self.bank && word != 0 => {
+                let lhs = self.x[8 + (a_reg & 7)];
+                let rhs = match b_reg & 15 {
+                    n @ 4..=7 => self.x[n + 16],
+                    n => self.x[n],
+                };
+                let (_, flags) = xalu(lhs, rhs, f & 3, 13, self.flags);
+                self.flags = flags;
+                self.pending_flags = flags;
+                if condition(2 + (a_reg >> 3), flags) {
+                    let words = (word >> 24) << 6 | (f >> 2) << 5 | ((word >> 2) & 31);
+                    let body = self.pc.wrapping_add(sign(words, 14) << 2);
+                    next = self.reserve(body.wrapping_sub(4), d as u32);
+                }
+            }
             op if op & 3 == 1 && self.bank => {
                 let kind = (word >> 2) & 7;
                 let discard = word & 32 != 0;
@@ -1753,7 +1779,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0005,
+                            2 => 0x4232_0006,
                             _ => return Ok(Some(illegal)),
                         }
                     });

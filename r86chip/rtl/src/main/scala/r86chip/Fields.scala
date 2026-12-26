@@ -22,6 +22,10 @@ class Fields(w: UInt) {
   // Bank-1 guest words share the existing memory, status and budget units.
   val gld = w(1, 0) === 1.U
   val glink = w(1, 0) === 2.U
+  val gcmp = w(1, 0) === 0.U
+  val guestLink = glink || gcmp
+  val cmpLeft = Cat(1.U(2.W), w(17, 15))
+  val cmpRight = Cat(w(23, 22) === 1.U, w(23, 20))
   val indexed = gld && w(18)
   val container = Cat(1.U(2.W), w(9, 7))
   val base = Cat(0.U(1.W), w(19), w(17, 15))
@@ -31,7 +35,9 @@ class Fields(w: UInt) {
   val discard = w(5)
   val copyLane = operation === 7.U
   val readLegal = !discard || operation(2, 1) === 2.U
-  val linkOffset = Cat(Fill(10, w(31)), w(31, 20), w(14, 12), w(6, 2), 0.U(2.W))
+  val linkOffset = Mux(gcmp,
+    Cat(Fill(16, w(31)), w(31, 24), w(14), w(6, 2), 0.U(2.W)),
+    Cat(Fill(10, w(31)), w(31, 20), w(14, 12), w(6, 2), 0.U(2.W)))
 
   // Guest memory words. 0x5b: offset in rs1, segment in funct7 (or rs2).
   // 0x07/0x27 load/store through DS and 0x47/0x77 through SS with the RV I/S
