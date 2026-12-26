@@ -6,7 +6,7 @@
 //! calls an interpreter to retry a decoded instruction.
 //!
 //! Encodings and hardware behavior are defined in `sim/rv32.rs`. This consumer
-//! uses XALU as a short-lived calculator, XTLOOK as a RAM translation cache,
+//! uses XTLOOK as a RAM translation cache
 //! and XLD for qualified segment-relative reads and instruction bytes. XLD
 //! misses return within the calling asm block, then continue that operation in
 //! Rust. Stores retain ordinary SMC and page-table write notifications.
@@ -16,46 +16,6 @@
 
 use crate::x86::{BackingToken, Cpu, SegmentReg, cpu::LinearTranslationCache};
 use core::{arch::asm, cell::UnsafeCell};
-
-#[cfg(not(target_os = "none"))]
-compile_error!("r86chip-native requires the single-hart bare-metal firmware");
-
-/// Compute EFLAGS, without retaining live guest state in hardware.
-/// The two/three instructions are one asm block: no Rust call can clobber the
-/// scratch flag state between XALU.C and XFGET. Carry-consuming/preserving
-/// operations explicitly load CF. XFGET merges status into the caller's control
-/// flags in hardware, avoiding a redundant software mask/OR sequence. Rd=x0 discards
-/// the arithmetic result (the caller already calculated/stored it).
-#[inline(always)]
-pub(crate) fn flags<const WIDTH: u32, const OP: u32>(
-    lhs: u32,
-    rhs: u32,
-    carry: u32,
-    previous: u32,
-) -> u32 {
-    let status;
-    unsafe {
-        if OP == 2 || OP == 3 || OP & 32 != 0 {
-            asm!(
-                ".insn r 0x0b, 4, 0, x0, {carry}, x0",
-                ".insn r 0x0b, {width}, {op}, x0, {lhs}, {rhs}",
-                ".insn r 0x0b, 5, 0, {status}, {previous}, x0",
-                width = const WIDTH, op = const (OP | 8),
-                lhs = in(reg) lhs, rhs = in(reg) rhs, carry = in(reg) carry,
-                previous = in(reg) previous, status = lateout(reg) status, options(nostack, nomem),
-            );
-        } else {
-            asm!(
-                ".insn r 0x0b, {width}, {op}, x0, {lhs}, {rhs}",
-                ".insn r 0x0b, 5, 0, {status}, {previous}, x0",
-                width = const WIDTH, op = const (OP | 8),
-                lhs = in(reg) lhs, rhs = in(reg) rhs,
-                previous = in(reg) previous, status = lateout(reg) status, options(nostack, nomem),
-            );
-        }
-    }
-    status
-}
 
 struct CacheState {
     owner: *const LinearTranslationCache,

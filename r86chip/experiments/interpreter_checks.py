@@ -3,9 +3,9 @@
 
 Each guest must agree in full guest RAM, registers, flags, serial and completion
 counts across both builds. Within a build, ISS/RTL additionally compare full
-native RAM and native instruction counts. These are synthetic correctness gates,
-not the fixed OS performance corpus. Prepare both templates with tinycore.py;
-use --extensions for the native build, and --engine rtl for its one-bank runner.
+native RAM and native instruction counts. Prepare both templates with tinycore.py.
+Use --extensions for the native build or --arithmetic-only on both the native
+build and this checker. Use --engine rtl for the one-bank runner.
 """
 import argparse
 import hashlib
@@ -720,6 +720,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--software", type=Path, required=True)
     parser.add_argument("--native", type=Path, required=True)
+    parser.add_argument("--arithmetic-only", action="store_true",
+                        help="expect a native template built with r86chip-flags alone")
     parser.add_argument("--out", type=Path, default=ROOT / "r86chip/experiments/out/interpreter/checks")
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--engine", choices=("iss", "rtl", "both"), default="iss")
@@ -771,10 +773,14 @@ def main():
             assert report["status"] == 3 and report["marker"], (name, mode, report)
             assert report["jit_native_steps"] == 0, report
             assert report["bank_enters"] == 0, report
-            assert report["chip_extensions"] == int(mode == "native"), report
+            primitives = (2 if args.arithmetic_only else 1) if mode == "native" else 0
+            assert report["chip_extensions"] == primitives, report
             if mode == "native":
                 if name not in ("cold", "all-conditions"):
                     assert report["xalu_ops"] > 0, report
+            else:
+                assert report["xalu_ops"] == 0, report
+            if primitives == 1:
                 # These guests repeat a cached data access. Other guests may
                 # legitimately exercise only cold accesses or fetches.
                 if name not in ("cold", "store-smc", "rep-completion", "guest-fetch-wide-lanes"):
@@ -787,12 +793,12 @@ def main():
                 if name == "ea-cross-page-restart":
                     assert report["xea_ops"] > report["xea_hits"], report
             else:
-                assert report["xalu_ops"] == report["tlb_lookups"] == 0, report
+                assert report["tlb_lookups"] == 0, report
                 assert report["xld_ops"] == report["xld_hits"] == 0, report
                 assert report["xea_ops"] == report["xea_hits"] == 0, report
             if name == "guest-load-segment-change":
                 assert report["x86_fault_attempts"] == 1, report
-                if mode == "native":
+                if primitives == 1:
                     assert report["xld_hits"] >= 32, report
             if name in ("guest-fetch-nonflat-limit", "guest-fetch-wide-page-fault", "ea-cross-page-restart"):
                 assert report["x86_fault_attempts"] == 1, report

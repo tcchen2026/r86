@@ -69,7 +69,7 @@ pub const JIT_INVALIDATIONS: usize = CONFIG + 0xa8;
 pub const CPU_TSC: usize = CONFIG + 0xb0;
 pub const BOUNDARY_LEN: usize = CONFIG + 0xb8;
 pub const BOUNDARY_WORDS: usize = 16;
-/// Build identity, not a runtime execution-engine switch.
+/// Interpreter primitives. 0 software, 1 native arithmetic and memory, 2 arithmetic only.
 pub const CHIP_EXTENSIONS: usize = CONFIG + 0xc0;
 pub const X86_COMPLETED: usize = CONFIG + 0xf0;
 pub const X86_FAULT_ATTEMPTS: usize = CONFIG + 0xf8;

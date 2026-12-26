@@ -77,13 +77,19 @@ establish building blocks and a baseline, not a complete accelerated interpreter
 
 ## One interpreter, build-time leaf primitives
 
-There is one x86 fetch/decode/dispatch and one semantic implementation in
-`src/x86/interp.rs`, for all guest modes. `r86chip-native` statically selects
-hardware leaf operations inside that interpreter. It introduces neither a
-subset loop nor a second live guest state. Uncommon instructions use the same
-ordinary handlers. A TLB miss continues the current memory access through the
-existing software cache/walker/MMIO path; it does not interpret the x86
-instruction a second time.
+All guest modes use the same fetch, decode and dispatch loop in
+`src/x86/interp.rs`. On RV32 the [PC build](../experiments/B1_JIT.md)
+selects `r86chip-flags`. It uses chip arithmetic for interpreted
+instructions. Fetches and data accesses stay in software, leaving the
+hardware tables with the translator. Export bank 1 before interpreting.
+Services that resume a resident invocation must preserve its status.
+
+For standalone interpreter measurements, `r86chip-native` adds the
+memory primitives described below. A hardware miss continues the current
+access through the software cache, walker or MMIO handler. Each instruction
+is decoded once. [interpreter_checks.py](../experiments/interpreter_checks.py)
+compares either build with software. Pass `--arithmetic-only` for a
+`r86chip-flags` template.
 
 Bus instruction-origin attribution is a build-time diagnostic, selected by
 `bus-instruction-context`. The ordinary `host` build enables it; chip firmware
@@ -93,7 +99,7 @@ an otherwise unused diagnostic CS.base+EIP on every interpreted instruction.
 This is the same interpreter and bus implementation, with no runtime mode test.
 
 `Cpu` remains the EFLAGS owner. Supported arithmetic/logic/shift status setters
-calculate bits with a bounded XALU.C/XFGET sequence, loading CF for ADC/SBB
+use [a single XALU.C/XFGET block](../interp/mod.rs), loading CF for ADC/SBB
 and CF-preserving INC/DEC. XFGET merges status into the caller's control flags.
 The hardware flag registers are temporary calculation state, not an ABI across
 Rust calls. Setters still execute at the existing semantic commit point, after

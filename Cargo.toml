@@ -55,9 +55,10 @@ esp32p4 = ["jit-rv32"]
 jit-rv32-check = ["jit-rv32", "machine"]
 # Standalone, non-production FPGA instruction-set experiment.
 r86chip = ["jit"]
-# Compile the same x86 interpreter with chip arithmetic/translation primitives.
-# This selects code at build time; there is no second x86 execution loop.
-r86chip-native = ["r86chip", "machine"]
+# The PC interpreter uses the arithmetic unit without taking the JIT's TLB.
+r86chip-flags = ["r86chip", "machine"]
+# Standalone interpreter measurements also use the guest-memory primitives.
+r86chip-native = ["r86chip-flags"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }

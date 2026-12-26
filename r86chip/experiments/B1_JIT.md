@@ -32,7 +32,7 @@ cargo build --locked --release --no-default-features \
   --features host,mcu,clock-rate,r86chip --bin r86-run
 CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS="-C target-feature=+zba,+relax,+unaligned-scalar-mem" \
 CARGO_PROFILE_RELEASE_DEBUG=2 cargo rustc --locked --release --no-default-features \
-  --features machine,r86chip,clock-rate,mcu --bin r86chip-machine \
+  --features machine,r86chip-flags,clock-rate,mcu --bin r86chip-machine \
   --target riscv32im-unknown-none-elf -- -C link-arg=-Tr86chip/firmware/machine.ld \
   -C link-arg=--relax -C relocation-model=static
 FW=$CARGO_TARGET_DIR/riscv32im-unknown-none-elf/release/r86chip-machine

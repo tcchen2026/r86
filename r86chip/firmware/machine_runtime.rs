@@ -169,7 +169,14 @@ fn preloaded(limit: u64) -> ! {
         0,
         "unknown workload flags: rebuild inputs for the current firmware ABI"
     );
-    put(CHIP_EXTENSIONS, u32::from(cfg!(feature = "r86chip-native")));
+    let extensions = if cfg!(feature = "r86chip-native") {
+        1
+    } else if cfg!(feature = "r86chip-flags") {
+        2
+    } else {
+        0
+    };
+    put(CHIP_EXTENSIONS, extensions);
     #[cfg(feature = "r86chip-native")]
     unsafe {
         r86::chipinterp::native::configure_ram(GUEST as u32, (GUEST + GUEST_BYTES) as u32);

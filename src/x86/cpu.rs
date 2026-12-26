@@ -249,6 +249,7 @@ impl LazyFlags {
         }
     }
 
+    #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
     #[inline(always)]
     const fn pending(self) -> bool {
         self.kind != 0
@@ -265,7 +266,7 @@ impl LazyFlags {
     }
 
     #[inline(always)]
-    #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+    #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
     fn flag(self, previous: u32, mask: u32) -> bool {
         let op = self.kind & 15;
         let carry = self.kind & (1 << 6) != 0;
@@ -307,7 +308,7 @@ impl LazyFlags {
 
     // Full flag images are needed at explicit observations and batch
     // boundaries. Keep this calculation shared across those call sites.
-    #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+    #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
     fn materialized(self, previous: u32) -> u32 {
         (previous & !EFLAGS_STATUS_MASK)
             | 2
@@ -319,10 +320,10 @@ impl LazyFlags {
             | flag_bit(EFLAGS_OF, self.flag(previous, EFLAGS_OF))
     }
 
-    #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
+    #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
     #[inline(always)]
     fn chip_eflags_width<const WIDTH: u32>(self, previous: u32) -> u32 {
-        use crate::chipinterp::native::flags;
+        use crate::chipinterp::flags;
         let carry = (self.kind >> 6) & 1;
         match self.kind & 31 {
             Self::LOGIC => flags::<WIDTH, 1>(self.result, 0, 0, previous),
@@ -339,7 +340,7 @@ impl LazyFlags {
         }
     }
 
-    #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
+    #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
     #[inline(always)]
     fn chip_eflags(self, previous: u32) -> u32 {
         match self.kind >> 8 {
@@ -2189,7 +2190,7 @@ impl Cpu {
 
     #[inline(always)]
     pub fn flag(&self, mask: u32) -> bool {
-        #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+        #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
         if self.lazy_flags.pending() && (mask & EFLAGS_STATUS_MASK) != 0 {
             if mask.count_ones() == 1 {
                 return self.lazy_flags.flag(self.eflags, mask);
@@ -2201,11 +2202,11 @@ impl Cpu {
 
     #[inline(always)]
     pub fn effective_eflags(&self) -> u32 {
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
+        #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
         {
             return self.eflags | 2;
         }
-        #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+        #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
         if self.lazy_flags.pending() {
             self.lazy_flags.materialized(self.eflags)
         } else {
@@ -2215,7 +2216,7 @@ impl Cpu {
 
     #[inline]
     pub fn materialize_flags(&mut self) {
-        #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+        #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
         if self.lazy_flags.pending() {
             self.eflags = self.lazy_flags.materialized(self.eflags);
             self.lazy_flags = LazyFlags::NONE;
@@ -2344,11 +2345,11 @@ impl Cpu {
     /// or live hardware flag value crosses a Rust call.
     #[inline(always)]
     fn install_flags(&mut self, flags: LazyFlags) {
-        #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+        #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
         {
             self.lazy_flags = flags;
         }
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
+        #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
         {
             self.eflags = flags.chip_eflags(self.eflags | 2);
         }
@@ -2634,14 +2635,14 @@ fn flat_data_segment(cache: SegmentCache, write: bool) -> bool {
 }
 
 #[inline(always)]
-#[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+#[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
 fn parity8(value: u8) -> bool {
     let folded = value ^ (value >> 4);
     ((0x9669u16 >> (folded & 0x0f)) & 1) != 0
 }
 
 #[inline]
-#[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
+#[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
 fn flag_bit(mask: u32, set: bool) -> u32 {
     mask & 0u32.wrapping_sub(set as u32)
 }

@@ -1,10 +1,53 @@
 //! Build-time chip primitives for the one x86 interpreter in `src/x86/interp.rs`.
 //! This module owns no x86 decoder, dispatch loop, GPR frame or fallback engine.
-//! Ordinary builds use software operations; RV32 `r86chip-native` builds replace
-//! selected operations with instructions defined by the Rust ISS in sim/rv32.rs.
+//! On RV32, `r86chip-flags` selects chip arithmetic. `r86chip-native` adds
+//! guest memory operations. The Rust ISS in sim/rv32.rs defines both.
+
+#[cfg(all(
+    feature = "r86chip-flags",
+    target_arch = "riscv32",
+    not(target_os = "none")
+))]
+compile_error!("r86chip interpreter primitives require the single-hart bare-metal firmware");
 
 #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
 pub mod native;
+
+/// Compute EFLAGS in a single asm block. Load CF only when it is consumed
+/// or preserved. XALU.C discards the already computed result and XFGET
+/// merges status into the control flags. Use only in the interpreter,
+/// outside any resident bank-1 invocation.
+#[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
+#[inline(always)]
+pub(crate) fn flags<const WIDTH: u32, const OP: u32>(
+    lhs: u32,
+    rhs: u32,
+    carry: u32,
+    previous: u32,
+) -> u32 {
+    let status;
+    unsafe {
+        if OP == 2 || OP == 3 || OP & 32 != 0 {
+            core::arch::asm!(
+                ".insn r 0x0b, 4, 0, x0, {carry}, x0",
+                ".insn r 0x0b, {width}, {op}, x0, {lhs}, {rhs}",
+                ".insn r 0x0b, 5, 0, {status}, {previous}, x0",
+                width = const WIDTH, op = const (OP | 8),
+                lhs = in(reg) lhs, rhs = in(reg) rhs, carry = in(reg) carry,
+                previous = in(reg) previous, status = lateout(reg) status, options(nostack, nomem),
+            );
+        } else {
+            core::arch::asm!(
+                ".insn r 0x0b, {width}, {op}, x0, {lhs}, {rhs}",
+                ".insn r 0x0b, 5, 0, {status}, {previous}, x0",
+                width = const WIDTH, op = const (OP | 8),
+                lhs = in(reg) lhs, rhs = in(reg) rhs,
+                previous = in(reg) previous, status = lateout(reg) status, options(nostack, nomem),
+            );
+        }
+    }
+    status
+}
 
 /// Firmware observation counters, not architectural CPU state or guest time.
 /// Only r86chip builds contain them. Native counts include the instructions

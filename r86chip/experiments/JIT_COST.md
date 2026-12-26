@@ -360,6 +360,31 @@ At 950M the matched RTL window falls from 23,346,685 to 22,181,428 clocks
 (−4.99%) with 81,420 versus 81,896 external bursts. Both runs complete
 524,287 x86 instructions under the 48+8 RAM model.
 
+### Interpreter arithmetic alongside translation
+
+Use the [32 MiB Windows 98 workload](B1_JIT.md) through the drag.
+Each build matched 300,133 CPU observations, guest RAM and the final
+frame. Compare each row with its predecessor. The sample column lists
+the starts in millions of steps. Sum the clocks for those windows
+under 48+8 RAM. The sample sets differ between rows.
+
+| Build | Whole-run RV32 words | Sample starts | Prior clocks | New clocks | Change |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `c6bcd34` | 39,470,897,800 | — | — | — | — |
+| `d493972` skip unused SB16 output | 38,812,013,233 | 830 | 21,356,309 | 17,607,318 | −17.55% |
+| `a475967` GCMP and predictor timing | 38,797,658,959 | 550, 620 | 6,740,854 | 6,516,695 | −3.33% |
+| `bd7cf79` memory POP and bit strings | 38,259,579,668 | 130, 1040 | 92,621,473 | 91,645,741 | −1.05% |
+| `r86chip-flags` | 37,227,353,538 | 110, 130 | 90,013,621 | 87,291,857 | −3.02% |
+
+GCMP saves 5.93% of retired words in the two comparison loops and
+0.04% over the full run. The last row keeps the same 919,578,809
+translated guest instructions. It uses chip status operations for the
+remaining interpreted instructions. Bursts rise from 26,253 to 27,048
+in its two windows. Linked interpreter text falls from 344,468 to
+334,016 bytes. Including CPU and leaf helpers, the body occupies
+341,016 bytes, above the [256 KiB objective](../design/INTERPRETER.md).
+The firmware has 838,816 bytes of text and 352,444 of read-only data.
+
 ### 128 MiB guest reference
 
 The following reference uses `b93ccff` with 128 MiB guest RAM.

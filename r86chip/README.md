@@ -132,8 +132,9 @@ Verilator, Icarus, GW5A-capable Yosys and the Rust
   to the same Rust memory operation. Stores retain shared write notifications;
   fused XSW remains a separately tested hardware building block.
 - Keep **one x86 interpreter and one semantic implementation**. All x86 modes
-  share `src/x86/interp.rs`; select chip leaf primitives at build time with
-  `r86chip-native`. Do not introduce a second assembly decoder/dispatch loop,
+  share `src/x86/interp.rs`. Select arithmetic with `r86chip-flags` or
+  arithmetic and memory with `r86chip-native` at build time. Do not introduce
+  a second assembly decoder/dispatch loop,
   an accelerated-subset engine, a second live GPR/flags frame, or whole-x86-step
   fallback between interpreters. Uncommon instructions remain handlers in the
   same interpreter. A memory miss continues that operation through the existing

@@ -25,8 +25,10 @@ CR3 and register observations after each slice. See [the ABI](../firmware/machin
 Without it, the firmware must print the requested marker and stop with
 status 3. A prefix establishes no complete boot or Lua result.
 
-Select `--extensions` for interpreter leaf primitives or `--jit` for
-bank-1 translation. JIT execution must have a positive native step and
+Select `--extensions` for standalone interpreter arithmetic and memory.
+Use `--arithmetic-only` to keep memory in software. This also works with
+`--jit` to reproduce the [Windows](B1_JIT.md) division of work between
+the interpreter and translator. JIT execution must have a positive native step and
 invocation count. `--lua` adds the [Lua workload](workloads/verify.lua),
 requires its marker for completion and checks JIT user execution on a full
 run. The independent [interpreter goal](../design/INTERPRETER.md) counts

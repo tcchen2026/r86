@@ -68,6 +68,8 @@ def finish(args, metadata):
             passed = passed and report.get("jit_user_steps", 0) > 0
     if metadata.get("extensions"):
         passed = passed and report.get("chip_extensions") == 1
+    if metadata.get("arithmetic_only"):
+        passed = passed and report.get("chip_extensions") == 2
     if passed and metadata.get("reference"):
         comparison = compare_machine.compare(args.out, prefix=prefix)
         if not comparison["passed"]:
@@ -93,7 +95,9 @@ def main():
     parser.add_argument("--x86-steps", type=int, default=1_300_000_000)
     parser.add_argument("--lua", action="store_true", help="require the guest Lua arithmetic, coroutine and file-I/O workload")
     parser.add_argument("--jit", action="store_true", help="enable the experimental same-core B1 translator")
-    parser.add_argument("--extensions", action="store_true", help="compile the same interpreter with chip EFLAGS/TLB primitives")
+    primitives = parser.add_mutually_exclusive_group()
+    primitives.add_argument("--extensions", action="store_true", help="use chip EFLAGS and memory in the interpreter")
+    primitives.add_argument("--arithmetic-only", action="store_true", help="use chip EFLAGS, leave the TLB to the translator")
     parser.add_argument("--rf-banks", type=int, choices=(1, 2), help="RTL RF banks (default: 1; the B1 JIT requires 2)")
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--histogram", action="store_true", help="write cumulative translation counters at the endpoint")
@@ -115,7 +119,12 @@ def main():
     if args.latency < 0:
         parser.error("negative RAM latency")
     args.out.mkdir(parents=True, exist_ok=True)
-    features = "machine,r86chip" + (",r86chip-native" if args.extensions else "")
+    if args.extensions:
+        features = "machine,r86chip-native"
+    elif args.arithmetic_only:
+        features = "machine,r86chip-flags"
+    else:
+        features = "machine,r86chip"
     firmware_env = os.environ.copy()
     firmware_env.setdefault("CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS",
                             "-C target-feature=+zba,+relax,+unaligned-scalar-mem")
@@ -148,7 +157,8 @@ def main():
     inputs = [args.iso, args.out / "firmware.elf", args.out / "guest.ram", args.out / "config.bin"]
     metadata = dict(engine="iss", native_ram_mib=512, x86_ram_mib=128,
                     rf_banks=args.rf_banks, histogram=args.histogram,
-                    lua=args.lua, jit=args.jit, extensions=args.extensions, boundaries=args.boundaries, reference=args.reference,
+                    lua=args.lua, jit=args.jit, extensions=args.extensions, arithmetic_only=args.arithmetic_only,
+                    boundaries=args.boundaries, reference=args.reference,
                     lua_packages=lua_assets.PACKAGES if args.lua else {},
                     boot="host-decompressed direct kernel; RV32IM/B1 firmware",
                     limits=dict(seconds=args.seconds, rv_steps=args.rv_steps,
