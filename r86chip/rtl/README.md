@@ -23,7 +23,8 @@ read-during-write mode is required in hardware.
 The Gowin flow uses Yosys with GW5A support and local copies of its library
 files. Repairs and mapped primitive counts are reported in `area.json`.
 `--pnr` adds a three-pin timing probe for GW5AST-138C with registers on
-all inputs and outputs. Inspect `route.json` for occupied LUT4 sites and the
-clock estimate. The probe is a timing experiment. It has no boot loader,
+all inputs and outputs. It checks the [core LUT4 budget](../README.md)
+and clock constraint in `route.json`. It reports block RAM against device
+capacity separately. The probe is a timing experiment. It has no boot loader,
 DDR PHY or video output. See [measurements](../experiments/RTL_NATIVE.md)
 and [validation commands](../experiments/README.md).

@@ -20,6 +20,7 @@ RTL = Path(__file__).resolve().parents[1] / "rtl"
 
 
 I_BITS, D_BITS = 11, 11
+CORE_LUT4_BUDGET = 15_000
 
 
 def generate(out, bits=I_BITS, banks=2, data_bits=D_BITS):
@@ -150,8 +151,18 @@ stat
                         "--vopt", "cst=board.cst", "--json", "probe.json", "--router", "router2", "--freq", "60",
                         "--timing-allow-fail", "--seed", str(seed), "--report", "route.json"], cwd=out,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
-    routed = json.loads((out / "route.json").read_text())
-    print(f"Timing probe including registered I/O, seed {seed}", routed["utilization"]["LUT4"], routed["fmax"])
+    check_route(json.loads((out / "route.json").read_text()), seed)
+
+
+def check_route(routed, seed):
+    # nextpnr's available LUT count describes the entire device.
+    usage = routed["utilization"]
+    sites = usage["LUT4"]["used"]
+    ram = usage["BSRAM"]
+    print(f"Registered probe seed {seed}, {sites:,}/{CORE_LUT4_BUDGET:,} core LUT4 sites, "
+          f"{ram['used']}/{ram['available']} device BSRAMs", routed["fmax"])
+    if sites > CORE_LUT4_BUDGET:
+        raise ValueError(f"probe exceeds the core budget by {sites - CORE_LUT4_BUDGET:,} LUT4 sites")
     if not routed["fmax"] or any(t["achieved"] < t["constraint"] for t in routed["fmax"].values()):
         raise ValueError("timing probe missed the clock constraint")
 
