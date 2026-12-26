@@ -437,6 +437,7 @@ fn expand_down_checks_first_and_last_offset_before_linear_wrap() {
 fn changed_context_retires_page_and_segment_proofs() {
     for (control, identity) in [
         (0x37, 17),
+        (0x07, 17),
         (0x33, 17),
         (0x37, 18),
         (1, 17),
@@ -473,6 +474,58 @@ fn changed_context_retires_page_and_segment_proofs() {
     mapping(&mut c, &mut m, 0x4000, 0x10003);
     execute(&mut c, &mut m, r(0x5b, 6, 0, 3, 4, 3));
     assert_eq!(m.read(0x10004, 32), 0xa1b2c3d4);
+}
+
+#[test]
+fn cpl_switch_preserves_only_private_data_pages() {
+    for control in [7, 0x17, 0x27] {
+        let (mut c, mut m) = setup();
+        configure(&mut c, &mut m, 1, 0, 0x5000, 0x11009, 0);
+        configure(&mut c, &mut m, 5, 0, control, 17, 0);
+        for mode in [2, 6, 10, 14] {
+            execute(&mut c, &mut m, r(0x2b, 0, 5, 3, mode, 0));
+            assert_eq!(c.x[5], u32::MAX);
+        }
+        configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+        for (address, mode, expected) in [
+            (0x4004, 14, 0x10004),  // original user RMW
+            (0x4004, 10, u32::MAX), // fetch retired
+            (0x5004, 2, 0x11004),
+            (0x5004, 6, u32::MAX), // limited write retired
+        ] {
+            c.x[3] = address;
+            execute(&mut c, &mut m, r(0x2b, 0, 5, 3, mode, 0));
+            assert_eq!(c.x[5], expected);
+        }
+        // Restoring DS must not expose a supervisor store at CPL3.
+        configure(&mut c, &mut m, 5, 0, control, 17, 0);
+        mapping(&mut c, &mut m, 0x6000, 0x12007);
+        configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+        c.x[3] = 0x6004;
+        configure(&mut c, &mut m, 6, 3, 0, u32::MAX, 3);
+        service_vector(&mut c, &mut m);
+        execute(&mut c, &mut m, r(0x5b, 6, 0, 3, 4, 3));
+        assert_eq!(c.guest_service[3], 4);
+        assert_eq!(m.read(0x12004, 32), 0);
+    }
+}
+
+#[test]
+fn cpl_switch_cannot_recover_revoked_or_replaced_grants() {
+    for how in 0..5 {
+        let (mut c, mut m) = setup();
+        configure(&mut c, &mut m, 5, 0, 7, 17, 0);
+        match how {
+            0 => execute(&mut c, &mut m, r(0x2b, 2, 0, 3, 0, 0)),
+            1 => execute(&mut c, &mut m, r(0x2b, 3, 0, 0, 0, 0)),
+            2 => mapping(&mut c, &mut m, 0x4000, 0x11003),
+            3 => configure(&mut c, &mut m, 5, 0, 7, 18, 0),
+            _ => configure(&mut c, &mut m, 5, 0, 3, 17, 0), // WP change
+        }
+        configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+        execute(&mut c, &mut m, r(0x2b, 0, 5, 3, 2, 0));
+        assert_eq!(c.x[5], u32::MAX);
+    }
 }
 
 #[test]

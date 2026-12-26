@@ -903,6 +903,104 @@ fault_handler:
 """
 
 
+USER_SETUP = (interrupt_tables(14, "fault_handler")
+              + PAGING.replace("mov eax, 3", "mov eax, 7")
+                      .replace("0x4003", "0x4007").replace("0x5003", "0x5007")
+              + """
+    ; Add ring-3 code/data and a 32-bit TSS to the real descriptor table.
+    mov dword [0x6020], 0x0000ffff
+    mov dword [0x6024], 0x00cffb00
+    mov dword [0x6028], 0x0000ffff
+    mov dword [0x602c], 0x00cff300
+    mov dword [0x6030], 0xb0000067
+    mov dword [0x6034], 0x00008900
+    mov word [0x6200], 55
+    lgdt [0x6200]
+    mov dword [0xb004], 0x1f0000
+    mov word [0xb008], 0x18
+    mov word [0xb066], 0x68
+    mov ax, 0x30
+    ltr ax
+""")
+ENTER_USER = """
+    push dword 0x2b
+    push dword 0x200000
+    push dword 2
+    push dword 0x23
+    push dword user_start
+    iretd
+user_start:
+    mov ax, 0x2b
+    mov ds, ax
+    mov es, ax
+"""
+
+
+# Remap the user's warm page while CPL 0 is active. The final return
+# probes a warm supervisor page from the same user load instruction.
+CASES["cpl-data"] = USER_SETUP + """
+    mov word [0x7180], service
+    mov dword [0x7182], 0xee000010
+    mov word [0x7186], 0
+    mov dword [0x5800], 0xa003
+    mov dword [0x5804], 0xc007
+    mov dword [0xa000], 0
+    mov dword [0xc000], 0x11223344
+    mov dword [0xd000], 0x55667788
+    mov esi, 0x601000
+    mov edi, 0x11223344
+    xor ebp, ebp
+""" + ENTER_USER + """
+user_loop:
+    mov ecx, 64
+read_user:
+    mov ebx, [esi]
+    cmp ebx, edi
+    jne bad
+    dec ecx
+    jnz read_user
+    int 0x30
+    jmp user_loop
+bad:
+    mov ebp, -1
+    int 0x30
+service:
+    cmp ebp, 1
+    ja fail
+    mov ecx, 64
+.warm:
+    inc dword [0x600000]
+    dec ecx
+    jnz .warm
+    inc ebp
+    cmp ebp, 2
+    je .supervisor
+    mov dword [0x5804], 0xd007
+    invlpg [0x601000]
+    mov edi, 0x55667788
+    iretd
+.supervisor:
+    mov esi, 0x600000
+    mov ebx, 0xdecafbad
+    iretd
+fault_handler:
+    cmp dword [esp], 5
+    jne fail
+    cmp dword [esp+4], read_user
+    jne fail
+    cmp dword [esp+8], 0x23
+    jne fail
+    cmp ebx, 0xdecafbad
+    jne fail
+    mov eax, cr2
+    cmp eax, 0x600000
+    jne fail
+    cmp dword [0xa000], 128
+    jne fail
+    jmp success
+"""
+
+
 # A 16-bit caller enters a 32-bit interrupt gate. Later the 32-bit
 # caller temporarily uses a 16-bit stack. The instruction after MOV SS
 # belongs to the interrupt shadow even when the JIT becomes eligible.

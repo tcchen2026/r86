@@ -15,7 +15,7 @@ pub struct TlbStats {
     pub(super) memory: [[u64; 7]; 4],
     // Rows: proposed R/W/X bits. Columns follow fill_outcomes in json().
     pub(super) fill: [[u64; 6]; 8],
-    // Old rights -> new rights, for equal linear AND native pages, or a tag
+    // Old rights -> new rights, for equal CPL, linear and native pages, or a tag
     // collision respectively. Equal mappings can still revoke permissions.
     pub(super) same_mapping_rights: [[u64; 8]; 8],
     pub(super) collision_rights: [[u64; 8]; 8],
@@ -60,7 +60,7 @@ impl TlbStats {
         let outcome = match (old, new) {
             (_, None) => 0,
             (None, Some(_)) => 1,
-            (Some(a), Some(b)) if a.linear_page != b.linear_page => {
+            (Some(a), Some(b)) if a.linear_page != b.linear_page || a.cpl != b.cpl => {
                 self.collision_rights[a.rights as usize][b.rights as usize] += 1;
                 2
             }

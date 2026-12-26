@@ -21,6 +21,15 @@ republish affected descriptors. Context changes, invalidation and
 [write watches](CODE_CACHE.md) revoke stale proofs. The device aperture
 can never serve as guest RAM.
 
+[Engine::sync](../jit/runtime.rs) publishes the low word of the mapping
+epoch as the address-space identity. A change in the high word forces a
+translation flush. At a protected-mode CPL change, revoke jump and fetch
+proofs, republish all segments and drop the limited write. The data
+table can retain page grants tagged with the original CPL. A fill or
+INVLPG replaces or revokes the indexed row even when a different CPL is
+active. Consume pending invalidations independently of the CPL change.
+The [interpreter scope](../interp/native.rs) still flushes at entry.
+
 For the PC, the data window starts one MiB before RAM. Only
 [direct_page](../../src/devices/vga.rs) can grant a whole video page.
 A changed VGA generation revokes the marked software rows and all chip
@@ -64,8 +73,8 @@ On watched RAM, [chip_store](../../src/machine.rs) requires every touched
 agrees with the write walk, XTFILL.D can preserve page reads and allow
 writes wholly inside the first such range. The software TLB keeps its
 read-only entry. This limited permission cannot extend to VGA or across a
-range boundary. The next data fill, XTINVAL or translation flush clears
-it. Before adding any [code dependency](CODE_CACHE.md), including a
+range boundary. The next data fill, XTINVAL, context change or translation
+flush clears it. Before adding any [code dependency](CODE_CACHE.md), including a
 negative entry or a revalidated block, firmware invalidates the last
 such linear address. This also handles physical aliases.
 

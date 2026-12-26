@@ -17,7 +17,8 @@ import shutil
 import struct
 import subprocess
 
-from jit_checks import CASES as SHARED_CASES, PAGING, ROOT, interrupt_tables, serial
+from jit_checks import (CASES as SHARED_CASES, ENTER_USER, PAGING, ROOT, USER_SETUP,
+                        interrupt_tables, serial)
 
 
 def conditions():
@@ -264,21 +265,7 @@ fault_handler:
 """
 
 
-CPL_CHANGE = """
-    ; Add ring-3 code/data and a 32-bit TSS to the real descriptor table.
-    mov dword [0x6020], 0x0000ffff
-    mov dword [0x6024], 0x00cffb00
-    mov dword [0x6028], 0x0000ffff
-    mov dword [0x602c], 0x00cff300
-    mov dword [0x6030], 0xb0000067
-    mov dword [0x6034], 0x00008900
-    mov word [0x6200], 55
-    lgdt [0x6200]
-    mov dword [0xb004], 0x1f0000
-    mov word [0xb008], 0x18
-    mov word [0xb066], 0x68
-    mov ax, 0x30
-    ltr ax
+CPL_CHANGE = USER_SETUP + """
     ; The outer page directory permits users, but this leaf is supervisor-only.
     mov dword [0x5800], 0xa003
     mov dword [0xa000], 0x11223344
@@ -286,16 +273,7 @@ CPL_CHANGE = """
     mov ebx, [0x600000]
     mov ebx, [0x600000]
     mov ebx, 0xdecafbad
-    push dword 0x2b
-    push dword 0x200000
-    push dword 2
-    push dword 0x23
-    push dword user_start
-    iretd
-user_start:
-    mov ax, 0x2b
-    mov ds, ax
-    mov es, ax
+""" + ENTER_USER + """
 faulting:
     mov ebx, [0x600000]
     ud2
@@ -413,9 +391,7 @@ CASES.update({
         mov dword [esp], tsc_after_fault
         iretd
     """,
-    "cpl-supervisor-proof": interrupt_tables(14, "fault_handler")
-        + PAGING.replace("mov eax, 3", "mov eax, 7").replace("0x4003", "0x4007").replace("0x5003", "0x5007")
-        + CPL_CHANGE,
+    "cpl-supervisor-proof": CPL_CHANGE,
     "cr3-data-remap": PAGING + DATA_REMAP,
     "eflags-widths-carry": flags_cases(),
     "cr0-wp-change": interrupt_tables(14, "fault_handler") + PAGING + WP_CHANGE,

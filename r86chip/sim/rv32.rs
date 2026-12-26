@@ -146,9 +146,9 @@
 //! entries (linear index 21:12, tag 31:22); fetch has four (index 13:12, tag 31:14).
 //! Fetch intent selects the fetch table; all other intents select data. There is
 //! no search of the other table on a miss. Software qualifies a mapping
-//! for the CURRENT guest access context before filling it. Entries contain no
-//! CR3, CPL, segment, PTE, guest-physical identity or page-walker state. The
-//! separately published context below invalidates entries when it changes.
+//! for the CURRENT guest access context before filling it. Data tags include
+//! the exact published CPL (zero before first context installation). Entries
+//! contain no CR3, segment, PTE, guest-physical identity or page-walker state.
 //!
 //! | Instruction | Encoding after opcode | Effect |
 //! |---|---|---|
@@ -174,7 +174,7 @@
 //! XTFILL.D with low twelve bits 9 grants page reads and writes confined
 //! to the single 64-byte range containing rs1. Both ends of a write or RMW
 //! must fit that range. The additional write proof belongs to the latest
-//! data fill only. Any legal data fill, XTINVAL or table flush revokes it.
+//! data fill only. Any legal data fill, XTINVAL, changed context or flush revokes it.
 //! A fetch fill leaves it intact. Software must revoke the proof before
 //! publishing code that depends on any byte of the range, including aliases.
 //!
@@ -200,9 +200,9 @@
 //! INVALIDATING its selected table's slot; the other table is untouched. It
 //! cannot publish a pointer into firmware/metadata.
 //! In-range pages are wholly contained because all bounds are page-aligned.
-//! Region changes always flush BOTH tables, even for identical bounds. Context
-//! changes and XTFLUSH also clear both. XTINVAL conservatively clears the two
-//! indexed slots, so an invalidation can evict unrelated colliders in either.
+//! Region changes and XTFLUSH always flush BOTH tables, even for identical
+//! bounds. XTINVAL clears both indexed slots regardless of the stored CPL.
+//! A new data fill likewise replaces the indexed slot across all CPLs.
 //!
 //! Firmware and r86's interpreter/JIT/device state use native physical addresses.
 //! Guest paging translates x86 linear -> x86 physical; firmware then resolves
@@ -234,10 +234,10 @@
 //!
 //! Firmware obligations (the table cannot derive these proofs from RV operands):
 //! - Qualify segmentation and the guest access context, including CPL/CR0.WP,
-//!   before using a hit. XTLOOK alone does not check segments/context; XLD/XSW
-//!   below consume published segment/context proofs. Flush on changed assumptions (CR3/control/privilege
-//!   changes, backing/A20/overlay changes or guest replacement). XTINVAL can
-//!   implement the cache part of guest INVLPG; a full flush is always allowed.
+//!   before using a hit. XTLOOK checks the data CPL tag but no segment.
+//!   XLD/XSW below consume published segment/context proofs. Publish CPL via
+//!   XGCTX. Flush on CR3, paging, backing/A20/overlay changes or guest
+//!   replacement. XTINVAL can implement guest INVLPG even for inactive CPLs.
 //! - Configure a disjoint native guest-RAM window, then fill only complete
 //!   ordinary-RAM pages within it with stable native backing. Complete
 //!   required page-table A/D effects first. Never speculate a write walk merely
@@ -311,8 +311,12 @@
 //! | XGRET rs1 | funct3=7, rd=rs2=0, funct7=2 | Leave active service; rs1=x0 retries saved native PC, otherwise jump to rs1 value |
 //!
 //! XGCTX control bits: PE=0, PG=1, WP=2, VM=3, CPL=5:4; other bits reserved zero.
-//! First installation or a CHANGED control/identity clears the TLB and ALL six
-//! segment proofs. Identical installation preserves them. Reset is unconfigured.
+//! First installation or a changed control/identity clears fetch entries, the
+//! limited write grant and ALL six segment proofs. Data entries also expire,
+//! except on a CPL-only change with PE=1 and VM=0. There a row becomes usable
+//! again at its original CPL until replaced or invalidated. The same linear
+//! page never supplies a proof to another CPL. Identical installation preserves
+//! all proofs. Reset is unconfigured.
 //! Software assigns a new identity when CR3, relevant CR4 state, A20, backing,
 //! debug/alignment-check conditions or other assumptions change. The numeric
 //! identity is a coherence token, NOT guest CR3 or a hardware ASID allocator.
@@ -590,6 +594,7 @@ struct GuestMapping {
     linear_page: u32,
     native_page: u32,
     rights: u32,
+    cpl: u32,
 }
 
 /// One guest access as XLD/XSW/XLDD/XSWD decode it. `span` selects the
@@ -793,24 +798,26 @@ impl Core {
             &self.guest_dtlb[..]
         };
         let mut entry = table[(linear >> 12) as usize & (table.len() - 1)]?;
+        if !fetch && entry.cpl != self.guest_context.unwrap_or_default().0 >> 4 {
+            return None;
+        }
         if !fetch && self.guest_write_line == Some(linear >> 6) && (linear & 63) + bytes <= 64 {
             entry.rights |= 2;
         }
         Some(entry)
     }
 
-    fn flush_guest_mappings(&mut self, diagnostic_kind: usize) {
+    fn invalidate_guest_mappings(&mut self, diagnostic_kind: usize, keep_data: bool) {
         if let Some(stats) = &mut self.tlb_stats {
-            stats.invalidate(
-                diagnostic_kind,
-                self.guest_dtlb
-                    .iter()
-                    .chain(self.guest_itlb.iter())
-                    .flatten()
-                    .count(),
-            );
+            let mut removed = self.guest_itlb.iter().flatten().count();
+            if !keep_data {
+                removed += self.guest_dtlb.iter().flatten().count();
+            }
+            stats.invalidate(diagnostic_kind, removed);
         }
-        self.guest_dtlb.fill(None);
+        if !keep_data {
+            self.guest_dtlb.fill(None);
+        }
         self.guest_write_line = None;
         self.guest_itlb.fill(None);
     }
@@ -1383,6 +1390,7 @@ impl Core {
                                 linear_page: a & !0xfff,
                                 native_page: page,
                                 rights: b & 7,
+                                cpl: self.guest_context.unwrap_or_default().0 >> 4,
                             });
                         if let Some(stats) = &mut self.tlb_stats {
                             stats.fill(table[slot], mapping, b & 7);
@@ -1408,15 +1416,18 @@ impl Core {
                         self.guest_itlb[index & (FETCH_ROWS - 1)] = None;
                     }
                     3 if d == 0 && a_reg == 0 && word >> 20 == 0 => {
-                        self.flush_guest_mappings(1);
+                        self.invalidate_guest_mappings(1, false);
                     }
                     4 if d == 0 && k == 0 && (a | b) & 0xfff == 0 && a <= b => {
                         self.guest_region = (a, b);
-                        self.flush_guest_mappings(2);
+                        self.invalidate_guest_mappings(2, false);
                     }
                     5 if d == 0 && k == 0 && a & !0x3f == 0 => {
                         if self.guest_context != Some((a, b)) {
-                            self.flush_guest_mappings(3);
+                            let cpl_only = self.guest_context.is_some_and(|(control, identity)| {
+                                identity == b && a & 9 == 1 && (control ^ a) & 15 == 0
+                            });
+                            self.invalidate_guest_mappings(3, cpl_only);
                             self.guest_segments.fill(GuestSegment::default());
                         }
                         self.guest_context = Some((a, b));
@@ -1704,7 +1715,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0002,
+                            2 => 0x4232_0003,
                             _ => return Ok(Some(illegal)),
                         }
                     });

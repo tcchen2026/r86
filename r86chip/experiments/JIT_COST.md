@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,027 LUT1–4, 1,310 ALU, 2,906 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,049 LUT1–4, 1,310 ALU, 2,908 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -42,6 +42,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Native unaligned RAM | 87 | 10,851 | 3,226 | 317 | 77.80 |
 | Four data ways | 86 | 10,984 | 3,262 | 322 | 68.81 |
 | Four data ways | 87 | 10,959 | 3,262 | 322 | 81.41 |
+| Data CPL tags | 86 | 11,010 | 3,264 | 322 | 71.62 |
+| Data CPL tags | 87 | 11,003 | 3,264 | 322 | 66.50 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -291,6 +293,35 @@ the 48+8 RAM model. Bursts count external fills and dirty evictions.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Windows 98 at 710, 1,120, 1,140 | 86,519,063 | 85,368,844 | −1.33% | 143,838 | 135,510 |
 | Windows 2000 at 3,800, 6,260 | 92,588,256 | 90,998,211 | −1.72% | 277,454 | 266,330 |
+
+### Windows 2000 disk writes
+
+From reset through the drag, `326f2e4` and `3a6758b` complete
+6,150,667,127 x86 instructions in 6,270,196,608 steps. Both match
+1,536,654 CPU observations, guest RAM and the final frame. Total RV32
+words fall from 201,285,407,743 to 166,218,401,081. This includes the
+startup changes, the new compiler flags and batched IDE writes.
+
+The later system also uses four data ways. The 6,110M window spends
+much of the earlier run issuing individual HDD data writes. Both runs
+transfer identical disk words, including their order and values. Use
+the 48+8 RAM model for both. The host supplies no disk latency.
+
+| Start (M steps) | Disk words | `326f2e4` clocks | `3a6758b` clocks | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,800 | 111,843 | 43,290,142 | 40,472,759 | −6.51% |
+| 6,110 | 74,949 | 82,459,615 | 29,350,497 | −64.41% |
+| 6,260 | 4,128 | 49,300,142 | 46,478,288 | −5.72% |
+
+### Data page reuse across privilege changes
+
+Compare `3a6758b` with [CPL-tagged data pages](../design/GUEST_MEMORY.md).
+The first 960M Windows 2000 steps complete 840,822,626 x86 instructions.
+Total native words fall from 29,918,751,810 to 29,819,873,685 (−0.33%).
+At 950M, frequent transitions between CPL 0 and 3 make reuse valuable.
+The 524,287-instruction window takes 24,814,827 versus 24,050,923 clocks
+(−3.08%) with the 48+8 RAM model. External bursts rise from 83,252 to
+84,172. This comparison changes firmware and hardware together.
 
 ### 128 MiB guest reference
 

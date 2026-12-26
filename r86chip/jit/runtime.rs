@@ -181,18 +181,22 @@ impl Engine {
         let ac = cpu.eflags & cpu.cr0 & (1 << 18) != 0;
         if self.mapping != Some(next) {
             self.revoke_jumps();
-            if self.mapping.is_none() {
+            if let Some(old) = self.mapping {
+                // XGCTX sees only the low word of the mapping epoch.
+                if old.epoch >> 32 != next.epoch >> 32 {
+                    native::flush_data();
+                }
+            } else {
                 let (start, end) = bus.chip_data_bounds();
                 native::region(start, end);
                 native::literals();
-            } else {
-                // Also covers identical low 32 bits after epoch rollover.
-                native::flush_data();
             }
             native::context(control, next.epoch as u32);
             self.mapping = Some(next);
             changed = 0x3f;
-        } else if let Some((base, mask)) = invalidated {
+        }
+        // A CPL change can retain data rows for the previous privilege.
+        if let Some((base, mask)) = invalidated {
             self.invalidate(base, mask);
         }
         if self.alignment_check != ac {

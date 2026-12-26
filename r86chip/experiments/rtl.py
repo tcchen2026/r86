@@ -102,6 +102,8 @@ def reference(image, banks, fault_pc=-1):
     def permits(mapping, address, width, required):
         if mapping is None or mapping[0] != address // 4096:
             return False
+        if mapping[3] != (guest_context or (0, 0))[0] >> 4:
+            return False
         rights = mapping[2]
         if write_line is not None and write_line <= address and address + width <= write_line + 64:
             rights |= 2
@@ -291,7 +293,8 @@ def reference(image, banks, fault_pc=-1):
                     index = address // 4096 % (4 if f7 else 1024)
                     table.pop(index, None)
                     if guest_base <= page * 4096 < guest_limit:
-                        table[index] = (address // 4096, page * 4096, offset & 7)
+                        table[index] = (address // 4096, page * 4096, offset & 7,
+                                        (guest_context or (0, 0))[0] >> 4)
                         if offset == 9:
                             write_line = address & ~63
                 elif f3 == 2:
@@ -323,7 +326,10 @@ def reference(image, banks, fault_pc=-1):
                     if context[0] >= 64:
                         illegal()
                     if context != guest_context:
-                        guest_maps.clear()
+                        if (guest_context is None or context[1] != guest_context[1]
+                                or context[0] & 9 != 1
+                                or context[0] % 16 != guest_context[0] % 16):
+                            guest_maps.clear()
                         guest_fetch_maps.clear()
                         write_line = None
                         guest_segments = [(0, 0, 0)] * 6
@@ -494,7 +500,7 @@ def reference(image, banks, fault_pc=-1):
                     if f7 == 0:
                         value = reg(r1, 1)
                     elif f7 == 1 and r1 < 3:
-                        value = (reason, guest_return, 0x42320002)[r1]
+                        value = (reason, guest_return, 0x42320003)[r1]
                     else:
                         illegal()
                 elif f3 == 7 and bank == 0 and r2 == 0 and f7 == 0:
@@ -929,6 +935,38 @@ def guest_memory_cases():
         config(p, 5, ctl, token)  # identical context must preserve new proofs
         p.emit(custom(0x5b, 2, 5, 3, k=3))
     result.append(finish_service(p, "xguest_context", skip))
+
+    p = setup(); vector(p)
+    # Different CPLs collide in L1 but occupy separate data table slots.
+    # Test the hit paths as well as L2 refill after each change.
+    def probe_page(address):
+        p.li(3, address)
+        for mode in (2, 6, 10, 14):
+            p.emit(it(0x2b, 6, 0, 3, mode))
+        p.emit(custom(0x5b, 2, 5, 3, k=3))
+
+    probe_page(0x4004)
+    config(p, 5, 7, 17); segment(p)
+    probe_page(0x4004)
+    config(p, 1, 0x14004, 0x11003)
+    probe_page(0x14004)
+    config(p, 5, 0x37, 17); segment(p)
+    probe_page(0x14004)
+    probe_page(0x4004)
+    config(p, 5, 7, 17); segment(p)
+    probe_page(0x4004)
+    probe_page(0x14004)
+    p.li(3, 0x4004); p.emit(it(0x2b, 0, 2, 3, 0))
+    config(p, 5, 0x37, 17); segment(p)
+    probe_page(0x4004)
+    config(p, 5, 7, 18); segment(p)
+    probe_page(0x14004)
+    config(p, 1, 0x4004, 0x10009)
+    probe_page(0x4004)
+    config(p, 5, 0x37, 18)
+    config(p, 5, 7, 18); segment(p)
+    probe_page(0x4004)  # read survives, limited write does not
+    result.append(finish_service(p, "xguest_cpl", skip))
 
     p = setup(); vector(p)
     for base, limit, offset in ((0, 0x4007, 0x4004), (0, 0x4006, 0x4004),

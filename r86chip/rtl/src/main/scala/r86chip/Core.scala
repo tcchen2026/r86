@@ -73,12 +73,12 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val exitReason = RegInit(0.U(12.W))
   val guestFlags = RegInit(0.U(32.W))
   val pendingFlags = RegInit(0.U(32.W))
-  // Guest data mappings: l2 is the architectural table, 1024 rows (tag10,
-  // page20, R/W2) in block RAM; l1 is a 16-row replica (tag16,
-  // page20, R/W2) read inside A. The copies share an epoch. A refilled
+  // Guest data mappings: l2 is the architectural table, 1024 rows (CPL2,
+  // tag10, page20, R/W2) in block RAM. l1 is a 16-row replica (CPL2,
+  // tag16, page20, R/W2) read inside A. The copies share an epoch. A refilled
   // l1 row is live only until l2 replaces it or either table is flushed.
-  val l1 = Module(new LutRam(4, 46))
-  val l2 = new EpochTable(clock, 10, 32)
+  val l1 = Module(new LutRam(4, 48))
+  val l2 = new EpochTable(clock, 10, 34)
   // Only the most recent data fill can add a 64-byte write proof
   // to a read-only row. Both translation tables keep page rights.
   val writeLineValid = RegInit(false.B)
@@ -97,6 +97,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val tick = RegInit(0.U(32.W))
   val guestContextValid = RegInit(false.B)
   val guestControl = RegInit(0.U(6.W))
+  val guestCpl = guestControl(5, 4)
   val guestIdentity = RegInit(0.U(32.W))
   val segments = Module(new LutRam(3, 64))
   val csBase = Reg(UInt(32.W))
@@ -408,7 +409,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   jt.readIndex := Mux(hold, mA(9, 0), opA(9, 0))
 
   // First-level row and fetch-row answer, compared in M.
-  val mL1Tag = Reg(UInt(16.W))
+  val mL1Tag = Reg(UInt(18.W))
   val mL1Rights = Reg(UInt(2.W))
   val mL1Epoch = Reg(UInt(8.W))
   val mFetchPresent = Reg(Bool())
@@ -437,9 +438,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
     mRD := aDest
     mAddr := address
     mLinear := linear
-    mL1Tag := l1Slot(37, 22)
+    mL1Tag := l1Slot(39, 22)
     mL1Rights := l1Slot(1, 0)
-    mL1Epoch := l1Slot(45, 38)
+    mL1Epoch := l1Slot(47, 40)
     mFetchPresent := fetchPresent
     mFetchRight := itlbSlot(0)
     mLimit := aLimit
@@ -450,7 +451,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
 
   // ---- M: cache answer and guest qualification ----
   val contextOk = guestContextValid && guestControl(0) && !guestControl(3)
-  val l1Present = mL1Epoch === l2.epoch && mL1Tag === mLinear(31, 16)
+  val l1Present = mL1Epoch === l2.epoch && mL1Tag === Cat(guestCpl, mLinear(31, 16))
   def within(bits: Int): Bool = M.probeWidth === 0.U ||
     (M.probeWidth === 1.U && !mLinear(bits - 1, 0).andR) ||
     (M.probeWidth === 2.U && mLinear(bits - 1, 0) <= ((1 << bits) - 4).U)
@@ -480,7 +481,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     Mux(!segmentOk, 2.U(3.W), Mux(!mSpanOk, 3.U(3.W), Mux(!mTlbHit, 4.U(3.W), 0.U(3.W)))))
   val legalLoad = !M.gld || (mBank && M.readLegal)
   val walk = mWalk && Mux(M.guestMemory, legalLoad && contextOk && segmentOk, M.xtlook)
-  val refill = walk && l2.live && l2.payload(31, 22) === mLinear(31, 22)
+  val refill = walk && l2.live && l2.payload(33, 22) === Cat(guestCpl, mLinear(31, 22))
   val guestOk = !M.guestMemory || (legalLoad && mReason === 0.U)
   val slow = M.memory && guestOk && (mSplit || mAddr(31))
   val cached = M.memory && guestOk && !mSplit && !mAddr(31)
@@ -974,7 +975,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320002".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320003".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
@@ -1098,9 +1099,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val l1Epoch = WireDefault(0.U(8.W))
   l1.io.write_enable := l2.sweeping
   l1.io.write_addr := Mux(l2.sweeping, l2.row(3, 0), l1Index)
-  l1.io.write_data := Cat(l1Epoch, a(31, 16), b(31, 12), b(1, 0))
+  l1.io.write_data := Cat(l1Epoch, guestCpl, a(31, 16), b(31, 12), b(1, 0))
   l2.writeIndex := a(21, 12)
-  l2.writePayload := Cat(a(31, 22), b(31, 12), b(1, 0))
+  l2.writePayload := Cat(guestCpl, a(31, 22), b(31, 12), b(1, 0))
   jt.writeIndex := a(9, 0)
   jt.writePayload := Cat(a(31, 10), b(31, 2))
   ras.io.write_enable := false.B
@@ -1124,7 +1125,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   when(xLeaves && doRefill) {
     l1.io.write_enable := true.B
     l1.io.write_addr := xLinearPage(3, 0)
-    l1.io.write_data := Cat(l2.epoch, xLinearPage(19, 4), xRow)
+    l1.io.write_data := Cat(l2.epoch, guestCpl, xLinearPage(19, 4), xRow)
   }
   when(commit && serviceEnter) {
     serviceRecord(0) := xPC
@@ -1162,7 +1163,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }
     // A dead translation must not be reachable through the return stack.
     when(jtFlush || jtInvalidate) { rasCount := 0.U }
-    val flushTables = WireDefault(tlbFlush || tlbRegion)
     when(tlbFill) {
       // The native aperture is checked when a mapping is published, so no
       // range check sits in the hit path.
@@ -1188,19 +1188,19 @@ class Core(banks: Int, d: CacheShape) extends Module {
       guestBasePage := a(31, 12)
       guestLimitPage := b(31, 12)
     }
+    val newSpace = !guestContextValid || guestIdentity =/= b || guestControl(3, 0) =/= a(3, 0)
+    val changed = contextWrite && (newSpace || guestCpl =/= a(5, 4))
     when(contextWrite) {
-      when(!guestContextValid || guestControl =/= a(5, 0) || guestIdentity =/= b) {
-        flushTables := true.B
-        segmentRights.foreach(_ := 0.U)
-      }
+      when(changed) { segmentRights.foreach(_ := 0.U) }
       guestContextValid := true.B
       guestControl := a(5, 0)
       guestIdentity := b
     }
-    when(flushTables) {
+    // Only data rows can survive a protected-mode CPL change.
+    when(tlbFlush || tlbRegion || changed) {
       writeLineValid := false.B
-      l2.flush := true.B
       guestITlbValid := 0.U
+      when(!changed || newSpace || !contextOk) { l2.flush := true.B }
     }
     when(segmentWrite) {
       when(rd === 1.U) { csBase := a; csLimit := b }

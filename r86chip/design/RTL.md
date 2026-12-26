@@ -56,7 +56,8 @@ also serves [Ea32.scala](../rtl/src/main/scala/r86chip/Ea32.scala) while X
 holds the younger word. XEA uses the inclusive CS span for the SIB and
 displacement, preserving the first failing read. The data table has a
 16-entry distributed replica. Its epoch comes from the 1,024-entry backing
-table. A replica miss can refill and replay without entering firmware. A
+table. Both tags include the two CPL bits. A replica miss can refill and
+replay without entering firmware only on a matching backing tag. A
 matching row with insufficient rights is final. A separate valid bit and
 26-bit tag qualify the latest fill's [limited write permission](GUEST_MEMORY.md)
 in M. Check both the linear address and the access width. Reset and epoch
