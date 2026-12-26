@@ -328,6 +328,11 @@ pub enum Op {
     Pop {
         dst: Register,
     },
+    #[cfg(feature = "r86chip")]
+    PopMemory {
+        address: Address,
+        bits: u8,
+    },
     Leave {
         bits: u8,
     },
@@ -396,6 +401,8 @@ impl Op {
             Self::Exchange { dst, .. } => dst.is_memory(),
             Self::Push { src, .. } => src.is_memory(),
             Self::Call { target, .. } => target.is_memory(),
+            #[cfg(feature = "r86chip")]
+            Self::PopMemory { .. } => true,
             Self::Pop { .. }
             | Self::PopAll { .. }
             | Self::PopSegment { .. }
@@ -407,6 +414,10 @@ impl Op {
     }
 
     pub fn writes_memory(self) -> bool {
+        #[cfg(feature = "r86chip")]
+        if matches!(self, Self::PopMemory { .. }) {
+            return true;
+        }
         #[cfg(a64_jit)]
         if let Self::X87 { kind, .. } = self {
             return kind.is_store();
@@ -874,6 +885,12 @@ impl Reader<'_> {
                 };
                 Op::Lea { dst, address }
             }
+            #[cfg(feature = "r86chip")]
+            0x8f if CHIP => match self.read_modrm(bits, segment)? {
+                (Value::Register(dst), _, 0) => Op::Pop { dst },
+                (Value::Memory { address, .. }, _, 0) => Op::PopMemory { address, bits },
+                _ => return None,
+            },
             0x58..=0x5f => Op::Pop {
                 dst: Register::encoded(opcode & 7, bits),
             },

@@ -586,16 +586,33 @@ impl Asm {
         self.flags(TARGET);
     }
     fn bit_test(&mut self, src: Value, index: Value, bits: u8, kind: u8) {
-        let value = match src {
-            Value::Register(reg) => guest(reg),
-            Value::Memory { address, .. } => {
+        let width = u32::from(bits / 8).trailing_zeros();
+        let value = match (src, index) {
+            (Value::Register(reg), _) => guest(reg),
+            (Value::Memory { address, .. }, Value::Register(reg)) => {
+                // A register indexes a signed bit string. Keep the adjusted
+                // offset in A through the write and mask only the bit below.
+                let base = self.offset(address, A);
+                if bits == 16 {
+                    self.i(0x13, R, guest(reg), 1, 16);
+                    self.i(0x13, R, R, 5, 0x400 | 20);
+                } else {
+                    self.i(0x13, R, guest(reg), 5, 0x400 | 5);
+                }
+                self.indexed(A, base, R, width as u8);
+                if address.bits == 16 {
+                    self.extend(A, 16, false);
+                }
+                let control = address.segment as u32 | (u32::from(kind != 0) << 3);
+                self.r(0x5b, width, control, L, A, 0);
+                L
+            }
+            (Value::Memory { address, .. }, _) => {
                 self.load(address, bits, false, kind != 0, L);
                 L
             }
             _ => unreachable!(),
         };
-        // Register-indexed memory bit strings need signed address adjustment
-        // and are left to the interpreter. Register bits wrap in the operand.
         match index {
             Value::Immediate(n) => {
                 let bit = n & u32::from(bits - 1);
@@ -624,9 +641,12 @@ impl Asm {
                 self.i(0x13, V, V, 4, !0);
             }
             self.r(0x33, [0, 6, 7, 4][kind as usize], 0, V, value, V);
-            match src {
-                Value::Register(reg) => self.write(reg, V, false),
-                Value::Memory { address, .. } => self.store(address, bits, V),
+            match (src, index) {
+                (Value::Register(reg), _) => self.write(reg, V, false),
+                (Value::Memory { address, .. }, Value::Register(_)) => {
+                    self.r(0x5b, width + 4, address.segment as u32, 0, A, V);
+                }
+                (Value::Memory { address, .. }, _) => self.store(address, bits, V),
                 _ => unreachable!(),
             }
         }
@@ -967,14 +987,7 @@ fn supported(op: Op) -> bool {
         | Op::ConditionalMove { .. }
         | Op::Exchange { .. }
         | Op::CompareExchange8 { .. }
-        | Op::BitTest {
-            src: Value::Register(_),
-            ..
-        }
-        | Op::BitTest {
-            index: Value::Immediate(_),
-            ..
-        }
+        | Op::BitTest { .. }
         | Op::Loop {
             counter_bits: 32, ..
         }
@@ -999,6 +1012,7 @@ fn supported(op: Op) -> bool {
         } => true,
         Op::Push { .. }
         | Op::Pop { .. }
+        | Op::PopMemory { .. }
         | Op::Call { bits: 32, .. }
         | Op::Return { bits: 32, .. } => true,
         Op::IndirectJump {
@@ -1544,6 +1558,17 @@ fn lower(
                 if dst.bits != 32 {
                     a.write(dst, result, false);
                 }
+            }
+            Op::PopMemory { mut address, bits } => {
+                // The destination sees post-pop ESP. Keep the old ESP live
+                // until both the stack load and the destination store succeed.
+                let size = u32::from(bits / 8);
+                if address.base == Some(4) {
+                    address.displacement = address.displacement.wrapping_add(size);
+                }
+                a.load(Address::stack(), bits, false, false, V);
+                a.store(address, bits, V);
+                a.add_imm(ESP, ESP, size);
             }
             Op::Leave { .. } => {
                 let stack = Address {

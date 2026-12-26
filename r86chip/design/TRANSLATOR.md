@@ -63,6 +63,12 @@ can intervene between the final probe and the stores. POPA reads the
 entire frame, including the skipped SP slot, before publishing any GPR.
 Both use the original ESP until the frame succeeds.
 
+POP to memory reads the old stack top and computes the destination
+with post-pop ESP. Commit ESP only after the store succeeds. For BT,
+BTS, BTR and BTC on memory, a register bit index is signed. Adjust the
+offset by whole operands, wrap to the address size, then check the
+segment and access rights. Publish CF after the last fallible access.
+
 Memory shifts and rotates by CL test the effective count before requesting
 write access. A zero count still reads. A nonzero whole turn of a byte
 or word updates CF and OF with no store. The interpreter handles those

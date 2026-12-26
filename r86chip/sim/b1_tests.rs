@@ -1116,6 +1116,41 @@ fn b1_split_branch_fetches_live_displacement_even_when_untaken() {
 }
 
 #[test]
+fn b1_pop_rm_uses_the_incremented_stack_only_for_the_destination() {
+    let regs = [0, 8, 0, 0, 0x5000, 0x6200, 0, 0];
+    let data = [(0x5000, 0x1234_abcd), (0x5004, 0xfeed_cafe)];
+    for bytes in [
+        &[0x8f, 0x04, 0x24][..],         // [esp]
+        &[0x66, 0x8f, 0x44, 0x4c, 0xfc], // word [esp+ecx*2-4]
+        &[0x64, 0x8f, 0x05, 0, 0, 0, 0], // fs:[0]
+        &[0x67, 0x8f, 0x46, 0],          // [bp]
+        &[0x8f, 0xc4],                   // esp
+        &[0x66, 0x8f, 0xc4],             // sp
+    ] {
+        differential_memory(bytes, regs, 0x8d7, 1, &data, [0, 0, 0, 0, 0x6000, 0]);
+    }
+    for invalid in [&[0x8f, 0x08][..], &[0xf0, 0x8f, 0x04, 0x24], &[0x8f, 4]] {
+        assert!(compile::block(invalid, 0x1000, 0, u32::MAX, 1).is_none());
+    }
+}
+
+#[test]
+fn b1_bit_strings_use_signed_indices_before_segment_translation() {
+    let data = [(0x5004, 0x8000_0001), (0x5008, 0x817e_7e81), (0, 1)];
+    for op in [0xa3, 0xab, 0xb3, 0xbb] {
+        for bit in [-33i32, -17, -1, 0, 16, 32] {
+            let mut regs = [0, bit as u32, 0, 0x4008, 0x4800, 0, 0, 0];
+            let bases = [0, 0, 0, 0, 0x1000, 0];
+            differential_memory(&[0x64, 0x0f, op, 0x0b], regs, 0x8d7, 1, &data, bases);
+            regs[1] ^= 0xa5a5_0000;
+            differential_memory(&[0x64, 0x66, 0x0f, op, 0x0b], regs, 0x202, 1, &data, bases);
+        }
+        let regs = [0, 32, 0, 0xfffc, 0x4800, 0, 0, 0];
+        differential_memory(&[0x67, 0x0f, op, 0x0f], regs, 0x8d7, 1, &data, [0; 6]);
+    }
+}
+
+#[test]
 fn b1_exchange_aliases_and_bit_flags_match_interpreter() {
     let mut seed = 0x18678abc;
     for register in 0..8 {

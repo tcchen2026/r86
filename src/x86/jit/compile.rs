@@ -2716,6 +2716,8 @@ pub fn block(
             }
             #[cfg(any(arm32_pm16, rv32_jit))]
             Op::Xlat { .. } => unreachable!("XLAT is emitted only by the ARM11 Win16 decoder"),
+            #[cfg(feature = "r86chip")]
+            Op::PopMemory { .. } => unreachable!("POP to memory is decoded only for r86chip"),
             Op::Branch { .. } => {}
             Op::Loop { counter_bits, .. } => {
                 if counter_bits == 16 {

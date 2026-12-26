@@ -1426,6 +1426,56 @@ CASES["rep-ranges"] = PAGING + """
     jmp success
 """
 
+# POP uses the new ESP for its store but must fault with the old ESP.
+# Negative bit indices reach the dword just below the destination.
+CASES["pop-memory-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov esp, 0xa004
+    mov edi, 0xb004
+    mov dword [edi-4], 0
+    mov edx, -1
+    xor ebx, ebx
+    mov ecx, 96
+again:
+    push 0x12345678
+faulting:
+    pop dword [esp+0x1000]
+    cmp esp, 0xa004
+    jne fail
+    cmp dword [edi], 0x12345678
+    jne fail
+    lock bts [edi], edx
+    jc fail
+    cmp dword [edi-4], 0x80000000
+    jne fail
+    lock btr [edi], edx
+    jnc fail
+    dec ecx
+    jnz again
+    cmp ebx, 1
+    je success
+    mov dword [0x402c], 0
+    invlpg [edi]
+    mov ecx, 1
+    jmp again
+fault_handler:
+    cmp esp, 0x9ff0
+    jne fail
+    cmp dword [esp], 2
+    jne fail
+    cmp dword [esp+4], faulting
+    jne fail
+    cmp dword [esp+16], 0x12345678
+    jne fail
+    mov eax, cr2
+    cmp eax, edi
+    jne fail
+    inc ebx
+    mov dword [0x402c], 0xb003
+    invlpg [edi]
+    add esp, 4
+    iretd
+"""
+
 # A mismatch stops before the missing page. An equal first byte reaches
 # the page fault and the original instruction restarts at the second pair.
 CASES["compare-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
