@@ -838,6 +838,8 @@ fn b1_system_boundaries_require_complete_valid_operands() {
         &[0x0f, 1, 0x3d, 0, 0, 0],
         &[0xf0, 0x0f, 1, 0x38],
         &[0xf0, 0x0f, 0x31],
+        &[0xf0, 0xee],
+        &[0xef],
         &[0x0f, 1, 0x10],
     ] {
         assert!(compile::block(bytes, 0x1000, 0, u32::MAX, 16).is_none());
@@ -845,6 +847,7 @@ fn b1_system_boundaries_require_complete_valid_operands() {
     for bytes in [
         &[0x0f, 1, 0x38][..],
         &[0x0f, 1, 0x7c, 0x8d, 4],
+        &[0xee],
         &[0x0f, 0x31],
     ] {
         let block = compile::block(bytes, 0x1000, 0, u32::MAX, 16).unwrap();

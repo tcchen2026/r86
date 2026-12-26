@@ -441,6 +441,40 @@ CASES["negative-invlpg"] = PAGING + """
     jnz .remapped
     jmp success
 """
+# Revisit one compiled OUT with a PIC port and then with the A20 gate.
+# The unsupported write must run once at its original EIP in the interpreter.
+CASES["out-dx"] = """
+    mov esp, 0x90000             ; RET must see the same slot with A20 off.
+    mov dword [0x8000], 1
+    mov dword [0x108000], 2
+    mov edx, 0xabcd0021
+    mov ecx, 96
+.loop:
+    mov eax, 0xcafeba00
+    or al, cl
+    mov ebx, eax
+    call .write
+    xor al, al
+    in al, dx
+    cmp eax, ebx
+    jne fail
+    dec ecx
+    jnz .loop
+    mov dx, 0x92
+    xor eax, eax
+    call .write
+    cmp dword [0x108000], 1
+    jne fail
+    mov al, 2
+    call .write
+    cmp dword [0x108000], 2
+    jne fail
+    jmp success
+.write:
+    out dx, al
+    ret
+"""
+
 CASES["a20-remap"] = """
     mov byte [0x8000], 0xb8
     mov dword [0x8001], 1
@@ -1133,6 +1167,32 @@ fault_handler:
     iretd
 """
 
+# A single RET on its own page can share that page with hot writable data.
+# Replacing it with a longer function must still allow later invalidation.
+CASES["return-stub"] = """
+    mov byte [0x18000], 0xc3
+    xor eax, eax
+    mov ecx, 96
+.stub:
+    call 0x18000
+    inc dword [0x18800]
+    dec ecx
+    jnz .stub
+    mov word [0x18000], 0xc340
+    mov ecx, 96
+.body:
+    call 0x18000
+    dec ecx
+    jnz .body
+    mov byte [0x18000], 0x48
+    call 0x18000
+    cmp eax, 95
+    jne fail
+    cmp dword [0x18800], 96
+    jne fail
+    jmp success
+"""
+
 # A data counter shares a page with code. Cross a 64-byte line with the
 # subsequent edit and execute both an unchanged caller and its changed target.
 CASES["mixed-code-data"] = """
@@ -1287,7 +1347,7 @@ def main():
                 assert report["jit_native_steps"] > 100 and report["jit_compiled_blocks"] > 0, report
                 if name in ("smc", "physical-alias", "negative-cache"):
                     assert report["jit_invalidations"] > 0, report
-                if name in ("mixed-code-data", "watched-store"):
+                if name in ("mixed-code-data", "watched-store", "return-stub"):
                     assert report["jit_invalidations"] == 1, report
             reports[(jit, "iss")] = report
             if system is not None:

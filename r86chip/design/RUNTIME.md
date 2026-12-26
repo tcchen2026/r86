@@ -21,11 +21,14 @@ interrupt delivery and page-table A/D writes stay in shared software.
 - RDTSC samples at the reserved instruction's guest time. INVLPG uses
   the shared privilege and invalidation paths. Do not resume a native
   continuation whose source mapping might have expired.
-- Eligible ring-zero byte IN and selected PIC/PIT OUT operations use
+- Eligible ring-zero byte IN and OUT operations use
   [`HostBus::jit_byte_io`](../../src/machine.rs) at the actual guest step.
-  PS/2 and USB accesses leave before any I/O. PIT ports use the shared
-  timer handlers when no PCI window takes precedence. A newly due
-  deadline or pending interrupt ends the invocation after the I/O.
+  Immediate OUT covers selected PIC and PIT ports. OUT DX,AL checks
+  the live port each time and also admits enabled IDE PIO and bus-master
+  registers. IDE models an interrupt latch without DMA. The shared port
+  decoder retains PCI precedence. PS/2, USB and pending mapping changes
+  force an exit before I/O. A newly due deadline or pending interrupt
+  ends the invocation after the I/O.
 - CLI, STI and POPFD require an appropriate control mask. STI needs room
   for its shadow. TF and AC changes take an interpreter boundary.
 

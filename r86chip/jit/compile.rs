@@ -1581,17 +1581,13 @@ fn lower(
                     a.leave(INVLPG + address.segment as u32);
                 }
                 decode::ChipService::Rdtsc => a.leave(RDTSC),
-                decode::ChipService::In(port) => {
+                decode::ChipService::ByteIo { port, write } => {
                     if let Some(port) = port {
                         a.literal(PC, u32::from(port));
                     } else {
                         a.copy(PC, EDX);
                     }
-                    a.leave(IN);
-                }
-                decode::ChipService::Out(port) => {
-                    a.literal(PC, u32::from(port));
-                    a.leave(OUT);
+                    a.leave(if write { OUT } else { IN });
                 }
             }
             a.words.push(end_eip);

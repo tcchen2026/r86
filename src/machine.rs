@@ -2827,6 +2827,42 @@ impl HostBus {
         self.drive_irq(0, self.pit.irq_level());
     }
 
+    fn ide_port(&self, port: u16) -> bool {
+        self.pci.ide_port_enabled(port) || self.ide_bus_master_contains(port, 1)
+    }
+
+    #[inline(always)]
+    fn begin_port_io(&mut self, instruction_count: u64, port: u16, ide: bool) {
+        self.current_step = instruction_count;
+        // One sample for the whole instruction, including wide PM reads and
+        // REP port transfers. Ordinary VGA, PCI address and debug ports do not
+        // observe time. USB/sound advance themselves in their port handlers.
+        if ide
+            || matches!(port, 0x40..=0x43 | 0x61 | 0x71 | 0x3ba | 0x3da)
+            || ((0xcfc..=0xcff).contains(&port) && self.pci.usb_clock_config_selected())
+            || Sound::contains(port)
+            || self.acpi.contains_pm_ports(port, 1)
+            || self.pci.usb_port(port, 1).is_some()
+        {
+            self.sample_device_clock(instruction_count);
+        }
+        if ide {
+            let now = self.device_ticks();
+            let completing = now >= self.ide.next_event_step();
+            self.ide.advance(now);
+            if completing {
+                self.sync_ide_irqs();
+            }
+        }
+    }
+
+    fn write_pic(&mut self, port: u16, value: u8) {
+        self.pic.write(port, value);
+        if self.pic.pending_irq().is_some() {
+            self.set_attention();
+        }
+    }
+
     fn read_pit(&mut self, port: u16) -> u8 {
         self.update_pit0_irq(self.device_ticks());
         self.pit.read((port - 0x40) as u8)
@@ -3268,18 +3304,27 @@ impl HostBus {
         {
             return None;
         }
+        let pic = matches!(port, 0x20 | 0x21 | 0xa0 | 0xa1);
+        let pit = (0x40..=0x43).contains(&port);
+        let ide = self.ide_port(port);
+        // DX is live on each visit. Only PIO and its bus-master status
+        // latch are implemented by IDE. Neither can initiate DMA.
+        if out.is_some() && !(pic || pit || ide) {
+            return None;
+        }
         self.instruction_address(linear);
-        self.begin_io_instruction(step, port);
-        // Timer ports are frequent even inside translated loops. Only the
-        // movable PCI windows can take precedence over them.
-        let pit = (0x40..=0x43).contains(&port)
-            && self.pci.net_port(port).is_none()
-            && !self.ide_bus_master_contains(port, 1);
-        match (pit, out) {
-            (true, None) => return Some(self.read_pit(port)),
-            (true, Some(value)) => self.write_pit(port, value),
-            (false, None) => return Some(self.io_read_u8(port).expect("HostBus byte read")),
-            (false, Some(value)) => self.io_write_u8(port, value).expect("HostBus byte write"),
+        self.begin_port_io(step, port, ide);
+        if (pit || pic) && !ide && self.pci.net_port(port).is_none() {
+            match (pit, out) {
+                (true, None) => return Some(self.read_pit(port)),
+                (true, Some(value)) => self.write_pit(port, value),
+                (false, None) => return Some(self.pic.read(port)),
+                (false, Some(value)) => self.write_pic(port, value),
+            }
+        } else if let Some(value) = out {
+            self.io_write_u8(port, value).expect("HostBus byte write");
+        } else {
+            return Some(self.io_read_u8(port).expect("HostBus byte read"));
         }
         Some(0)
     }
@@ -3422,7 +3467,14 @@ impl HostBus {
             .get_or_insert_with(|| crate::x86::jit::validity::CodePages::new(self.ram.len()));
     }
 
-    #[cfg(a64_jit)]
+    #[cfg(chip_jit)]
+    pub(crate) fn chip_code_watched(&self, offset: u64) -> bool {
+        self.jit_code_pages
+            .as_ref()
+            .is_some_and(|pages| pages.watched(offset as usize >> 12))
+    }
+
+    #[cfg(any(a64_jit, chip_jit))]
     pub(crate) fn jit_ram_offset(&self, token: BackingToken) -> u64 {
         // A qualified fetch token already refers to this stable RAM allocation.
         // Admission counts do not install a code watch or revoke writable aliases.
@@ -4113,28 +4165,7 @@ impl Bus for HostBus {
     }
 
     fn begin_io_instruction(&mut self, instruction_count: u64, port: u16) {
-        self.current_step = instruction_count;
-        let ide = self.pci.ide_port_enabled(port) || self.ide_bus_master_contains(port, 1);
-        // One sample for the whole instruction, including wide PM reads and
-        // REP port transfers. Ordinary VGA, PCI address and debug ports do not
-        // observe time. USB/sound advance themselves in their port handlers.
-        if ide
-            || matches!(port, 0x40..=0x43 | 0x61 | 0x71 | 0x3ba | 0x3da)
-            || ((0xcfc..=0xcff).contains(&port) && self.pci.usb_clock_config_selected())
-            || Sound::contains(port)
-            || self.acpi.contains_pm_ports(port, 1)
-            || self.pci.usb_port(port, 1).is_some()
-        {
-            self.sample_device_clock(instruction_count);
-        }
-        if ide {
-            let now = self.device_ticks();
-            let completing = now >= self.ide.next_event_step();
-            self.ide.advance(now);
-            if completing {
-                self.sync_ide_irqs();
-            }
-        }
+        self.begin_port_io(instruction_count, port, self.ide_port(port));
     }
 
     fn read_timestamp_counter(&mut self, instruction_tsc: u64) -> u64 {
@@ -5056,10 +5087,7 @@ impl Bus for HostBus {
         match port {
             0xf0..=0xff | 0x480..=0x48f => Ok(()),
             0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1 => {
-                self.pic.write(port, value);
-                if self.pic.pending_irq().is_some() {
-                    self.set_attention();
-                }
+                self.write_pic(port, value);
                 Ok(())
             }
             0x40..=0x43 => {
@@ -8518,6 +8546,32 @@ mod host_bus_tests {
         assert_eq!(bus.jit_byte_io(step + 6, 0x100c, 0x40, None), None);
         assert_eq!(bus.jit_byte_io(step + 7, 0x100e, 0x43, Some(0)), None);
         assert_eq!(bus.current_step, step + 4);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn native_byte_out_checks_live_ide_ports_before_writing() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        bus.attach_hdd(vec![0; 512], false);
+        // SET FEATURES raises both the ATA and bus-master interrupt latches.
+        for (step, port, value) in [(1, 0x1f1, 3), (2, 0x1f2, 8), (3, 0x1f7, 0xef)] {
+            assert_eq!(bus.jit_byte_io(step, 0x1000, port, Some(value)), Some(0));
+        }
+        assert!(bus.pic.line(14));
+        bus.io_write_u32(0xcf8, 0x8000_0920).unwrap();
+        bus.io_write_u32(0xcfc, 0xd001).unwrap();
+        let gate = bus.port92;
+        for port in [0xc002, 0x92, 0xcfc, 0x3c0] {
+            assert_eq!(bus.jit_byte_io(4, 0x1000, port, Some(4)), None);
+        }
+        assert_eq!(bus.port92, gate);
+        assert_eq!(bus.current_step, 3);
+        assert_eq!(bus.jit_byte_io(4, 0x1001, 0xd002, None), Some(4));
+        assert_eq!(bus.jit_byte_io(5, 0x1000, 0xd002, Some(4)), Some(0));
+        assert_eq!(bus.io_read_u8(0xd002).unwrap(), 0);
+        assert!(bus.pic.line(14));
+        bus.jit_byte_io(6, 0x1001, 0x1f7, None).unwrap();
+        assert!(!bus.pic.line(14));
     }
 
     #[cfg(a64_jit)]

@@ -300,6 +300,12 @@ impl Engine {
         backing: BackingToken,
     ) -> Lookup {
         const BLOCKS: usize = 8;
+        // A lone RET can be a callback stub embedded in writable data.
+        // Do not revoke a whole page of writes just for that one byte.
+        let offset = bus.jit_ram_offset(backing);
+        if bus.jit_code_bytes(offset, 1)[0] == 0xc3 && !bus.chip_code_watched(offset) {
+            return Lookup::Cold(false);
+        }
         let (offset, mut version, mut cell) = bus.jit_code_stamp(cpu, backing);
         let page = cs.wrapping_add(eip) & !4095;
         let limit = cpu.seg(SegmentReg::Cs).limit;

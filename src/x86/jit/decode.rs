@@ -1385,16 +1385,22 @@ impl Reader<'_> {
 pub(crate) enum ChipService {
     Invlpg(Address),
     Rdtsc,
-    In(Option<u8>),
-    Out(u8),
+    ByteIo { port: Option<u8>, write: bool },
 }
 
 #[cfg(feature = "r86chip")]
 pub(crate) fn chip_service(bytes: &[u8]) -> Option<(ChipService, usize)> {
+    let byte_io = |port: Option<u8>, write| {
+        Some((
+            ChipService::ByteIo { port, write },
+            1 + usize::from(port.is_some()),
+        ))
+    };
     match bytes {
-        [0xec, ..] => Some((ChipService::In(None), 1)),
-        [0xe4, port, ..] => Some((ChipService::In(Some(*port)), 2)),
-        [0xe6, port @ (0x20 | 0x21 | 0x43 | 0xa0 | 0xa1), ..] => Some((ChipService::Out(*port), 2)),
+        [0xec, ..] => byte_io(None, false),
+        [0xee, ..] => byte_io(None, true),
+        [0xe4, port, ..] => byte_io(Some(*port), false),
+        [0xe6, port @ (0x20 | 0x21 | 0x43 | 0xa0 | 0xa1), ..] => byte_io(Some(*port), true),
         [0x0f, 0x31, ..] => Some((ChipService::Rdtsc, 2)),
         [0x0f, 0x01, ..] => {
             let mut reader = Reader {

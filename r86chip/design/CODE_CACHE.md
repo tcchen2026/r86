@@ -12,8 +12,11 @@ includes EIP, CS base, CS limit and the actual RAM byte backing the entry.
 The block checks dynamic segment and access rights at execution. A page
 version cannot qualify a different backing after a remap.
 
-A direct-mapped heat table counts eligible visits. The sixteenth visit can promote a
-root. Cold hits confer no permissions and install no watches. Compile
+A direct-mapped heat table counts eligible visits. The sixteenth visit
+can promote a root. A one-byte near RET at a root can compile only on
+an already watched page. This preserves write grants for data pages
+containing a lone callback stub.
+Cold hits confer no permissions and install no watches. Compile
 up to eight blocks of up to 32 guest instructions from an approved page.
 A speculative successor cannot walk a second page. A [split
 instruction](TRANSLATOR.md) validates its continuation on each execution.
