@@ -4,7 +4,7 @@
 Builds `r86_system` (Cache.scala) with rtl/tests/system_tb.sv and runs the
 xlate_rtl.py fixtures and benchmarks plus rtl.py's programs. Each
 run must match the ISS trap, retired count, written registers and RAM after
-dirty write-back. Eight sets (32 instruction and 16 data lines) force
+dirty write-back. Eight sets (32 lines per cache) force
 evictions in the small system. system_rtl.py defines the full geometry.
 
 Usage: cache_rtl.py --out DIR --simulator r86chip-sim
@@ -155,17 +155,22 @@ def publication_cases():
         p.emit(jal(1, targets[k] - p.pc))
     yield "publish-four-ways", p.finish()
 
-    # Dirty both ways of one D set. Reload the first line before bringing
-    # in a third tag. Check the evicted word and a later byte write on sync.
+    # Dirty every way in the last small D set. Publish all four lines,
+    # force an eviction, then leave four dirty rows for the final sync.
     p = Program()
-    for reg, address in enumerate((0x4000, 0xc000, 0x14000), 3):
-        p.li(reg, address)
-    p.li(6, 0x12345678)
-    p.li(7, 0xcafe0020)
-    p.emit(s(0x23, 2, 3, 6, 0), s(0x23, 2, 4, 7, 28),
-           i(3, 2, 8, 3, 0), s(0x23, 2, 5, 8, 16),
-           s(0x23, 0, 3, 7, 1), i(3, 2, 9, 4, 28),
-           i(3, 2, 10, 5, 16), i(3, 2, 11, 3, 0))
+    p.li(20, 0)
+    for k, target in enumerate(targets):
+        p.at(target, EBREAK, i(0x67, 0, 0, 1, 0))
+        p.li(3 + k, target)
+        p.li(8 + k, i(0x13, 0, 20, 20, 1 << k))
+    for k in range(4):
+        p.emit(s(0x23, 2, 3 + k, 8 + k, 0))
+    p.emit(0x100f)
+    for target in targets[:4]:
+        p.emit(jal(1, target - p.pc))
+    p.emit(i(3, 2, 13, 3, 0), s(0x23, 2, 7, 12, 0),
+           s(0x23, 0, 3, 12, 29), 0x100f)
+    p.emit(jal(1, targets[4] - p.pc))
     yield "publish-dirty-eviction", p.finish()
 
 

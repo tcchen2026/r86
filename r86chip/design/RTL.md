@@ -83,10 +83,12 @@ for seven clocks on a multiply and 35 on a nonzero divide.
   includes the carry across a 4 KiB page. Split stores probe both words
   before enabling either write. Guest accesses retain their own span,
   segment and translation checks.
-- Both caches use 32-byte lines. I has four ways and D has two, with
-  byte enables and one dirty bit per data line. The sequencer waits for
-  pending stores before taking over the RAM ports. Data fills have priority.
-- Prefer an empty way. For full sets use tree PLRU on I and LRU on D.
+- Both caches have four ways and 32-byte lines. D has byte enables and
+  one dirty bit per line. The sequencer waits for pending stores before
+  taking over the RAM ports. It reads all four dirty bits with the tags.
+  Sync writes back every live dirty way before advancing to the next set.
+  Data fills have priority.
+- Prefer an empty way. For full sets use tree PLRU in both caches.
   An accepted hit or fill points each bit on its path away from the
   touched way. Independent bit RAMs allow consecutive hits with no
   read-modify-write. Filling the set initializes all replacement bits.

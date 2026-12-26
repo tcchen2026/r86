@@ -5,7 +5,7 @@ Use [the ISS](../sim/rv32.rs) first for ISA changes. The
 Generate the two-bank system from this directory with
 
 ```sh
-env -u CHISEL_FIRTOOL_PATH sbt -batch 'runMain r86chip.GenerateSystem 2 11 12 ../experiments/out/system'
+env -u CHISEL_FIRTOOL_PATH sbt -batch 'runMain r86chip.GenerateSystem 2 11 11 ../experiments/out/system'
 ```
 
 Arguments are register banks, log2 instruction sets, log2 data sets and
@@ -15,7 +15,7 @@ The project pins Scala 2.13.18, Chisel 7.12.0 and sbt 1.12.11. Unset
 
 [system_rtl.py](../experiments/system_rtl.py) builds the firmware testbench
 with Verilator. The default configuration has 256 KiB per cache.
-`--sets 9 10` selects 64 KiB per cache with four I ways and two D ways.
+`--sets 9 9` selects 64 KiB per cache. Both caches have four ways.
 The fixture testbench uses the same system. Its Icarus build assigns X to
 same-edge block RAM read/write collisions. No initialized RAM or specific
 read-during-write mode is required in hardware.

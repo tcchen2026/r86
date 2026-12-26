@@ -3,10 +3,10 @@ package r86chip
 import chisel3._
 import chisel3.util._
 
-// Each set contains two or four 32-byte lines. A tag row
+// Each set contains four 32-byte lines. A tag row
 // holds one field per way: (present, tag). Native bit 31 is never cached.
-case class CacheShape(setBits: Int, ways: Int) {
-  require(ways == 2 || ways == 4)
+case class CacheShape(setBits: Int) {
+  val ways = 4
   val wayBits = log2Ceil(ways)
   require(setBits >= 3 && setBits <= 15)
   val tagBits = 26 - setBits
@@ -111,7 +111,7 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
   io.hit := hits.reduce(_ || _)
   io.way := OHToUInt(hits)
   io.words := VecInit(words)
-  io.word := (if (shape.ways == 2) Mux(hits(1), words(1), words(0)) else Mux1H(hits, words))
+  io.word := Mux1H(hits, words)
   io.sweeping := sweep
 
   // Each tree bit points away from the last way used below it. Separate
@@ -127,14 +127,10 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
     bits.io.write_data := !side
     bits.io.read_data(0)
   }
-  val victim = if (shape.ways == 2) {
-    other(true.B, touched(0)).asUInt
-  } else {
-    val pair = other(true.B, touched(1))
-    val lo = other(!touched(1), touched(0))
-    val hi = other(touched(1), touched(0))
-    Cat(pair, Mux(pair, hi, lo))
-  }
+  val pair = other(true.B, touched(1))
+  val lo = other(!touched(1), touched(0))
+  val hi = other(touched(1), touched(0))
+  val victim = Cat(pair, Mux(pair, hi, lo))
   val present = VecInit(fields.map(shape.present)).asUInt
   io.victim := Mux(present.andR, victim, PriorityEncoder(~present))
 }

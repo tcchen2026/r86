@@ -18,7 +18,7 @@ class CacheIO(d: CacheShape) extends Bundle {
   // Data side. d_fill requests a line. d_take consumes a hit or error.
   val d_addr = Input(UInt(32.W))
   val d_hit = Output(Bool())
-  val d_way = Output(Bool())
+  val d_way = Output(UInt(d.wayBits.W))
   val d_word = Output(UInt(32.W))
   val d_error = Output(Bool())
   val d_take = Input(Bool())
@@ -27,7 +27,7 @@ class CacheIO(d: CacheShape) extends Bundle {
   // Native word address of a committed store into a resident data line.
   val s_valid = Input(Bool())
   val s_word = Input(UInt(30.W))
-  val s_way = Input(Bool())
+  val s_way = Input(UInt(d.wayBits.W))
   val s_data = Input(UInt(32.W))
   val s_strb = Input(UInt(4.W))
   // The core is quiet when no store can commit; busy asks it to become so.
@@ -39,7 +39,7 @@ class CacheIO(d: CacheShape) extends Bundle {
   val synced = Output(Bool())
 }
 
-// One RamPort serves four instruction ways and two data ways. Both use
+// One RamPort serves the four-way instruction and data caches. Both use
 // 32-byte lines with tags and data in block RAM. The data cache is
 // write-back, with one RAM per byte lane so a store needs no read, and one
 // "changed" bit per line in its own RAM, set at commit. The instruction cache
@@ -49,13 +49,13 @@ class CacheIO(d: CacheShape) extends Bundle {
 // commit into a line that is being written back or replaced. No hit is
 // reported while it runs.
 class Cache(iSetBits: Int, dSetBits: Int) extends Module {
-  val iShape = CacheShape(iSetBits, 4)
-  val dShape = CacheShape(dSetBits, 2)
+  val iShape = CacheShape(iSetBits)
+  val dShape = CacheShape(dSetBits)
   val io = IO(new CacheIO(dShape))
   val ic = Module(new CacheStore(iShape, 1))
   val dc = Module(new CacheStore(dShape, 4))
   val seq = Module(new CacheSequencer(iShape, dShape))
-  val changed = Module(new BlockRam(dSetBits + 1, 1))
+  val changed = Seq.fill(dShape.ways)(Module(new BlockRam(dSetBits, 1)))
   val wantI = RegInit(false.B)
   val wantD = RegInit(false.B)
   val iLine = Reg(UInt(27.W))
@@ -75,10 +75,10 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   seq.io.d_line := dLine
   seq.io.i_hit := ic.io.hit
   seq.io.d_hit := dc.io.hit
-  seq.io.d_way := dc.io.way(0)
+  seq.io.d_way := dc.io.way
   seq.io.d_row := dc.io.row
   seq.io.d_words := dc.io.words
-  seq.io.changed_data := changed.io.read_data(0)
+  seq.io.changed_data := VecInit(changed.map(_.io.read_data(0))).asUInt
   io.ram <> seq.io.ram
   io.synced := seq.io.synced
   io.busy := !ready || wantD || wantI || (io.sync && !syncSeen)
@@ -103,17 +103,22 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   dc.io.row_index := seq.io.line(dSetBits - 1, 0)
   dc.io.row_value := seq.io.d_row_value
   dc.io.word_enable := Mux(seq.io.word_write_d, 15.U, Mux(io.s_valid, io.s_strb, 0.U))
-  dc.io.word_way := Mux(seq.io.active, seq.io.word_way(0), io.s_way)
+  dc.io.word_way := Mux(seq.io.active, seq.io.word_way, io.s_way)
   dc.io.word_slot := Mux(seq.io.word_write_d,
     Cat(seq.io.line(dSetBits - 1, 0), seq.io.word_beat), io.s_word(dShape.slotBits - 1, 0))
   dc.io.word_data := Mux(seq.io.word_write_d, io.ram.rsp.bits.data, io.s_data)
 
-  changed.io.clk := clock
-  changed.io.read_addr := seq.io.changed_read
-  changed.io.write_enable := seq.io.changed_write || io.s_valid
-  changed.io.write_addr := Mux(seq.io.changed_write, seq.io.changed_addr,
-    Cat(io.s_word(dSetBits + 2, 3), io.s_way))
-  changed.io.write_data := !seq.io.changed_write
+  // Read all dirty bits with the tags. A store or a completed transfer
+  // changes one bit without reading the other ways.
+  for ((ram, way) <- changed.zipWithIndex) {
+    ram.io.clk := clock
+    ram.io.read_addr := seq.io.line(dSetBits - 1, 0)
+    ram.io.write_enable := (seq.io.changed_write && seq.io.changed_way === way.U) ||
+      (io.s_valid && io.s_way === way.U)
+    ram.io.write_addr := Mux(seq.io.changed_write, seq.io.line(dSetBits - 1, 0),
+      io.s_word(dSetBits + 2, 3))
+    ram.io.write_data := !seq.io.changed_write
+  }
 
   val iAddr = ic.io.addr
   val dAddr = dc.io.addr
@@ -123,14 +128,14 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   io.i_word := ic.io.word
   io.i_error := ready && iErr
   io.d_hit := ready && !dAddr(31) && dc.io.hit && !dErr
-  io.d_way := dc.io.way(0)
+  io.d_way := dc.io.way
   io.d_word := dc.io.word
   io.d_error := ready && dErr
 
   ic.io.use := io.i_check && io.i_hit
   dc.io.use := io.d_take && io.d_hit
   seq.io.i_victim := ic.io.victim
-  seq.io.d_victim := dc.io.victim(0)
+  seq.io.d_victim := dc.io.victim
 
   when(io.i_check && ready && !seq.io.take_i && !io.i_hit && !io.i_error) {
     wantI := true.B

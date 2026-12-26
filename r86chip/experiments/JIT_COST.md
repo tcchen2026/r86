@@ -8,12 +8,12 @@ and a timing probe. Board throughput and ASIC timing remain unknown.
 ## Fit on GW5AST-138C
 
 Two register banks and 256 KiB each of instruction and data cache.
-Four instruction ways and two data ways use 32-byte lines. Synthesis includes the
+Both caches have four ways and 32-byte lines. Synthesis includes the
 core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,923 LUT1–4, 1,316 ALU, 2,870 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,027 LUT1–4, 1,310 ALU, 2,906 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -40,6 +40,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Limited write permission | 87 | 10,811 | 3,226 | 317 | 76.13 |
 | Native unaligned RAM | 86 | 10,852 | 3,226 | 317 | 78.76 |
 | Native unaligned RAM | 87 | 10,851 | 3,226 | 317 | 77.80 |
+| Four data ways | 86 | 10,984 | 3,262 | 322 | 68.81 |
+| Four data ways | 87 | 10,959 | 3,262 | 322 | 81.41 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -109,7 +111,7 @@ image on hardware simulation. Use a separate output directory per endpoint.
 [jit_cost.py](jit_cost.py) enables the histogram for both endpoints.
 Its `cache_estimate` is a fixed two-way host traffic heuristic. Use
 [system_rtl.py](system_rtl.py) for actual RTL clocks. The current
-four-way I cache takes `--sets 9 10` for the 64 KiB pair. Subtract
+four-way caches take `--sets 9 9` for the 64 KiB pair. Subtract
 cumulative endpoints before division.
 
 ## Windows
@@ -276,6 +278,19 @@ With the same native RAM setting, `874cac6` reduces the Windows 98 PIT
 sample at 130M from 16,494,531 to 15,554,255 clocks. The smaller walk
 result in `b23a43d` brings Windows 2000 at 40M to 161,825,287 clocks
 despite increasing memory bursts from 4,349 to 29,881.
+
+### Data cache associativity
+
+Replay identical `326f2e4` firmware windows on the `1daec6a` system and
+with four data ways. Capacity stays at 256 KiB per cache. Four-way D
+uses tree PLRU and reads the dirty bits with the tags, saving one cycle
+per lookup in the refill sequencer. All five cold windows improve with
+the 48+8 RAM model. Bursts count external fills and dirty evictions.
+
+| Workload and starts (M steps) | Two ways, clocks | Four ways, clocks | Change | Two ways, bursts | Four ways, bursts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 at 710, 1,120, 1,140 | 86,519,063 | 85,368,844 | −1.33% | 143,838 | 135,510 |
+| Windows 2000 at 3,800, 6,260 | 92,588,256 | 90,998,211 | −1.72% | 277,454 | 266,330 |
 
 ### 128 MiB guest reference
 
