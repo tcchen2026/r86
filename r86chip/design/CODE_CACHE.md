@@ -30,11 +30,16 @@ instruction](TRANSLATOR.md) validates its continuation on each execution.
 
 | External RAM use | PC | Direct kernel |
 |---|---:|---:|
-| Heat slots and four-way index records, each | 8,192 | 32,768 |
+| Heat slots | 8,192 | 32,768 |
+| Four-way index records | 16,384 | 32,768 |
 | Native words in bytes | 1.5 MiB | 8 MiB |
 | Source copies | 384 KiB | 4 MiB |
 | Restart sites | 512 KiB | 8 MiB |
-| Link undo records | 128 KiB | 512 KiB |
+| Link undo records | 256 KiB | 512 KiB |
+
+On RV32 each index entry uses 40 bytes plus a four-byte EIP and 16
+bytes for undo. The [capacity measurements](../experiments/JIT_COST.md#pc-block-index)
+include the cost of clearing the index when the code arena fills.
 
 Evicting a key leaves its native code and restart information
 intact. Before reusing an arena, invalidate hardware transfers, clear the

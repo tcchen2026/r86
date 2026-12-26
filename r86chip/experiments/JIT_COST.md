@@ -404,6 +404,29 @@ Count fills plus dirty evictions separately from these retries.
 | Windows 98, 620 and 710 | 13,552 → 605 | 13,810 → 13,421 | 4,342,486 | 4,227,399 | −2.65% |
 | Windows 2000, 950 | 42,731 → 19,935 | 78,831 → 69,320 | 21,919,888 | 20,735,045 | −5.41% |
 
+### PC block index
+
+Keep the 1.5 MiB arena and 8,192 heat slots fixed. Grouping each set's
+four EIPs at `2c60dbc` saves 32 KiB on RV32 and leaves translation
+counts unchanged. Double the [index](../design/CODE_CACHE.md) and link
+undo storage for the second comparison. This costs 480 KiB of external
+RAM and no FPGA resources. All ten windows use the same `6fd504f` RTL,
+48+8 RAM and the five starts per OS listed above. Count compiled blocks
+and retired RV32 words over the complete runs, clocks over the samples.
+
+| Workload | Records | Compiled blocks | Arena clears | Whole-run RV32 words | Sample clocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 8,192 | 127,280 | 5 | 37,158,756,791 | 153,648,472 |
+| Windows 98 | 16,384 | 96,515 | 4 | 36,061,088,469 | 148,747,136 |
+| Windows 2000 | 8,192 | 1,026,306 | 46 | 151,727,284,843 | 169,483,674 |
+| Windows 2000 | 16,384 | 739,116 | 33 | 134,534,750,068 | 158,090,934 |
+
+All ten samples take fewer clocks. The aggregate reductions are 3.19%
+and 6.72%. At 1,360M Windows 2000 uses 104,233 bursts, up from 103,546
+despite a 9.34% clock reduction. Both OS runs reach the same peak heap
+of 4,298,216 out of 4,653,056 bytes. The two configurations match on
+guest observations, RAM and final frames.
+
 ### 128 MiB guest reference
 
 The following reference uses `b93ccff` with 128 MiB guest RAM.

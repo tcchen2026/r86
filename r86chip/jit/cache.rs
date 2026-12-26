@@ -10,10 +10,10 @@ use alloc::{boxed::Box, vec, vec::Vec};
 
 // Keep kernel and user working sets across a task switch. The index,
 // undo log and translation arenas are in ordinary external RAM.
-// The PC shares one RAM with firmware, VGA and Windows. Keep all four
+// The PC shares one RAM with firmware, VGA and Windows. Keep all
 // allocations bounded. Native pointers and saved patch offsets must not move.
 const SMALL: bool = cfg!(feature = "mcu");
-const RECORDS: usize = if SMALL { 8192 } else { 32768 };
+const RECORDS: usize = if SMALL { 16384 } else { 32768 };
 const CODE_WORDS: usize = if SMALL {
     1536 * 1024 / 4
 } else {
