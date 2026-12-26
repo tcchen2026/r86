@@ -742,7 +742,8 @@ impl Interpreter {
     }
 
     /// A64 samples both successors of a Jcc. ARM11 continues through an
-    /// untaken Jcc on the same page. Ordinary batches specialize CONTROL away.
+    /// untaken Jcc on the same page. The chip shares one interpreter body
+    /// between ordinary batches, cold blocks and single-step handoffs.
     #[cfg(any(
         a64_jit,
         rv32_jit,
@@ -778,9 +779,8 @@ impl Interpreter {
         Self::run_counted_batch::<B, false, false>(cpu, bus, start_step, budget, Some(target))
     }
 
-    /// ARM11 and RV32 share the cold interpreter body for a precise one-step
-    /// handoff, which leaves two copies of the interpreter instead of three.
-    /// Other JITs use their single-instruction specialization.
+    /// ARM11 and RV32 use the cold execution rules for a precise one-step
+    /// handoff. Other JITs use their single-instruction specialization.
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
         all(any(rv32_jit, chip_jit), feature = "machine"),
@@ -826,36 +826,38 @@ impl Interpreter {
         bus: &mut B,
         start_step: u64,
         budget: u64,
-        #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] until_control: Option<
+        #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
             &mut crate::x86::jit::wasm::runtime::ColdEntries,
         >,
-        #[cfg(a64_jit)] segment_target: Option<&mut SegmentTarget<'_, B>>,
+        #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
         bus.sync_ioram(cpu);
         #[cfg(feature = "r86chip")]
         let before = cpu.chip_counts.incomplete();
+        // One copy of the large decoder on the chip. Other hosts retain
+        // their specialized loops with no run-time control test.
+        #[cfg(chip_jit)]
+        let execute = Self::run_batch_inner::<B, SINGLE, false>;
+        #[cfg(not(chip_jit))]
+        let execute = Self::run_batch_inner::<B, SINGLE, CONTROL>;
+        let mut chunk = |step, count| {
+            execute(
+                cpu,
+                bus,
+                step,
+                count,
+                #[cfg(chip_jit)]
+                CONTROL,
+                #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
+                until_control.as_deref_mut(),
+                #[cfg(a64_jit)]
+                segment_target.as_deref_mut(),
+            )
+        };
         let result = if budget <= u64::from(u32::MAX) {
-            Self::run_batch_inner::<B, SINGLE, CONTROL>(
-                cpu,
-                bus,
-                start_step,
-                budget as u32,
-                #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
-                until_control,
-                #[cfg(a64_jit)]
-                segment_target,
-            )
+            chunk(start_step, budget as u32)
         } else {
-            Self::run_large_batch::<B, SINGLE, CONTROL>(
-                cpu,
-                bus,
-                start_step,
-                budget,
-                #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
-                until_control,
-                #[cfg(a64_jit)]
-                segment_target,
-            )
+            Self::run_large_batch(start_step, budget, chunk)
         };
         #[cfg(feature = "r86chip")]
         {
@@ -875,29 +877,15 @@ impl Interpreter {
     /// returns at its exact boundary; only a fully consumed chunk continues.
     #[cold]
     #[inline(never)]
-    fn run_large_batch<B: Bus, const SINGLE: bool, const CONTROL: bool>(
-        cpu: &mut Cpu,
-        bus: &mut B,
+    fn run_large_batch(
         start_step: u64,
         budget: u64,
-        #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
-            &mut crate::x86::jit::wasm::runtime::ColdEntries,
-        >,
-        #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
+        mut chunk: impl FnMut(u64, u32) -> BatchResult,
     ) -> BatchResult {
         let mut ran = 0;
         loop {
             let part = (budget - ran).min(u64::from(u32::MAX)) as u32;
-            let batch = Self::run_batch_inner::<B, SINGLE, CONTROL>(
-                cpu,
-                bus,
-                start_step.wrapping_add(ran),
-                part,
-                #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
-                until_control.as_deref_mut(),
-                #[cfg(a64_jit)]
-                segment_target.as_deref_mut(),
-            );
+            let batch = chunk(start_step.wrapping_add(ran), part);
             ran += batch.ran;
             if batch.ran != u64::from(part)
                 || !matches!(batch.stop, BatchStop::Budget)
@@ -917,11 +905,14 @@ impl Interpreter {
         bus: &mut B,
         start_step: u64,
         budget: u32,
+        #[cfg(chip_jit)] stop_at_control: bool,
         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
             &mut crate::x86::jit::wasm::runtime::ColdEntries,
         >,
         #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
+        #[cfg(not(chip_jit))]
+        let stop_at_control = CONTROL;
         let budget = if SINGLE { 1 } else { u64::from(budget) };
         if budget != 0 && cpu.halted {
             #[cfg(feature = "r86chip")]
@@ -993,7 +984,7 @@ impl Interpreter {
             macro_rules! segment_loaded {
                 () => {
                     #[cfg(a64_jit)]
-                    if !SINGLE && !CONTROL && chunk_left > 1 {
+                    if !SINGLE && !stop_at_control && chunk_left > 1 {
                         if let Some(target) = segment_target.as_deref_mut() {
                             if cpu.jit_code_eligible()
                                 && (!cpu.interrupt_shadow() || bus.batch_interrupts_quiet())
@@ -1095,7 +1086,7 @@ impl Interpreter {
                     0xfb => {
                         step_try!(sti(cpu, start_eip));
                         if SINGLE
-                            || CONTROL
+                            || stop_at_control
                             || !continue_after_interrupt_shadow(cpu, bus, chunk_left > 1)
                         {
                             stop!(BatchStepStop::Attention);
@@ -1142,7 +1133,7 @@ impl Interpreter {
                             cpu.inhibit_maskable_interrupts();
                             segment_loaded!();
                             if SINGLE
-                                || CONTROL
+                                || stop_at_control
                                 || !continue_after_interrupt_shadow(cpu, bus, chunk_left > 1)
                             {
                                 stop!(BatchStepStop::Attention);
@@ -2043,7 +2034,7 @@ impl Interpreter {
                             cpu.inhibit_maskable_interrupts();
                             segment_loaded!();
                             if SINGLE
-                                || CONTROL
+                                || stop_at_control
                                 || !continue_after_interrupt_shadow(cpu, bus, chunk_left > 1)
                             {
                                 stop!(BatchStepStop::Attention);
@@ -2728,7 +2719,7 @@ impl Interpreter {
                         {
                             dynamic_control = matches!(op, 2..=5);
                         }
-                        if CONTROL {
+                        if stop_at_control {
                             cold_boundary = matches!(op, 2..=5);
                         }
                         let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
@@ -2876,7 +2867,7 @@ impl Interpreter {
                         {
                             dynamic_control = matches!(opcode2, 0x34 | 0x35);
                         }
-                        if CONTROL {
+                        if stop_at_control {
                             cold_boundary =
                                 matches!(opcode2, 0x34 | 0x35 | 0xa1 | 0xa9 | 0xb2 | 0xb4 | 0xb5)
                                     || (cfg!(a64_jit) && matches!(opcode2, 0x80..=0x8f));
@@ -2932,7 +2923,8 @@ impl Interpreter {
                                 opcode2,
                             ));
                             #[cfg(a64_jit)]
-                            if !SINGLE && !CONTROL && matches!(opcode2, 0x34 | 0x35 | 0xb2) {
+                            if !SINGLE && !stop_at_control && matches!(opcode2, 0x34 | 0x35 | 0xb2)
+                            {
                                 segment_loaded!();
                             }
                         }
@@ -2962,7 +2954,7 @@ impl Interpreter {
             if bus_attention {
                 stop!(BatchStepStop::Attention);
             }
-            if CONTROL
+            if stop_at_control
                 && chunk_left > 1
                 && (cold_boundary
                     || COLD_OPCODE_BOUNDARY[usize::from(opcode)]
