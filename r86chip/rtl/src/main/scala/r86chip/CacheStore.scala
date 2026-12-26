@@ -126,8 +126,8 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
   io.word := Mux1H(hits, words)
   io.sweeping := sweep
 
-  // Each tree bit points away from the last way used below it. Separate
-  // bit arrays accept back-to-back hits without a read-modify-write.
+  // Hits point each tree bit away from the way in use. Separate bit
+  // arrays accept back-to-back hits without a read-modify-write.
   // A victim is used only for a full set, so fills initialize every bit.
   // Fills exclude hits. Select the way and set from the sequencer's
   // fill pulse so that a late redirect only gates the write enable.
@@ -142,8 +142,11 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
     bits.io.read_data(0)
   }
   val pair = other(true.B, touched(1))
-  val lo = other(!touched(1), touched(0))
-  val hi = other(touched(1), touched(0))
+  // Protect the other line in a pair against streaming instruction
+  // fills. The new line wins the root but loses within the pair.
+  val leaf = if (lanes == 1) touched(0) ^ io.row_write else touched(0)
+  val lo = other(!touched(1), leaf)
+  val hi = other(touched(1), leaf)
   val victim = Cat(pair, Mux(pair, hi, lo))
   val present = VecInit(fields.map(shape.present)).asUInt
   io.victim := Mux(present.andR, victim, PriorityEncoder(~present))

@@ -104,9 +104,12 @@ for seven clocks on a multiply and 35 on a nonzero divide.
   Discard all D tag reads on those edges. The core stays held through
   `sSettle`, which presents the next address before execution resumes.
 - Prefer an empty way. For full sets use tree PLRU in both caches.
-  An accepted hit or fill points each bit on its path away from the
-  touched way. Independent bit RAMs allow consecutive hits with no
-  read-modify-write. Filling the set initializes all replacement bits.
+  A data hit or fill points each bit on its path away from that way.
+  On an instruction fill the root points to the opposite pair, but
+  the leaf points to the filled way. Fetches of the most recent I miss
+  leave those bits alone. A later hit after a different I miss updates
+  both bits as for data. Independent bit RAMs accept consecutive hits.
+  Filling the set initializes all replacement bits.
 - A committed store probes a nine-bit tag mirror per instruction way.
   Matches invalidate just those ways. Stale or aliased entries can cause
   extra invalidations. Fetch always checks the full tag and present bit

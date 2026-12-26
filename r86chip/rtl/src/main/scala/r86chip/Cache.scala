@@ -132,7 +132,9 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   io.d_word := dc.io.word
   io.d_error := ready && dErr
 
-  ic.io.use := io.i_check && io.i_hit
+  // Replaying a fill and fetching the rest of its words do not prove
+  // reuse. Promote this line only after a different instruction miss.
+  ic.io.use := io.i_check && io.i_hit && iAddr(30, 5) =/= iLine(25, 0)
   dc.io.use := io.d_take && io.d_hit
   seq.io.i_victim := ic.io.victim
   seq.io.d_victim := dc.io.victim
