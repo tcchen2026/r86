@@ -6582,12 +6582,7 @@ fn read_linear_value<B: Bus>(
 ) -> Result<u32, StepError> {
     match width {
         1 => Ok(mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)? as u32),
-        2 => {
-            if let Some(value) = mmu::try_cached_linear_read_u16(cpu, bus, linear) {
-                return Ok(value as u32);
-            }
-            Ok(mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)? as u32)
-        }
+        2 => Ok(mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)? as u32),
         4 => read_linear_u32_data(cpu, bus, linear),
         _ => unreachable!(),
     }
@@ -6599,17 +6594,7 @@ fn read_linear_u32_data<B: Bus>(
     bus: &mut B,
     linear: LinearAddr,
 ) -> Result<u32, StepError> {
-    if let Some(value) = mmu::try_fast_linear_read_u32(cpu, bus, linear)? {
-        return Ok(value);
-    }
-    let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-    Ok(mmu::read_linear_u32_at_priv(
-        cpu,
-        bus,
-        linear,
-        AccessKind::Read,
-        priv_,
-    )?)
+    Ok(mmu::read_linear_u32(cpu, bus, linear, AccessKind::Read)?)
 }
 
 fn read_mem_value<B: Bus>(

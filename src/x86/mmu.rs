@@ -400,6 +400,33 @@ pub fn validate_legacy_pae_pdptrs<B: Bus>(bus: &mut B, cr3: u32) -> Result<bool,
     Ok(load_legacy_pae_pdptrs(bus, cr3)?.is_some())
 }
 
+// Ordinary data references use the prebuilt current CPL tag. Descriptor,
+// interrupt and task accesses can request a different privilege explicitly.
+#[inline(always)]
+fn current_read_backing<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &B,
+    linear: LinearAddr,
+    access: AccessKind,
+) -> Option<BackingToken> {
+    if !bus.linear_translation_cache_enabled() || access != AccessKind::Read {
+        return None;
+    }
+    cpu.cached_current_read_translation(linear)
+}
+
+#[inline(always)]
+fn current_write_backing<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &B,
+    linear: LinearAddr,
+) -> Option<BackingToken> {
+    if !bus.linear_translation_cache_enabled() {
+        return None;
+    }
+    cpu.cached_current_write_translation(linear)
+}
+
 fn cached_read_backing<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
@@ -988,11 +1015,10 @@ pub(crate) fn try_cached_copy<B: Bus>(
     dst: LinearAddr,
     len: u32,
 ) -> bool {
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    let Some(src) = cached_read_backing(cpu, bus, src, AccessKind::Read, priv_) else {
+    let Some(src) = current_read_backing(cpu, bus, src, AccessKind::Read) else {
         return false;
     };
-    let Some(dst) = cached_write_backing(cpu, bus, dst, priv_) else {
+    let Some(dst) = current_write_backing(cpu, bus, dst) else {
         return false;
     };
     bus.copy_backing_tokens(src, dst, len)
@@ -1006,8 +1032,7 @@ pub(crate) fn try_cached_repeat<B: Bus>(
     value: u32,
     units: u32,
 ) -> bool {
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    let Some(dst) = cached_write_backing(cpu, bus, dst, priv_) else {
+    let Some(dst) = current_write_backing(cpu, bus, dst) else {
         return false;
     };
     bus.fill_backing_token(dst, width, value, units)
@@ -1154,13 +1179,7 @@ fn contiguous_ram_commit<B: Bus>(bus: &B, phys: PhysAddr, len: u32) -> bool {
 
 #[inline]
 fn same_linear_page(linear: LinearAddr, len: u32) -> bool {
-    if len == 0 {
-        return false;
-    }
-    let Some(last) = linear.0.checked_add(len - 1) else {
-        return false;
-    };
-    (linear.0 & 0xffff_f000) == (last & 0xffff_f000)
+    len != 0 && len <= 4096 - (linear.0 & 4095)
 }
 
 fn probe_contiguous_phys_write<B: Bus>(bus: &mut B, phys: PhysAddr, len: u8) -> Result<(), Fault> {
@@ -1176,8 +1195,10 @@ pub fn read_linear_u8<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u8, Fault> {
-    let cpl = cpu.cpl();
-    read_linear_u8_at_cpl(cpu, bus, linear, access, cpl)
+    if let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+        return Ok(bus.read_backing_token_u8(backing));
+    }
+    read_linear_u8_miss(cpu, bus, linear, access, AccessPriv::from_cpl(cpu.cpl()))
 }
 
 pub fn read_linear_u8_at_cpl<B: Bus>(
@@ -1233,8 +1254,12 @@ pub fn read_linear_u16<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u16, Fault> {
-    let cpl = cpu.cpl();
-    read_linear_u16_at_cpl(cpu, bus, linear, access, cpl)
+    let same_page = same_linear_page(linear, 2);
+    if same_page && let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+        return Ok(bus.read_backing_token_u16(backing));
+    }
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    read_linear_u16_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
 pub fn read_linear_u16_at_cpl<B: Bus>(
@@ -1254,10 +1279,23 @@ pub fn read_linear_u16_at_priv<B: Bus>(
     access: AccessKind,
     priv_: AccessPriv,
 ) -> Result<u16, Fault> {
-    if (linear.0 & 0xfff) <= 0xffe {
-        if let Some(backing) = cached_read_backing(cpu, bus, linear, access, priv_) {
-            return Ok(bus.read_backing_token_u16(backing));
-        }
+    let same_page = same_linear_page(linear, 2);
+    if same_page && let Some(backing) = cached_read_backing(cpu, bus, linear, access, priv_) {
+        return Ok(bus.read_backing_token_u16(backing));
+    }
+    read_linear_u16_slow(cpu, bus, linear, access, priv_, same_page)
+}
+
+#[inline(never)]
+fn read_linear_u16_slow<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    access: AccessKind,
+    priv_: AccessPriv,
+    same_page: bool,
+) -> Result<u16, Fault> {
+    if same_page {
         match bus.try_native_read_linear_u16(
             linear, access, priv_, cpu.cr0, cpu.cr3, cpu.cr4, cpu.eflags,
         ) {
@@ -1284,29 +1322,18 @@ pub fn read_linear_u16_at_priv<B: Bus>(
 }
 
 #[inline(always)]
-pub(crate) fn try_cached_linear_read_u16<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    linear: LinearAddr,
-) -> Option<u16> {
-    if (linear.0 & 0xfff) > 0xffe {
-        return None;
-    }
-    if !bus.linear_translation_cache_enabled() {
-        return None;
-    }
-    cpu.cached_current_read_translation(linear)
-        .map(|backing| bus.read_backing_token_u16(backing))
-}
-
 pub fn read_linear_u32<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u32, Fault> {
-    let cpl = cpu.cpl();
-    read_linear_u32_at_cpl(cpu, bus, linear, access, cpl)
+    let same_page = same_linear_page(linear, 4);
+    if same_page && let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+        return Ok(bus.read_backing_token_u32(backing));
+    }
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    read_linear_u32_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
 /// Read the operand of a writing RMW using WRITE translation proofs. In
@@ -1318,13 +1345,12 @@ pub(crate) fn read_linear_rmw_u32<B: Bus>(
     bus: &mut B,
     linear: LinearAddr,
 ) -> Result<u32, Fault> {
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    if (linear.0 & 0xfff) <= 0xffc {
-        if let Some(backing) = cached_write_backing(cpu, bus, linear, priv_) {
-            return Ok(bus.read_backing_token_u32(backing));
-        }
+    if same_linear_page(linear, 4)
+        && let Some(backing) = current_write_backing(cpu, bus, linear)
+    {
+        return Ok(bus.read_backing_token_u32(backing));
     }
-    read_linear_rmw_u32_miss(cpu, bus, linear, priv_)
+    read_linear_rmw_u32_miss(cpu, bus, linear, AccessPriv::from_cpl(cpu.cpl()))
 }
 
 #[inline(never)]
@@ -1360,25 +1386,6 @@ fn read_linear_rmw_u32_miss<B: Bus>(
     Ok(value)
 }
 
-#[inline(always)]
-pub(crate) fn try_fast_linear_read_u32<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    linear: LinearAddr,
-) -> Result<Option<u32>, Fault> {
-    if (linear.0 & 0xfff) > 0xffc {
-        return Ok(None);
-    }
-    // The existing software TLB is cheaper than a recoverable thunk on hits.
-    // Retained ARM mappings serve as the next cache level after a software miss.
-    if bus.linear_translation_cache_enabled() {
-        if let Some(backing) = cpu.cached_current_read_translation(linear) {
-            return Ok(Some(bus.read_backing_token_u32(backing)));
-        }
-    }
-    Ok(None)
-}
-
 pub fn read_linear_u32_at_cpl<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -1396,25 +1403,25 @@ pub fn read_linear_u32_at_priv<B: Bus>(
     access: AccessKind,
     priv_: AccessPriv,
 ) -> Result<u32, Fault> {
-    if (linear.0 & 0xfff) <= 0xffc {
-        if let Some(backing) = cached_read_backing(cpu, bus, linear, access, priv_) {
-            return Ok(bus.read_backing_token_u32(backing));
-        }
-        return read_linear_u32_uncached(cpu, bus, linear, access, priv_);
+    let same_page = same_linear_page(linear, 4);
+    if same_page && let Some(backing) = cached_read_backing(cpu, bus, linear, access, priv_) {
+        return Ok(bus.read_backing_token_u32(backing));
     }
-    read_linear_u32_split(cpu, bus, linear, access, priv_)
+    read_linear_u32_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
-// A bus without a native read path folds the hook away; inline the resulting
-// forwarding function so it adds no branch to the software miss path.
-#[inline]
-fn read_linear_u32_uncached<B: Bus>(
+#[inline(never)]
+fn read_linear_u32_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     linear: LinearAddr,
     access: AccessKind,
     priv_: AccessPriv,
+    same_page: bool,
 ) -> Result<u32, Fault> {
+    if !same_page {
+        return read_linear_u32_split(cpu, bus, linear, access, priv_);
+    }
     match bus
         .try_native_read_linear_u32(linear, access, priv_, cpu.cr0, cpu.cr3, cpu.cr4, cpu.eflags)
     {
@@ -1424,17 +1431,6 @@ fn read_linear_u32_uncached<B: Bus>(
         }
         NativeRead::Miss | NativeRead::Unsupported => {}
     }
-    read_linear_u32_miss(cpu, bus, linear, access, priv_)
-}
-
-#[inline(never)]
-fn read_linear_u32_miss<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    linear: LinearAddr,
-    access: AccessKind,
-    priv_: AccessPriv,
-) -> Result<u32, Fault> {
     let translation = translate_detailed_with_priv(cpu, bus, linear, access, priv_)?;
     let value = bus.read_phys_u32(translation.phys)?;
     fill_linear_translation_cache(cpu, bus, linear, access, priv_, translation);
@@ -1480,8 +1476,10 @@ pub fn write_linear_u8<B: Bus>(
     linear: LinearAddr,
     value: u8,
 ) -> Result<(), Fault> {
-    let cpl = cpu.cpl();
-    write_linear_u8_at_cpl(cpu, bus, linear, value, cpl)
+    if let Some(backing) = current_write_backing(cpu, bus, linear) {
+        return write_probed_cached_ram_u8(cpu, bus, backing, value);
+    }
+    write_linear_u8_miss(cpu, bus, linear, value, AccessPriv::from_cpl(cpu.cpl()))
 }
 
 pub fn write_linear_u8_at_cpl<B: Bus>(
@@ -1568,8 +1566,12 @@ pub fn write_linear_u16<B: Bus>(
     linear: LinearAddr,
     value: u16,
 ) -> Result<(), Fault> {
-    let cpl = cpu.cpl();
-    write_linear_u16_at_cpl(cpu, bus, linear, value, cpl)
+    let same_page = same_linear_page(linear, 2);
+    if same_page && let Some(backing) = current_write_backing(cpu, bus, linear) {
+        return write_probed_cached_ram_u16(cpu, bus, backing, value);
+    }
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    write_linear_u16_slow(cpu, bus, linear, value, priv_, same_page)
 }
 
 pub fn write_linear_u16_at_cpl<B: Bus>(
@@ -1663,10 +1665,8 @@ pub fn write_linear_u32<B: Bus>(
     value: u32,
 ) -> Result<(), Fault> {
     let same_page = same_linear_page(linear, 4);
-    if same_page && bus.linear_translation_cache_enabled() {
-        if let Some(backing) = cpu.cached_current_write_translation(linear) {
-            return write_probed_cached_ram_u32(cpu, bus, backing, value);
-        }
+    if same_page && let Some(backing) = current_write_backing(cpu, bus, linear) {
+        return write_probed_cached_ram_u32(cpu, bus, backing, value);
     }
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
     write_linear_u32_slow(cpu, bus, linear, value, priv_, same_page)
@@ -1707,12 +1707,12 @@ pub(crate) fn write_qword_in_page<B: Bus>(
     value: u64,
 ) -> Result<(), Fault> {
     debug_assert!(same_linear_page(linear, 8));
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    if let Some(backing) = cached_write_backing(cpu, bus, linear, priv_) {
+    if let Some(backing) = current_write_backing(cpu, bus, linear) {
         write_probed_cached_ram_u32(cpu, bus, backing, value as u32)?;
         return write_probed_cached_ram_u32(cpu, bus, backing.advance(4), (value >> 32) as u32);
     }
 
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
     let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     probe_contiguous_phys_write(bus, phys, 8)?;
@@ -2839,9 +2839,8 @@ mod tests {
         let first =
             read_linear_u32(&mut cpu, &mut bus, LinearAddr(0x20), AccessKind::Read).unwrap();
         let translations_after_first = bus.translations;
-        let second = try_fast_linear_read_u32(&mut cpu, &mut bus, LinearAddr(0x24))
-            .unwrap()
-            .unwrap();
+        let second =
+            read_linear_u32(&mut cpu, &mut bus, LinearAddr(0x24), AccessKind::Read).unwrap();
 
         assert_eq!(first, 0x1122_3344);
         assert_eq!(second, 0xaabb_ccdd);
@@ -2865,13 +2864,37 @@ mod tests {
         let first =
             read_linear_u16(&mut cpu, &mut bus, LinearAddr(0x20), AccessKind::Read).unwrap();
         let translations_after_first = bus.translations;
-        let second = try_cached_linear_read_u16(&mut cpu, &mut bus, LinearAddr(0x22)).unwrap();
+        let second =
+            read_linear_u16(&mut cpu, &mut bus, LinearAddr(0x22), AccessKind::Read).unwrap();
 
         assert_eq!(first, 0x3344);
         assert_eq!(second, 0xccdd);
         assert_eq!(translations_after_first, 1);
         assert_eq!(bus.translations, 1);
         assert_eq!(cpu.cache_stats.linear_translation_hits, 1);
+    }
+
+    #[test]
+    fn current_data_spans_wrap_across_two_cached_pages() {
+        let mut bus = CacheBus::new();
+        let mut cpu = paging_cpu();
+        for (linear, phys) in [(0xffff_f000, 0x4000), (0, 0x6000)] {
+            cpu.fill_cached_write_translation(LinearAddr(linear), BackingToken(phys), false);
+        }
+        let last = LinearAddr(u32::MAX);
+        write_linear_u32(&mut cpu, &mut bus, last, 0x1234_5678).unwrap();
+        assert_eq!(bus.ram.data[0x4fff], 0x78);
+        assert_eq!(&bus.ram.data[0x6000..0x6003], &[0x56, 0x34, 0x12]);
+        write_linear_u16(&mut cpu, &mut bus, last, 0xabcd).unwrap();
+        assert_eq!(
+            read_linear_u32(&mut cpu, &mut bus, last, AccessKind::Read),
+            Ok(0x1234_abcd)
+        );
+        assert_eq!(
+            read_linear_u16(&mut cpu, &mut bus, last, AccessKind::Read),
+            Ok(0xabcd)
+        );
+        assert_eq!(bus.translations, 0);
     }
 
     #[test]

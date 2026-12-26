@@ -494,7 +494,7 @@ type TranslationTag = u32;
 pub(crate) const LINEAR_TRANSLATION_USER: TranslationTag = 1;
 const LINEAR_TRANSLATION_GENERATION_STEP: TranslationTag = 2;
 const LINEAR_TRANSLATION_GENERATION_MASK: TranslationTag = 0xffe;
-const LINEAR_TRANSLATION_WRITE_WORDS: usize = LINEAR_TRANSLATION_CACHE_SLOTS / 64;
+const LINEAR_TRANSLATION_BITMAP_WORDS: usize = LINEAR_TRANSLATION_CACHE_SLOTS / 64;
 const FLAT_32BIT_STACK_MASK: u8 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -618,13 +618,10 @@ pub struct LinearTranslationCache {
     // lets the dominant read hit compare a prebuilt tag.
     state: TranslationTag,
     entries: [LinearTranslationCacheEntry; LINEAR_TRANSLATION_CACHE_SLOTS],
-    // Read hits need only the entry tag. Writes pay the separate permission
-    // test so the much more common read path does not mask every tag.
-    write_permissions: [u64; LINEAR_TRANSLATION_WRITE_WORDS],
-    global_entries: [u64; LINEAR_TRANSLATION_WRITE_WORDS],
+    global_entries: [u64; LINEAR_TRANSLATION_BITMAP_WORDS],
     // Device grants are evicted at mapping/presentation boundaries, never
     // checked on an ordinary RAM hit. Fill removes stale ownership on reuse.
-    ioram_entries: [u64; LINEAR_TRANSLATION_WRITE_WORDS],
+    ioram_entries: [u64; LINEAR_TRANSLATION_BITMAP_WORDS],
     ioram_active: bool,
     #[cfg(feature = "jit")]
     pub(crate) rechecks: [TranslationRecheck; LINEAR_TRANSLATION_CACHE_SLOTS],
@@ -684,13 +681,12 @@ impl LinearTranslationCache {
         // need not be host-page aligned.
         // Revoke all guest aliases of this RAM page without evicting unrelated
         // data writes when execution discovers a code page or page table.
-        for (slot, entry) in self.entries.iter_mut().enumerate() {
+        for entry in &mut self.entries {
             if entry
                 .bias
                 .wrapping_add(u64::from(entry.tag) & u64::from(LINEAR_TRANSLATION_PAGE_MASK))
                 == backing_page
             {
-                self.write_permissions[slot >> 6] &= !(1u64 << (slot & 63));
                 entry.write_tag = 0;
             }
         }
@@ -705,7 +701,6 @@ impl LinearTranslationCache {
             .wrapping_add(u64::from(entry.tag) & u64::from(LINEAR_TRANSLATION_PAGE_MASK))
             == backing_page
         {
-            self.write_permissions[slot >> 6] &= !(1u64 << (slot & 63));
             entry.write_tag = 0;
         }
     }
@@ -714,9 +709,8 @@ impl LinearTranslationCache {
         Self {
             state: LINEAR_TRANSLATION_GENERATION_STEP,
             entries: [LinearTranslationCacheEntry::EMPTY; LINEAR_TRANSLATION_CACHE_SLOTS],
-            write_permissions: [0; LINEAR_TRANSLATION_WRITE_WORDS],
-            global_entries: [0; LINEAR_TRANSLATION_WRITE_WORDS],
-            ioram_entries: [0; LINEAR_TRANSLATION_WRITE_WORDS],
+            global_entries: [0; LINEAR_TRANSLATION_BITMAP_WORDS],
+            ioram_entries: [0; LINEAR_TRANSLATION_BITMAP_WORDS],
             ioram_active: false,
             #[cfg(feature = "jit")]
             rechecks: [TranslationRecheck::EMPTY; LINEAR_TRANSLATION_CACHE_SLOTS],
@@ -754,7 +748,6 @@ impl LinearTranslationCache {
             & LINEAR_TRANSLATION_GENERATION_MASK;
         if next_generation == 0 {
             self.entries = [LinearTranslationCacheEntry::EMPTY; LINEAR_TRANSLATION_CACHE_SLOTS];
-            self.write_permissions = [0; LINEAR_TRANSLATION_WRITE_WORDS];
             self.state = LINEAR_TRANSLATION_GENERATION_STEP | user;
         } else {
             self.state = next_generation | user;
@@ -796,8 +789,7 @@ impl LinearTranslationCache {
                 *entry = LinearTranslationCacheEntry::EMPTY;
             }
         }
-        // A stale bitmap bit cannot grant access without a matching tag. Fill
-        // replaces it before publishing a new translation in the empty row.
+        // A fill resets global and device membership before reusing a row.
     }
 
     #[inline]
@@ -811,25 +803,17 @@ impl LinearTranslationCache {
         // transition selects that tag; it does not change any page mapping.
         // Supervisor entries remain unavailable to user accesses, including
         // their write tokens. Architectural mapping invalidation retires both.
-        self.state = (self.state & !LINEAR_TRANSLATION_USER)
-            | if user { LINEAR_TRANSLATION_USER } else { 0 };
+        self.state = self.state_for(user);
+    }
+
+    #[inline(always)]
+    fn state_for(&self, user: bool) -> TranslationTag {
+        (self.state & LINEAR_TRANSLATION_GENERATION_MASK) | TranslationTag::from(user)
     }
 
     #[inline(always)]
     pub(crate) fn slot(linear: LinearAddr) -> usize {
         ((linear.0 >> 12) as usize) & (LINEAR_TRANSLATION_CACHE_SLOTS - 1)
-    }
-
-    #[inline(always)]
-    fn write_allowed(&self, slot: usize) -> bool {
-        (self.write_permissions[slot >> 6] & (1u64 << (slot & 63))) != 0
-    }
-
-    #[inline(always)]
-    fn set_write_allowed(&mut self, slot: usize, allowed: bool) {
-        let bit = 1u64 << (slot & 63);
-        let word = &mut self.write_permissions[slot >> 6];
-        *word = (*word & !bit) | (u64::from(allowed) << (slot & 63));
     }
 
     #[inline(always)]
@@ -839,8 +823,28 @@ impl LinearTranslationCache {
         user: bool,
         write: bool,
     ) -> Option<BackingToken> {
+        self.lookup_state(linear, self.state_for(user), write)
+    }
+
+    #[inline(always)]
+    fn lookup_current_read(&self, linear: LinearAddr) -> Option<BackingToken> {
+        self.lookup_state(linear, self.state, false)
+    }
+
+    #[inline(always)]
+    fn lookup_current_write(&self, linear: LinearAddr) -> Option<BackingToken> {
+        self.lookup_state(linear, self.state, true)
+    }
+
+    #[inline(always)]
+    fn lookup_state(
+        &self,
+        linear: LinearAddr,
+        state: TranslationTag,
+        write: bool,
+    ) -> Option<BackingToken> {
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        if user == (self.state & LINEAR_TRANSLATION_USER != 0) {
+        if state == self.state {
             let hit = if write {
                 crate::chipinterp::native::lookup::<true>(self, linear.0)
             } else {
@@ -850,58 +854,22 @@ impl LinearTranslationCache {
                 return hit;
             }
         }
-        let slot = Self::slot(linear);
-        let entry = self.entries[slot];
-        let linear_page = linear.0 & LINEAR_TRANSLATION_PAGE_MASK;
-        let user_flag = if user { LINEAR_TRANSLATION_USER } else { 0 };
-        let expected = Self::tag(
-            linear_page,
-            (self.state & LINEAR_TRANSLATION_GENERATION_MASK) | user_flag,
-        );
-        if entry.tag != expected || (write && !self.write_allowed(slot)) {
+        let entry = self.entries[Self::slot(linear)];
+        let expected = Self::tag(linear.0 & LINEAR_TRANSLATION_PAGE_MASK, state);
+        let tag = if write { entry.write_tag } else { entry.tag };
+        if tag != expected {
             return None;
         }
         let backing = BackingToken(entry.bias.wrapping_add(u64::from(linear.0)));
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        if user == (self.state & LINEAR_TRANSLATION_USER != 0) {
-            crate::chipinterp::native::publish(self, linear.0, backing, self.write_allowed(slot));
+        if state == self.state {
+            crate::chipinterp::native::publish(
+                self,
+                linear.0,
+                backing,
+                entry.write_tag == expected,
+            );
         }
-        Some(backing)
-    }
-
-    #[inline(always)]
-    fn lookup_current_read(&self, linear: LinearAddr) -> Option<BackingToken> {
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        if let Some(hit) = crate::chipinterp::native::lookup::<false>(self, linear.0) {
-            return Some(hit);
-        }
-        let slot = Self::slot(linear);
-        let entry = self.entries[slot];
-        let linear_page = linear.0 & LINEAR_TRANSLATION_PAGE_MASK;
-        if entry.tag != Self::tag(linear_page, self.state) {
-            return None;
-        }
-        let backing = BackingToken(entry.bias.wrapping_add(u64::from(linear.0)));
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        crate::chipinterp::native::publish(self, linear.0, backing, self.write_allowed(slot));
-        Some(backing)
-    }
-
-    #[inline(always)]
-    fn lookup_current_write(&self, linear: LinearAddr) -> Option<BackingToken> {
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        if let Some(hit) = crate::chipinterp::native::lookup::<true>(self, linear.0) {
-            return Some(hit);
-        }
-        let slot = Self::slot(linear);
-        let entry = self.entries[slot];
-        let linear_page = linear.0 & LINEAR_TRANSLATION_PAGE_MASK;
-        if entry.tag != Self::tag(linear_page, self.state) || !self.write_allowed(slot) {
-            return None;
-        }
-        let backing = BackingToken(entry.bias.wrapping_add(u64::from(linear.0)));
-        #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-        crate::chipinterp::native::publish(self, linear.0, backing, self.write_allowed(slot));
         Some(backing)
     }
 
@@ -916,7 +884,6 @@ impl LinearTranslationCache {
         self.global_entries[slot >> 6] &= !(1u64 << (slot & 63));
         let linear_page = linear.0 & LINEAR_TRANSLATION_PAGE_MASK;
         let bias = backing.0.wrapping_sub(u64::from(linear.0));
-        let user_flag = if user { LINEAR_TRANSLATION_USER } else { 0 };
         let current = self.entries[slot];
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::invalidate(current.tag as u32 & LINEAR_TRANSLATION_PAGE_MASK);
@@ -924,13 +891,8 @@ impl LinearTranslationCache {
         // (including an interpreted access) must evict the same collider.
         #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
         crate::chipjit::native::invalidate_data(linear.0);
-        let expected_identity = Self::tag(
-            linear_page,
-            (self.state & LINEAR_TRANSLATION_GENERATION_MASK) | user_flag,
-        );
-        let preserve_write =
-            current.tag == expected_identity && current.bias == bias && self.write_allowed(slot);
-        self.set_write_allowed(slot, write || preserve_write);
+        let expected_identity = Self::tag(linear_page, self.state_for(user));
+        let preserve_write = current.write_tag == expected_identity && current.bias == bias;
         self.entries[slot] = LinearTranslationCacheEntry {
             bias,
             tag: expected_identity,
@@ -966,7 +928,6 @@ impl LinearTranslationCache {
         for (word, slots) in self.ioram_entries.iter_mut().enumerate() {
             let mut bits = core::mem::take(slots);
             self.global_entries[word] &= !bits;
-            self.write_permissions[word] &= !bits;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -1597,6 +1558,7 @@ impl Cpu {
         // A qualification fault can enter a handler before the final CS load.
         if (self.cached_cpl == 3) != (cpl == 3) {
             self.invalidate_fetch_translations();
+            self.translation_cache.set_current_user(cpl == 3);
         }
         self.cached_cpl = cpl;
     }
@@ -2919,6 +2881,18 @@ mod tests {
         cache.fill(linear, backing, false, false);
         assert_eq!(cache.lookup(linear, false, true), Some(backing));
 
+        let remapped = BackingToken(0x9456);
+        cache.fill(linear, remapped, false, false);
+        assert_eq!(cache.lookup_current_read(linear), Some(remapped));
+        assert_eq!(cache.lookup_current_write(linear), None);
+
+        cache.fill(linear, backing, false, true);
+        cache.fill(linear, backing, true, false);
+        assert_eq!(cache.lookup(linear, true, false), Some(backing));
+        assert_eq!(cache.lookup(linear, true, true), None);
+        assert_eq!(cache.lookup_current_write(linear), None);
+
+        cache.fill(linear, backing, false, true);
         cache.invalidate();
         cache.fill(linear, backing, false, false);
         assert_eq!(cache.lookup(linear, false, true), None);
@@ -2996,7 +2970,6 @@ mod tests {
         assert_eq!(cpu.jit_invalidated_range, None);
     }
 
-    #[cfg(a64_jit)]
     #[test]
     fn jit_code_promotion_revokes_physical_aliases_only() {
         let mut cache = LinearTranslationCache::new();
@@ -3030,6 +3003,31 @@ mod tests {
             cache.entries[LinearTranslationCache::slot(LinearAddr(0x2000))].write_tag,
             cache.entries[LinearTranslationCache::slot(LinearAddr(0x2000))].tag
         );
+    }
+
+    #[test]
+    fn cr3_reload_keeps_only_live_global_write_grants() {
+        let mut cpu = Cpu::new();
+        cpu.cr4 = CR4_PGE;
+        let code = LinearAddr(0x1000);
+        let data = LinearAddr(0x2000);
+        let local = LinearAddr(0x3000);
+        for linear in [code, data, local] {
+            cpu.fill_cached_write_translation(linear, BackingToken(u64::from(linear.0)), false);
+            cpu.mark_cached_translation_global(linear, linear != local);
+        }
+        cpu.translation_cache.revoke_writable_aliases(0x1000);
+        cpu.invalidate_non_global_translations();
+        assert_eq!(
+            cpu.cached_current_read_translation(code),
+            Some(BackingToken(0x1000))
+        );
+        assert_eq!(cpu.cached_current_write_translation(code), None);
+        assert_eq!(
+            cpu.cached_current_write_translation(data),
+            Some(BackingToken(0x2000))
+        );
+        assert_eq!(cpu.cached_current_write_translation(local), None);
     }
 
     #[test]
@@ -3131,12 +3129,17 @@ mod tests {
     }
 
     #[test]
-    fn task_entry_privilege_change_expires_supervisor_fetch() {
+    fn task_entry_privilege_change_selects_user_data_and_expires_supervisor_fetch() {
         let mut cpu = Cpu::new();
         cpu.cr0 |= CR0_PE;
         let linear = LinearAddr(0x3000);
         cpu.fill_fetch_cache(linear, PhysAddr(0x7000));
+        let backing = BackingToken(0x7000);
+        cpu.fill_cached_write_translation(linear, backing, false);
         cpu.task_switch_cpl(3);
+        assert_eq!(cpu.cached_current_read_translation(linear), None);
+        assert_eq!(cpu.cached_current_write_translation(linear), None);
+        assert_eq!(cpu.cached_read_translation(linear, false), Some(backing));
         // A user handler entered on a qualification fault sees CPL3 already.
         cpu.set_seg_cache(
             SegmentReg::Cs,
@@ -3146,6 +3149,8 @@ mod tests {
             },
         );
         assert_eq!(cpu.fetch_cache_phys(linear), None);
+        cpu.task_switch_cpl(0);
+        assert_eq!(cpu.cached_current_write_translation(linear), Some(backing));
     }
 
     #[test]

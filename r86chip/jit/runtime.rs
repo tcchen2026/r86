@@ -443,16 +443,15 @@ impl Engine {
             _ => panic!("chip service from non-memory word {word:#x}"),
         };
         let linear = LinearAddr(cpu.seg(seg).base.wrapping_add(offset));
-        let user = cpu.cpl() == 3;
         let fetch = word & 127 == 0x5b && word & (1 << 29) != 0;
         let token = if fetch {
             cpu.fetch_cache_lookup(linear)
                 .or_else(|| mmu::try_resident_fetch_translation(cpu, bus, linear))
                 .map(|hit| hit.backing)
         } else if write {
-            cpu.cached_write_translation(linear, user)
+            cpu.cached_current_write_translation(linear)
         } else {
-            cpu.cached_read_translation(linear, user)
+            cpu.cached_current_read_translation(linear)
         }
         .or_else(|| {
             if fetch {
@@ -462,7 +461,7 @@ impl Engine {
             // A later write walk may see a different guest PTE.
             if write
                 && (matches!(word & 127, 0x07 | 0x47) || word & 127 == 0x5b && f < 4)
-                && cpu.cached_read_translation(linear, user).is_some()
+                && cpu.cached_current_read_translation(linear).is_some()
             {
                 return None;
             }
