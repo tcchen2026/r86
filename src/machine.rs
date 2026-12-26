@@ -4133,7 +4133,9 @@ impl Bus for HostBus {
         !self.attention && self.pic.pending_irq().is_none()
     }
 
-    #[inline(always)]
+    // Keep device decode and split accesses out of the cached token paths.
+    // Forcing physical reads inline replicates the byte decoder at every
+    // level of a wide read, including page walks and instruction fetch.
     fn read_phys_u8(&mut self, addr: PhysAddr) -> Result<u8, MemError> {
         let addr = self.cpu_phys_addr(addr);
         if let Some(value) = self.vga.memory_read(addr.0, 1) {
@@ -4226,7 +4228,6 @@ impl Bus for HostBus {
         unsafe { *(token.0 as *const u8) }
     }
 
-    #[inline(always)]
     fn read_phys_u16(&mut self, addr: PhysAddr) -> Result<u16, MemError> {
         let Some(addr) = self.cpu_phys_range(addr, 2) else {
             let lo = self.read_phys_u8(addr)? as u16;
@@ -4267,7 +4268,6 @@ impl Bus for HostBus {
         unsafe { ram_read_u16(token.0 as *const u8) }
     }
 
-    #[inline(always)]
     fn read_phys_u32(&mut self, addr: PhysAddr) -> Result<u32, MemError> {
         let Some(addr) = self.cpu_phys_range(addr, 4) else {
             let lo = self.read_phys_u16(addr)? as u32;
@@ -4310,7 +4310,6 @@ impl Bus for HostBus {
         unsafe { ram_read_u32(token.0 as *const u8) }
     }
 
-    #[inline(always)]
     fn read_phys_u64(&mut self, addr: PhysAddr) -> Result<u64, MemError> {
         let Some(addr) = self.cpu_phys_range(addr, 8) else {
             let lo = self.read_phys_u32(addr)? as u64;
@@ -4339,7 +4338,6 @@ impl Bus for HostBus {
         }
     }
 
-    #[inline(always)]
     fn probe_phys_write_u8(&mut self, addr: PhysAddr) -> Result<(), MemError> {
         let addr = self.cpu_phys_addr(addr);
         if self.pci.firmware.contains_memory(addr.0, 1) {
@@ -4347,21 +4345,12 @@ impl Bus for HostBus {
         }
         match self.classify_phys_kind(addr, 1) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => self.backing_byte_index(addr).map(|_| ()),
-            PhysRegionKind::Mmio if PcVga::contains_legacy(addr.as_u64()) => Ok(()),
-            PhysRegionKind::Mmio => Ok(()),
-            PhysRegionKind::Framebuffer
-                if PcVga::contains_lfb(addr.as_u64(), 1, self.pci.vga_lfb_base())
-                    && self.pci.vga_mem_enabled() =>
-            {
-                Ok(())
-            }
-            PhysRegionKind::Framebuffer => Ok(()),
+            PhysRegionKind::Mmio | PhysRegionKind::Framebuffer => Ok(()),
             PhysRegionKind::Hole if addr.0 < PC_PHYS_LIMIT => Ok(()),
             PhysRegionKind::Hole | PhysRegionKind::Mixed => Err(MemError::OutOfRange { addr }),
         }
     }
 
-    #[inline(always)]
     fn write_phys_u8(&mut self, addr: PhysAddr, value: u8) -> Result<(), MemError> {
         let addr = self.cpu_phys_addr(addr);
         if self.vga.memory_write(addr.0, 1, value as u64) {
