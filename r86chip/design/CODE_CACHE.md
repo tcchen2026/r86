@@ -43,11 +43,15 @@ index and release watches. Requalify the root before publishing it.
 3. A stale index hit compares the exact saved source bytes. Discard
    changed or negative entries. Before reusing a matching caller, restore
    its original exits. A same-page callee may have changed independently.
-4. A linked JAL stays on the qualified guest page and within native
-   displacement range. A link miss can patch the caller only if the arena
-   generation survived lookup. Publish emitted and patched words with
-   FENCE.I before resuming bank 1. [Native instruction coherence](RTL.md)
-   and guest source validity have separate lifetimes.
+4. GLINK stays on the qualified guest page and within native displacement
+   range. The patch uses the target record's instruction count. For a
+   conditional taken edge it replaces the branch itself and retains the
+   condition. Restoring that word recovers the original slow taken stub.
+   The fallthrough has its own patch. A miss can patch the caller only
+   if the arena generation survived lookup.
+5. Publish emitted and patched words with FENCE.I before resuming bank 1.
+   [Native instruction coherence](RTL.md) and guest source validity have
+   separate lifetimes.
 
 [Cache tests](../jit/cache.rs) cover eviction and link restoration.
 [jit_checks.py](../experiments/jit_checks.py) observes aliases, remapping,

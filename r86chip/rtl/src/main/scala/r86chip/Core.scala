@@ -185,11 +185,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val xStatic = Reg(Bool())
   val xCause = Reg(UInt(4.W))
   val xFaultValue = Reg(UInt(32.W))
-  val xUnit = Reg(UInt(7.W))
+  val xUnit = Reg(UInt(5.W))
   val xLane = Reg(UInt(2.W))
   val xControl = Reg(UInt(7.W))
   val xShiftKind = Reg(UInt(3.W))
-  val xSubtract = Reg(Bool())
   val xSystem = Reg(Bool())
   val wWrite = RegInit(false.B)
   val wRD = Reg(UInt(6.W))
@@ -222,7 +221,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val M = new Fields(mWord)
   val X = new Fields(xWord)
   // A load in X already holds its value, unless the word-access unit does it.
-  val xQuick = X.memory && !X.store && !xSlow
+  val xQuick = X.memory && !X.store && !xSlow && !X.gld
 
   // ---- D to A: issue ----
   // Decided here, a clock early, so A starts from registers: which register
@@ -243,16 +242,21 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val aLimit = Reg(UInt(32.W))
   val aRights = Reg(UInt(4.W))
   val headCross = (banks == 2).B && !bank && H.is(0x7b) && H.f3 === 6.U && H.f7 === 0.U
-  val headRA = Cat(headCross || bank, H.rs1)
-  val headRB = Cat(bank, H.rs2)
+  // Indexed GLD spends one A cycle on the shared Zba adder. Start
+  // with the index and base, then read the old destination on port B.
+  val scalePending = RegInit(false.B)
+  val scaledBase = Reg(UInt(32.W))
+  val headRA = Cat(headCross || bank, Mux(H.gld, Mux(H.indexed, H.index, H.base), H.rs1))
+  val headRB = Cat(bank, Mux(H.gld, Mux(H.indexed, H.base, H.container), H.rs2))
   val aDest = Cat(A.crossWrite || aBank, A.dest)
   val aWrites = A.writes && A.dest =/= 0.U
   // Where the newest producer of register r is after this clock edge. The
   // word now in A, if any, moves to M whenever a new word is issued.
+  def olderProducer(r: UInt): UInt =
+    Mux(mValid && mWrite && mRD === r, Mux(mGo, fromX, fromM),
+      Mux(xValid && xWrite && xRD === r, Mux(xLeaves, fromW, fromX), fromRF))
   def producer(r: UInt): UInt =
-    Mux(aValid && aWrites && aDest === r, fromM,
-      Mux(mValid && mWrite && mRD === r, Mux(mGo, fromX, fromM),
-        Mux(xValid && xWrite && xRD === r, Mux(xLeaves, fromW, fromX), fromRF)))
+    Mux(aValid && aWrites && aDest === r, fromM, olderProducer(r))
   // A producer moves on with its stage.
   def follow(src: UInt): UInt = MuxLookup(src, fromRF)(Seq(
     fromM -> Mux(mGo, fromX, fromM), fromX -> Mux(xLeaves, fromW, fromX)))
@@ -280,11 +284,12 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val (opA, okA, arrivingA) = operand(aSrcA, aZeroA, readOperand(rf(0), headRA, aRA))
   val (opB, okB, arrivingB) = operand(aSrcB, aZeroB, readOperand(rf(1), headRB, aRB))
 
-  val smallB = Mux(A.earlyUsesB, opB, A.immI)
-  val smallA = MuxLookup(Mux(A.zbaOk, A.f3, 0.U), opA)(Seq(
-    2.U -> Cat(opA(30, 0), 0.U(1.W)),
-    4.U -> Cat(opA(29, 0), 0.U(2.W)),
-    6.U -> Cat(opA(28, 0), 0.U(3.W))))
+  val smallB = Mux(A.earlyUsesB || A.indexed, opB, A.immI)
+  val scale = Mux(A.indexed, aWord(21, 20), Mux(A.zbaOk, A.f3(2, 1), 0.U))
+  val smallA = MuxLookup(scale, opA)(Seq(
+    1.U -> Cat(opA(30, 0), 0.U(1.W)),
+    2.U -> Cat(opA(29, 0), 0.U(2.W)),
+    3.U -> Cat(opA(28, 0), 0.U(3.W))))
   val smallSub = A.earlyKind === 4.U
   val smallSum = smallA + Mux(smallSub, ~smallB, smallB) + smallSub.asUInt
   val smallValue = Mux(A.is(0x37), A.immU, Mux(A.is(0x17), aPC + A.immU,
@@ -295,8 +300,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
 
   // The native address or guest linear address is one addition after the
   // operand; the guest offset (for the limit check in M) is another.
-  val offset = opA + A.displacement
-  val linear = opA + aBase
+  val addressBase = Mux(A.indexed, scaledBase, opA)
+  val offset = addressBase + A.displacement
+  val linear = addressBase + aBase
   l1.io.clk := clock
   l1.io.read_addr := linear(15, 12)
   val l1Slot = l1.io.read_data
@@ -313,7 +319,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // A waits for an operand it needs now, for XEA32 ahead of it (whose
   // register write is only known at commit and which uses the cache port),
   // and while a table is being swept.
-  val aWait = (A.needA && !okA) || (A.needB && !aBaseOk) ||
+  // A is the only scaled adder. Ordinary dependent RV operations can
+  // still consume a late result on the full-width status ALU in X.
+  val aWait = scalePending || (A.zbaOk && !(okA && okB)) ||
+    (A.needA && !okA) || (A.needB && !aBaseOk) ||
     (mValid && M.ea) || (xValid && X.ea) || l2.sweeping || jt.sweeping ||
     (A.xjt && ((mValid && (M.pushRet || M.xjt)) || (xValid && (X.pushRet || X.xjt))))
   val aGo = aValid && !redo && !aWait && mFree
@@ -352,6 +361,15 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.take := front.io.valid && aFree && !io.busy && live
   aSrcA := follow(aSrcA)
   aSrcB := follow(aSrcB)
+  when(aValid && scalePending && okA && okB) {
+    scalePending := false.B
+    scaledBase := smallSum
+    // The word itself cannot be the producer of its old value.
+    rf(1).io.read_addr := aDest
+    aRB := aDest
+    aZeroB := false.B
+    aSrcB := olderProducer(aDest)
+  }
   when(front.io.take) {
     aValid := true.B
     aPC := front.io.head.pc
@@ -364,8 +382,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
     aCounter := front.io.head.counter
     aRA := headRA
     aRB := headRB
-    aZeroA := H.rs1 === 0.U
-    aZeroB := H.rs2 === 0.U
+    scalePending := H.indexed
+    aZeroA := headRA(4, 0) === 0.U
+    aZeroB := headRB(4, 0) === 0.U
     aSrcA := producer(headRA)
     aSrcB := producer(headRB)
     aBase := Mux(H.guestMemory, segmentBase + H.displacement,
@@ -448,9 +467,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
     limitRoom(32) === mRights(3) && Mux(mRights(3), fits(~mResult), fits(limitRoom))
   val mReason = Mux(!contextOk, 1.U(3.W),
     Mux(!segmentOk, 2.U(3.W), Mux(!mSpanOk, 3.U(3.W), Mux(!mTlbHit, 4.U(3.W), 0.U(3.W)))))
-  val walk = mWalk && Mux(M.guestMemory, contextOk && segmentOk, M.xtlook)
+  val legalLoad = !M.gld || (mBank && M.readLegal)
+  val walk = mWalk && Mux(M.guestMemory, legalLoad && contextOk && segmentOk, M.xtlook)
   val refill = walk && l2.live && l2.payload(31, 22) === mLinear(31, 22)
-  val guestOk = !M.guestMemory || mReason === 0.U
+  val guestOk = !M.guestMemory || (legalLoad && mReason === 0.U)
   val slow = M.memory && guestOk && (mSplit || mAddr(31))
   val cached = M.memory && guestOk && !mSplit && !mAddr(31)
   val absent = cached && !io.d_hit && !io.d_error
@@ -486,7 +506,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mRasMatch = M.xjt && mWord(20) && rasCount =/= 0.U && rasTopEip === mA
   val mTarget = Mux(M.is(0x67), (mA + M.immI) & "hfffffffe".U,
     Mux(M.xjt, Cat(Mux(mRasMatch, rasTopNative, jt.payload(29, 0)), 0.U(2.W)),
-      mPC + Mux(M.is(0x6f), M.immJ, M.immB)))
+      mPC + Mux(M.glink, M.linkOffset, Mux(M.is(0x6f), M.immJ, M.immB))))
   // Faults that depend only on the word, its bank and (for a segment named
   // by a register) rs2, which such a word already had in A.
   def staticDecode(F: Fields, w: UInt, bk: Bool, b: UInt): Bool = {
@@ -565,7 +585,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
           3.U -> (rs1(4) || rs2 =/= 0.U)))
       }
     }
-    bad
+    Mux(F.gld, !bk || !F.readLegal, Mux(F.glink, !bk || rs1 > 16.U, bad))
   }
   val mBad = staticDecode(M, mWord, mBank, mB)
   val mMisaligned = M.nativeMemory && !mBad &&
@@ -576,12 +596,13 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mEbreak = mWord === "h00100073".U
   val mArith = (M.is(0x13) || M.is(0x33)) && !M.muldiv
   val mPlain = mArith && !M.zba
+  val mImmediate = M.is(0x13) || M.xalui
+  val mCount = M.is(0x3b) && M.f7(0)
+  val rvAlu = M.rvLogic || M.rvSub
   val units = Seq(
-    (M.is(0x0b) && M.f3 < 4.U) || M.xalui,
+    (M.is(0x0b) && M.f3 < 4.U) || M.xalui || M.gld || rvAlu,
     M.is(0x3b) || (mPlain && (M.f3 === 1.U || M.f3 === 5.U)),
-    M.memory && !M.store,
-    mArith && (M.zba || M.f3 === 0.U),
-    mPlain && (M.f3 === 4.U || M.f3 >= 6.U),
+    M.memory && !M.store && !M.gld,
     mPlain && (M.f3 === 2.U || M.f3 === 3.U))
   val loadValue = extend((io.d_word >> Cat(mAddr(1, 0), 0.U(3.W)))(31, 0), M)
 
@@ -595,26 +616,33 @@ class Core(banks: Int, d: CacheShape) extends Module {
     xHit := mHit
     xCounter := mCounter
     xFixed := mFixed
-    xA := Mux(mAok, mA, xOut)
-    // An immediate operand takes rs2's place.
-    val immediate = M.is(0x13) || M.xalui
-    val count = M.is(0x3b) && M.f7(0)
-    xB := Mux(!immediate && !count && !mBok, xOut,
-      Mux(immediate, Mux(M.incdec, 1.U(32.W), M.immI), Mux(count, M.rs2, mB)))
+    // The bypass is the last mux on the path back from the full ALU.
+    // Select the old GLD container or the ordinary operand before it.
+    xA := Mux(Mux(M.gld, mBok, mAok), Mux(M.gld, mB, mA), xOut)
+    xB := Mux(M.gld, loadValue, Mux(mImmediate,
+      Mux(M.incdec, 1.U(32.W), M.immI), Mux(mCount, M.rs2, mB)))
     xStatic := mPcFault || mError || mBad || mMisaligned || mTargetFault
     xCause := Mux(mPcFault, 0.U, Mux(mError, 1.U, Mux(mTargetFault, 0.U,
       Mux(mMisaligned, Mux(M.store, 6.U, 4.U), Mux(mEcall, 11.U, Mux(mEbreak, 3.U, 2.U))))))
     xFaultValue := Mux(mPcFault || mError, mPC, Mux(mTargetFault, mTarget,
       Mux(mMisaligned, mAddr, Mux(mEcall, 0.U, Mux(mEbreak, mPC, mWord)))))
     xTargetBad := mTarget(1, 0) =/= 0.U
-    xUnit := Cat(!units.reduce(_ || _), Cat(units.reverse))
+    xUnit := Mux(mDone, 0.U, Cat(!units.reduce(_ || _), Cat(units.reverse)))
     xLane := Mux(M.is(0x0b), M.f3(1, 0), Mux(M.is(0x3b), M.f7(2, 1), 0.U))
     // XALUI is XALU on the dword lane with an immediate, always committed.
     // funct3 7 is INC (imm 1) or DEC (imm -1): ADD or SUB of one, CF kept.
     xControl := Mux(M.xalui,
       Cat(0.U(1.W), M.incdec, 0.U(1.W), 1.U(1.W), Mux(M.incdec, Mux(mWord(31), 5.U(3.W), 0.U(3.W)), M.f3)), M.f7)
+    when(M.gld) {
+      xLane := M.lane
+      xControl := Mux(M.copyLane, "h40".U, M.operation)
+    }
     xShiftKind := Mux(M.is(0x3b), M.f3, Mux(M.f3 === 1.U, 0.U(3.W), Mux(mWord(30), 2.U(3.W), 1.U(3.W))))
-    xSubtract := M.is(0x33) && M.f7 === "h20".U && M.f3 === 0.U
+    // RV operations select the dword lane and never write status.
+    when(rvAlu) {
+      xControl := Mux(M.rvSub, 5.U, MuxLookup(M.f3, 0.U(3.W))(Seq(
+        4.U -> 6.U(3.W), 6.U -> 1.U(3.W), 7.U -> 4.U(3.W))))
+    }
     xSystem := (M.is(0x2b) && M.f3 =/= 0.U) || (M.is(0x6b) && M.f3 >= 1.U && M.f3 <= 3.U) ||
       (M.is(0x7b) && (M.f3 === 2.U || M.f3 === 4.U))
     xResult := mResult
@@ -653,12 +681,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val rs1 = X.rs1
   val rs2 = X.rs2
   val store = X.store
-  val addA = MuxLookup(Mux(X.zba, f3, 0.U), a)(Seq(
-    2.U -> Cat(a(30, 0), 0.U(1.W)),
-    4.U -> Cat(a(29, 0), 0.U(2.W)),
-    6.U -> Cat(a(28, 0), 0.U(3.W))))
-  val addSub = addA + Mux(xSubtract, ~b, b) + xSubtract.asUInt
-  val logic = MuxLookup(f3(1, 0), a ^ b)(Seq(2.U -> (a | b), 3.U -> (a & b)))
   val less = Mux(f3(0), a < b, a.asSInt < b.asSInt)
   val xCondition = XFlags.condition(rs1, flagsNow)
   val (guestResult, guestStatus) = XFlags.alu(a, b, xLane, xControl, flagsNow)
@@ -749,17 +771,21 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }.elsewhen(last) {
       slowDone := true.B
       slowError := false.B
-      slowValue := extend((Cat(access.io.rdata, Mux(xSplit, slowLow, access.io.rdata)) >>
+      val completed = extend((Cat(access.io.rdata, Mux(xSplit, slowLow, access.io.rdata)) >>
         Cat(xAddr(1, 0), 0.U(3.W)))(31, 0), X)
+      slowValue := completed
+      when(X.gld) { xB := completed }
     }.otherwise {
       slowStep := slowStep + 1.U
       when(slowStep === 0.U) { slowLow := access.io.rdata }
     }
   }
+  when(mGo && !M.gld && !mImmediate && !mCount && !mBok) { xB := xOut }
   val load = Mux(slowDone, slowValue, xLoad)
 
   val xjtReturn = X.xjt && xWord(20)
-  val tickExpired = tick < xWord(31, 20)
+  val charge = RegEnable(Mux(M.glink, mWord(11, 7) +& 1.U, mWord(31, 20)), mGo)
+  val tickExpired = tick < charge
 
   val done = WireDefault(true.B)
   // A fault that depends on operand values or state. System words register
@@ -933,16 +959,28 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h4231000c".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320001".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
     }
   }
+  when(X.gld) {
+    writeRD := !X.discard
+    writeIndex := X.container
+    statusWrite := !X.copyLane
+    statusCommit := true.B
+  }
+  when(X.glink) {
+    conditional := true.B
+    taken := rs1(4) || xCondition
+    tickOp := taken
+    when(taken && tickExpired) { forced := true.B; target := runtimeReturn }
+  }
   when(conditional) { jump := taken }
-  val value = Mux(xDone, xResult, Mux1H(Seq(
+  val value = Mux1H(Seq(xDone -> xResult,
     (xUnit(0) || xUnit(1)) -> merged, xUnit(2) -> load,
-    xUnit(3) -> addSub, xUnit(4) -> logic, xUnit(5) -> less.asUInt, xUnit(6) -> other)))
+    xUnit(3) -> less.asUInt, xUnit(4) -> other))
   xOut := value
 
   // System words take two clocks: operand checks are registered first.
@@ -1090,7 +1128,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }
     when(flagsCommit || storeCommitsFlags) { guestFlags := pendingFlags }
     when(leaveBank || tickLeave) { pendingFlags := flagsNow }
-    when(tickOp && !tickExpired) { tick := tick - xWord(31, 20) }
+    when(tickOp && !tickExpired) { tick := tick - charge }
     when(tickSet) { tick := a }
     when(jtFill || jtInvalidate) { jt.write := true.B; jt.writeLive := jtFill }
     when(jtFlush) { jt.flush := true.B }
@@ -1153,7 +1191,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }
     when(leaveBank || tickLeave) {
       bank := false.B
-      guestReturn := Mux(tickOp, xPC, xPC + 4.U)
+      guestReturn := Mux(X.glink, xTarget - 4.U, Mux(tickOp, xPC, xPC + 4.U))
       exitReason := Mux(tickOp, "hfff".U, xWord(31, 20))
     }
   }

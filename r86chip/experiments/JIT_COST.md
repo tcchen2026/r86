@@ -13,19 +13,29 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 7,920 LUT1–4, 1,229 ALU, 2,817 FF, 194 BSRAM, 63 RAM16SDP4, zero DSP |
-| nextpnr, registered three-pin probe | 9,741 of 138,240 LUT4 sites, 3,173 FF, 194 of 340 BSRAM, estimated 86.0 MHz |
-| Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, seed 86 |
+| Yosys 0.52, GW5A, no wide LUTs | 7,988 LUT1–4, 1,235 ALU, 2,827 FF, 194 BSRAM, 63 RAM16SDP4, zero DSP |
+| Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
+
+| Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `de98ef5` | 86 | 9,741 | 3,173 | 194 | 86.00 |
+| `de98ef5` | 87 | 9,754 | 3,173 | 194 | 66.99 |
+| GLD and GLINK | 86 | 9,797 | 3,183 | 194 | 75.86 |
+| GLD and GLINK | 87 | 9,776 | 3,183 | 194 | 80.41 |
 
 Use the routed LUT4 occupancy for the 10K and 15K comparisons. Mapped
 logic primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
-calibration, storage, display, I/O bridges and board startup. A single
-seed is insufficient for timing signoff.
+calibration, storage, display, I/O bridges and board startup. Both builds
+fit the same 60 MHz constraint. The frequency ordering reverses across
+seeds. Compare cycles at a common clock. These estimates do not establish
+a board clock or timing signoff.
 
 ```sh
-python3 -B r86chip/experiments/system_rtl.py --out tmp/r86chip/route \
-  --pnr yowasp-nextpnr-himbaechel-gowin
+for seed in 86 87; do
+  python3 -B r86chip/experiments/system_rtl.py --out "tmp/r86chip/route-$seed" \
+    --pnr yowasp-nextpnr-himbaechel-gowin --seed "$seed"
+done
 ```
 
 The measured build used Chisel 7.12.0, Scala 2.13.18, sbt 1.12.11,
@@ -47,14 +57,14 @@ workload flags 14 (translation and cumulative counters), two banks
 and the same 24-clock RAM model. Clocks start after deasserting reset
 and stop at the firmware EBREAK before diagnostic write-back.
 
-| Endpoint in guest steps | a294095, 64+64 KiB | Current, 64+64 KiB | Current, 256+64 KiB |
+| Endpoint in guest steps | a294095, 64+64 KiB | b93ccff, 64+64 KiB | b93ccff, 256+64 KiB |
 | ---: | ---: | ---: | ---: |
 | 1,000,000 | 79,517,067 | 83,001,177 | 81,700,764 |
 | 4,000,000 | 113,685,846 | — | 100,410,963 |
 | 10,000,000 | 415,953,920 | 202,588,060 | 184,481,954 |
 | Clocks/completed x86, 1M–10M | 37.38 | 13.29 | 11.42 |
 
-The first million is 2.75% slower in the default build. The subsequent
+The first million is 2.75% slower in the 256+64 KiB build. The subsequent
 nine million completed instructions run 2.81× faster at equal capacity,
 3.27× faster with the larger instruction cache. The full ten-million-step
 comparison includes cold setup. Neither ratio is a Windows speedup.
@@ -84,6 +94,26 @@ Its `cache_estimate` is a host-only traffic heuristic. Use
 for the smaller pair. Subtract cumulative endpoints before division.
 
 ## Windows
+
+### 32 MiB system
+
+The [small workloads](B1_JIT.md) leave 24 MiB to Windows. The Windows 98
+run from reset through the drag completed 1,022,016,391 x86 instructions
+in 1,210,196,608 steps. With GLD and GLINK, total RV32 words fell from
+63,681,924,583 at `de98ef5` to 62,011,793,501. Both firmware runs matched
+300,133 interpreter observations, guest RAM and the final frame.
+
+These two loop windows each completed 524,288 guest instructions with no
+disk transfers. The RAM model waits 48 clocks per request and takes eight
+clocks per 32-bit beat. Both windows together went from 7.79 to 7.12
+clocks per completed instruction. They exclude input processing.
+
+| Windows 98 start (M steps) | de98ef5 words | GLD and GLINK words | de98ef5 clocks | GLD and GLINK clocks |
+| ---: | ---: | ---: | ---: | ---: |
+| 620 | 1,971,232 | 1,530,376 | 3,592,250 | 3,082,522 |
+| 710 | 2,014,398 | 1,709,628 | 4,572,765 | 4,385,922 |
+
+### 128 MiB guest reference
 
 The following reference uses `b93ccff` with 128 MiB guest RAM.
 See [the PC procedure](B1_JIT.md) for the frozen disks, boot parameters,

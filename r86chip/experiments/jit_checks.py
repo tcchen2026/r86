@@ -357,6 +357,61 @@ CASES = {
 
 # Cross-page XJT entries must expire on both explicit and physical remapping.
 CASES["cr3-remap"] = PAGING + REMAP.replace("invlpg [0x8000]", "mov eax, cr3\n    mov cr3, eax")
+
+# A missing page must leave both the arithmetic destination and flags
+# untouched. Retry the unaligned load once, then use an aliased high byte.
+CASES["indexed-load-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov dword [0x5800], 0xa003
+    mov dword [0xa001], 0x11223344
+    mov ebx, 0x5ffff5
+    mov ecx, 1
+    mov esi, 96
+.warm:
+    call target
+    dec esi
+    jnz .warm
+    mov dword [0x5800], 0
+    invlpg [0x600000]
+    call target
+    cmp dword [0x10000], 1
+    jne fail
+    jmp success
+target:
+    mov eax, 0x7fffffff
+    add eax, 1
+faulting:
+    add eax, [ebx+ecx*4+8]
+    jo fail
+    cmp eax, 0x91223344
+    jne fail
+    stc
+    mov ah, [ebx+ecx*4+10]
+    jnc fail
+    cmp ah, [ebx+ecx*4+10]
+    jne fail
+    cmp eax, 0x91222244
+    jne fail
+    ret
+fault_handler:
+    cmp eax, 0x80000000
+    jne fail
+    cmp dword [esp], 0
+    jne fail
+    cmp dword [esp+4], faulting
+    jne fail
+    mov edx, cr2
+    cmp edx, 0x600001
+    jne fail
+    mov edx, [esp+12]
+    and edx, 0x8d5
+    cmp edx, 0x894
+    jne fail
+    inc dword [0x10000]
+    mov dword [0x5800], 0xa003
+    invlpg [0x600000]
+    add esp, 4
+    iretd
+"""
 # Both BSWAP and operand-size RET are negative entries on this page. Unlike a
 # native RET, they never install a jump proof there. INVLPG still expires them.
 CASES["negative-invlpg"] = PAGING + """

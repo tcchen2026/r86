@@ -235,3 +235,53 @@ fn zba_scales_then_adds_with_wrapping_and_old_operand_aliases() {
         );
     }
 }
+
+#[test]
+fn glink_charges_only_taken_edges_and_reports_the_destination_on_expiry() {
+    for (cc, taken) in [(4, true), (5, false), (16, true)] {
+        for words in [-524288i32, -3, 0, 1, 524287] {
+            for budget in [0, 31, 32, 77] {
+                let mut c = Core::new(0x100);
+                let mut m = Memory::new(0x200);
+                let off = words as u32;
+                let word = 2
+                    | (off & 31) << 2
+                    | 31 << 7
+                    | ((off >> 5) & 7) << 12
+                    | cc << 15
+                    | (off >> 8) << 20;
+                c.bank = true;
+                c.tick = budget;
+                c.flags = 0x40;
+                c.pending_flags = 1;
+                c.return_pc = 0x60;
+                c.x[3] = 11;
+                c.inactive[3] = 22;
+                put(&mut m, c.pc, word);
+                assert_eq!(c.step(&mut m).unwrap(), None);
+                let body = 0x100u32.wrapping_add(off << 2);
+                if taken && budget < 32 {
+                    assert_eq!((c.bank, c.pc, c.x[3], c.tick), (false, 0x60, 22, budget));
+                    assert_eq!((c.bank_pc, c.bank_reason), (body.wrapping_sub(4), 0xfff));
+                    assert_eq!(c.pending_flags, c.flags);
+                } else {
+                    assert_eq!((c.bank, c.x[3], c.pending_flags), (true, 11, 1));
+                    assert_eq!(c.pc, if taken { body } else { 0x104 });
+                    assert_eq!(c.tick, if taken { budget - 32 } else { budget });
+                }
+            }
+        }
+    }
+    for (bank, cc) in [(false, 16), (true, 17), (true, 31)] {
+        let mut c = Core::new(0);
+        let mut m = Memory::new(64);
+        c.bank = bank;
+        c.tick = 1;
+        put(&mut m, 0, 2 | cc << 15);
+        assert_eq!(
+            c.step(&mut m).unwrap().unwrap().cause,
+            Cause::IllegalInstruction
+        );
+        assert_eq!((c.bank, c.tick, c.pc), (bank, 1, 0));
+    }
+}

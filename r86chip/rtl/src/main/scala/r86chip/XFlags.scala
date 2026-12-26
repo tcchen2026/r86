@@ -11,25 +11,30 @@ object XFlags {
     val kind = control(2, 0)
     val mask = Mux(lane === 0.U, "hffffffff".U(32.W),
       Mux(lane === 1.U, "h0000ffff".U(32.W), "h000000ff".U(32.W)))
-    val selected = Mux(lane === 3.U, a >> 8, a) & mask
+    // High bytes only affect the bottom eight ALU inputs. Let the
+    // other bits propagate freely until lane merge and the zero test.
+    def select(v: UInt, high: Bool): UInt =
+      Cat(v(31, 8), Mux(high, v(15, 8), v(7, 0)))
+    val selected = select(a, lane === 3.U)
     val lhs = Mux(kind === 7.U, 0.U(32.W), selected)
-    val rhs = Mux(kind === 7.U, selected, Mux(control(4), b >> 8, b) & mask)
+    val rhs = Mux(kind === 7.U, selected, select(b, control(4)))
     val subtract = kind === 3.U || kind === 5.U || kind === 7.U
     val logic = kind === 1.U || kind === 4.U || kind === 6.U
     val carry = (kind === 2.U || kind === 3.U) && incoming(0)
-    // One 33-bit add/subtract path. Subtraction complements all 32 rhs bits,
-    // even for narrow operands; its bit-32 carry is inverted to obtain borrow.
+    // Bit 32 is the full-width carry. At a narrow boundary the XOR
+    // of the two original operands and the sum gives carry for ADD
+    // and borrow for SUB, even with unrelated bits above the lane.
     val sum = Cat(0.U(1.W), lhs) + Cat(0.U(1.W), Mux(subtract, ~rhs, rhs)) +
       Mux(subtract, !carry, carry).asUInt
     val raw = MuxLookup(kind, sum(31, 0))(Seq(
       1.U -> (lhs | rhs), 4.U -> (lhs & rhs), 6.U -> (lhs ^ rhs)))
     val result = raw & mask
     def sign(x: UInt): Bool = Mux(lane === 0.U, x(31), Mux(lane === 1.U, x(15), x(7)))
-    val rawCarry = Mux(subtract, !sum(32),
-      Mux(lane === 0.U, sum(32), Mux(lane === 1.U, sum(16), sum(8))))
+    val edges = lhs ^ rhs ^ sum(31, 0)
+    val rawCarry = Mux(lane === 0.U, sum(32) ^ subtract, Mux(lane === 1.U, edges(16), edges(8)))
     val cf = Mux(control(5), incoming(0), !logic && rawCarry)
     val pf = !result(7, 0).xorR
-    val af = !logic && (lhs ^ rhs ^ result)(4)
+    val af = !logic && edges(4)
     val zf = result === 0.U
     val sf = sign(result)
     val of = !logic && sign((lhs ^ result) & Mux(subtract, lhs ^ rhs, ~(lhs ^ rhs)))

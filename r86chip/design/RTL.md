@@ -30,6 +30,18 @@ to zero. Register storage is uninitialized at reset. An address dependent
 on a full ALU result waits for it. Loads can feed X directly. A load that
 overtook an unresolved store is replayed.
 
+An indexed GLD holds A for one extra cycle. The Zba adder combines
+the old base and scaled index, then the second read port supplies the
+old destination. The memory response feeds the status ALU in X, including
+the final beat of an unaligned load. Only a successful read can commit
+the register lane or flags. Ordinary late RV add, subtract and logic
+results share this ALU without changing guest status.
+
+M forms the GLINK body target and captures the charge. X resolves the
+condition using committed flags. A taken edge with insufficient budget
+redirects to firmware and records the destination XTICK. Prediction
+cannot reserve a block.
+
 A single asynchronous segment port serves fixed operands at D and
 register-selected segments on a held A cycle. The four-entry fetch table
 also serves [Ea32.scala](../rtl/src/main/scala/r86chip/Ea32.scala) while X

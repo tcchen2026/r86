@@ -804,3 +804,66 @@ fn invalid_guest_encodings_leave_all_architectural_effects_untouched() {
         );
     }
 }
+
+#[test]
+fn gld_uses_old_index_and_publishes_the_result_only_after_a_qualified_read() {
+    let (mut c, mut m) = setup();
+    c.bank = true;
+    c.x[11] = 0x4000;
+    c.x[9] = 3;
+    m.write(0x10004, &0x7fff_fffeu32.to_le_bytes()).unwrap();
+    // ADD ECX,[EBX+ECX*4-8]. ECX is also the index.
+    let add = 1 | 1 << 7 | 1 << 12 | 3 << 15 | 3 << 18 | 2 << 20 | 0x3f8 << 22;
+    execute(&mut c, &mut m, add);
+    assert_eq!(c.x[9], 0x8000_0001);
+    assert_eq!(c.flags & 0x8c1, 0x880);
+    assert_eq!(c.pending_flags, c.flags);
+    assert_eq!(m.read(0x10004, 32), 0x7fff_fffe);
+
+    // MOV AH,SS:[EAX-3] with a nonzero segment base.
+    configure(&mut c, &mut m, 6, 2, 0x4000, 0xff, 1);
+    c.x[8] = 7;
+    c.pending_flags = 0x55;
+    let old = c.flags;
+    let mov = 1 | 7 << 2 | 1 << 6 | 3 << 10 | 5 << 12 | 1 << 19 | 0xfff << 20;
+    execute(&mut c, &mut m, mov);
+    assert_eq!(c.x[8], 0xfe07);
+    assert_eq!((c.flags, c.pending_flags), (old, 0x55));
+
+    // CMP AH,[x3] suppresses writeback but commits status.
+    let cmp = 1 | 5 << 2 | 1 << 5 | 3 << 10 | 3 << 15;
+    execute(&mut c, &mut m, cmp);
+    assert_eq!(c.x[8], 0xfe07);
+    assert_eq!((c.flags, c.pending_flags), (0x44, 0x44));
+}
+
+#[test]
+fn gld_rejection_names_the_whole_operation_before_any_effect() {
+    for (base, reason) in [(0x4ff9, 3), (0x5000, 4)] {
+        let (mut c, mut m) = setup();
+        c.bank = true;
+        service_vector(&mut c, &mut m);
+        c.x[11] = base;
+        c.x[9] = 1;
+        let pc = c.pc;
+        let regs = c.x;
+        let adc = 1 | 2 << 2 | 1 << 12 | 3 << 15 | 3 << 18 | 2 << 20;
+        execute(&mut c, &mut m, adc);
+        assert_eq!(c.guest_service, [pc, base + 4, adc, reason]);
+        assert_eq!(
+            (c.pc, c.x, c.flags, c.pending_flags),
+            (0x8000, regs, 0x80, 0x55)
+        );
+    }
+    for (bank, word) in [(false, 1), (true, 0x21), (true, 0x3d)] {
+        let (mut c, mut m) = setup();
+        c.bank = bank;
+        service_vector(&mut c, &mut m);
+        put(&mut m, c.pc, &[word]);
+        assert_eq!(
+            c.step(&mut m).unwrap().unwrap().cause,
+            Cause::IllegalInstruction
+        );
+        assert!(!c.guest_service_active);
+    }
+}

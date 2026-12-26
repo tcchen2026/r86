@@ -33,14 +33,18 @@ same invocation without an export.
 
 ## Blocks
 
-A header holds the source EIP. Execution starts on XTICK, which reserves
-the entire block before any guest effect. A reservation failure returns
-the header's EIP. Every operation that can request service or decline
-a guard names its starting EIP and unconsumed instruction count in a
-side table. Refills resume the native word. Interpreter handoff refunds
+A header holds the source EIP. Firmware and XJT enter at XTICK. A linked
+edge uses GLINK to reserve the same block and enter its body directly.
+Both paths reserve the entire block before any guest effect. On expiry
+the saved PC identifies the destination XTICK and its preceding EIP.
+Every operation that can request service or decline a guard names its
+starting EIP and unconsumed instruction count in a side table. Refills
+resume the native word. Interpreter handoff refunds
 the unexecuted suffix, including the current instruction.
 
-Use direct addressing and displacement words for DS and SS. Other segments
+For DS and SS the emitter can combine a 32-bit address, a load and a
+register operation in GLD. This handles scaled indices and partial
+register updates. A simple dword MOV already fits XLDD. Other segments
 use explicit offsets. RMW loads require both read and write grants. Once
 a load succeeds, the matching store cannot need guest service unless a
 mapping or segment changed. Guest effects stay private until the last
@@ -48,9 +52,11 @@ fallible operation. CMPXCHG8B verifies both halves, rejects offset wrap
 and writes the original values on a failed comparison. LOCK uses the same
 single-owner memory rule as the shared decoder.
 
-A fixed jump can become a same-page JAL. Other exits use XJT, with a
-firmware lookup on a miss. A CALL records a return EIP and a nearby
-continuation stub only after the stack write succeeds. RET tests the
+For a conditional branch the taken and fallthrough exits link
+independently. See [code validity](CODE_CACHE.md) for the page and
+version checks. Unlinked exits use XJT and a firmware lookup on a miss.
+A CALL records a return EIP and a nearby continuation stub only after
+the stack write succeeds. RET tests the
 actual stacked EIP. A hardware prediction never authorizes execution
 without the corresponding validity checks.
 

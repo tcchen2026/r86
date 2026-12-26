@@ -109,8 +109,70 @@ class Program:
         return bytes(self.mem)
 
 
+def gld(kind, dst, lane, base, disp, index=None, scale=0, ss=False, discard=False):
+    address = ((base & 7) << 15) | ((base & 8) << 16)
+    if index is None:
+        address |= (disp & 7) << 12 | (disp >> 3 & 4095) << 20
+    else:
+        address |= 1 << 18 | index << 12 | scale << 20 | (disp & 1023) << 22
+    return address | lane << 10 | dst << 7 | ss << 6 | discard << 5 | kind << 2 | 1
+
+
+def glink(cc, count, words):
+    return (words >> 8 & 4095) << 20 | cc << 15 | (words >> 5 & 7) << 12 | (count - 1) << 7 | (words & 31) << 2 | 2
+
+
+def guest_words():
+    # Exercise simultaneous base, index and destination dependencies. Fold
+    # results and flags into checksums before the next lane overwrites them.
+    p = Program(31)
+    p.fill(0x4000)
+    p.li(31, CODE1)
+    p.emit(r(0x7b, 4, 0, rs1=31), EBREAK)
+    p.pc = CODE1
+    for reg in (20, 21, 25, 26):
+        p.li(reg, 0)
+    p.li(3, 0x4011)
+    p.li(11, 0x4100)
+    p.li(8, 0x91af7f80)
+    p.emit(XFLOAD(8))
+    for lane in range(4):
+        for kind in range(8):
+            for scale in range(4):
+                p.emit(i(0x13, 0, 9, 0, 1 + scale),
+                       gld(kind, 0, lane, 11, -7, 1, scale, scale & 1, kind in (4, 5)),
+                       r(0x33, 4, 0, rd=20, rs1=20, rs2=8), XFGET(6),
+                       r(0x33, 0, 0, rd=21, rs1=21, rs2=6),
+                       gld(kind, 1, lane, 3, -scale, 1, scale),
+                       r(0x33, 0, 0, rd=20, rs1=20, rs2=9))
+    for disp in (-16384, -1, 0, 1, 3, 0xffd, 0xfff, 16383):
+        p.emit(gld(0, 0, 0, 11, disp), XFGET(13))
+    # Alias all three operands and use a GLD result as the next index.
+    p.li(10, 0x2001)
+    p.emit(gld(7, 2, 0, 10, 0, 2), gld(6, 2, 2, 11, 5, 2, 3),
+           i(0x7b, 5, 0, 0, 1))
+    yield "guest-word-load", bytes(p.mem)
+
+    for budget in (0, 1, 3, 96):
+        p = Program(32)
+        p.li(1, budget)
+        p.li(31, BANK1)
+        p.emit(r(0x6b, 5, 0, rs1=1), r(0x7b, 4, 0, rs1=31),
+               r(0x7b, 6, 1, rd=10), r(0x7b, 6, 1, rd=11, rs1=1),
+               r(0x6b, 6, 0, rd=12), r(0x7b, 6, 0, rd=13, rs1=8))
+        p.at(BANK1, i(0x13, 0, 8, 0, 3), i(0x1b, 7, 8, 8, -1),
+             glink(5, 2, -1), glink(16, 32, 2), EBREAK, i(0x7b, 5, 0, 0, 7))
+        yield f"guest-word-link-{budget}", p.finish()
+    for n, bad in enumerate([glink(17, 1, 1), gld(7, 3, 0, 0, 0, discard=True)]):
+        p = Program(33)
+        p.li(31, BANK1)
+        p.emit(r(0x7b, 4, 0, rs1=31))
+        p.at(BANK1, bad, EBREAK)
+        yield f"guest-word-illegal-{n}", p.finish()
+
+
 def cases():
-    out = []
+    out = list(guest_words())
     rng = random.Random(86)
 
     # Displacement loads and stores: every funct3, both segments, every byte
@@ -305,7 +367,7 @@ def cases():
     out.append(("tick", bytes(p.mem)))
 
     # Reserved encodings stop without effects.
-    illegal = [s(0x27, 3, 1, 2, 0), s(0x77, 7, 1, 2, 0), i(0x1b, 7, 8, 1, 2), i(0x1b, 7, 8, 1, 0),
+    illegal = [gld(0, 0, 0, 0, 0), glink(16, 1, 1), s(0x27, 3, 1, 2, 0), s(0x77, 7, 1, 2, 0), i(0x1b, 7, 8, 1, 2), i(0x1b, 7, 8, 1, 0),
                r(0x3b, 5, 0, rd=8, rs1=1, rs2=2), r(0x3b, 0, 8, rd=8, rs1=1, rs2=2),
                r(0x6b, 0, 0, rd=1, rs1=1), r(0x6b, 0, 1, rs1=1), r(0x6b, 1, 1, rs1=1, rs2=2),
                r(0x6b, 2, 0, rd=1, rs1=1), r(0x6b, 3, 0, rs1=1), r(0x6b, 5, 0, rd=1, rs1=1),

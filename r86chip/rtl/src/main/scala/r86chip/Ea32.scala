@@ -24,7 +24,6 @@ object Ea32 {
     val phase = RegInit(initial)
     val sib = Reg(UInt(8.W))
     val firstWord = Reg(UInt(32.W))
-    val displacement = Reg(UInt(32.W))
     val accumulator = Reg(UInt(32.W))
 
     val mode = modrm(7, 6)
@@ -79,9 +78,11 @@ object Ea32 {
       (needBase && !hasIndex) || needIndex
     val hit = succeed && finalRead
     val done = running && (rejected || fault || hit)
-    val baseSum = data + Mux(dispBytes === 0.U, 0.U, displacement)
-    val indexSum = accumulator + (data << scale)(31, 0)
-    val offset = Mux(needIndex, indexSum, Mux(needBase, baseSum, dispValue))
+    // Base and index reads never coincide. Accumulate both through
+    // one adder, starting at zero for a base without a displacement.
+    val prior = Mux(needBase && dispBytes === 0.U, 0.U, accumulator)
+    val sum = prior + (data << Mux(needIndex, scale, 0.U))(31, 0)
+    val offset = Mux(codeRead, dispValue, sum)
     val length = dispBytes + hasSib.asUInt
     val defaultSs = hasBase && (base === 4.U || base === 5.U)
     val info = Mux(hit, Cat(0.U(28.W), length, defaultSs), "hffffffff".U)
@@ -95,12 +96,11 @@ object Ea32 {
           firstWord := data
           phase := dispSecond
         }.otherwise {
-          displacement := dispValue
           accumulator := dispValue
           phase := Mux(hasBase, readBase, readIndex)
         }
       }.elsewhen(needBase) {
-        accumulator := baseSum
+        accumulator := sum
         phase := readIndex
       }
     }

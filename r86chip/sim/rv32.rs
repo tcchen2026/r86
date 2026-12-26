@@ -9,9 +9,9 @@
 //! guest translation/context (0x2b), guest memory (0x5b), and address-calculation
 //! and bank-control (0x7b) instructions, plus the translator words described
 //! under "Translator words" below. All instructions occupy one little-endian
-//! 32-bit word; there are no compressed instructions or internal instruction
-//! sequences. `step` fetches one word, reads its operands, checks its effects,
-//! and either completes it or returns a precise native trap.
+//! 32-bit word. Low bits select RV/custom (11), bank-1 GLD (01),
+//! bank-1 GLINK (10) or illegal (00). `step` fetches one word, reads its
+//! operands, checks effects and completes it or returns a precise native trap.
 //!
 //! `Core` documents the architectural state. `address` and the beginning/end of
 //! `step` establish fault ordering. The opcode arms describe ordinary RV words
@@ -114,8 +114,8 @@
 //! match the shared interpreter's policy, not an x86 guarantee. Preserved CF
 //! comes from committed status. MOV/LEA/NOT use RV/Zba/XMERGE operations and
 //! touch no flags.
-//! Shifts/rotates remain software operations. Guest memory uses the separate
-//! opcode family below; arithmetic words never hide a memory operation.
+//! These register operations never access memory. GLD below explicitly
+//! uses a guest view.
 //!
 //! A fault after XALU leaves committed status unchanged. The translator must
 //! keep its result in a TEMPORARY until the guest instruction cannot fail;
@@ -126,19 +126,9 @@
 //! them with committed status, but performs no GPR rollback or flag export.
 //! XENTER preserves both status values. Native banking is not a transaction.
 //!
-//! The separate JIT experiment's ABI retains full EFLAGS in Frame.flags. Entry loads it
-//! into ordinary bank-1 x16 and uses XFLOAD; exit uses XFGET x16,x16 to merge the
-//! committed arithmetic bits with preserved software-owned bits, then stores it.
-//! `jit/runtime.rs` uses Cpu::effective_eflags()/Cpu::jit_commit_flags() across
-//! this boundary. IF/DF/TF/IOPL/VM and privileged updates remain software-owned.
-//! Status is global to this hart: a helper using these custom operations must
-//! explicitly save/restore it if another guest computation is suspended.
-//!
-//! The compiler still qualifies fetches/events and emits register-only blocks.
-//! The translation probe below can qualify a subsequent ordinary RAM access;
-//! pending flags alone do not validate a future faultable memory path.
-//! `r86chip/design/EFLAGS.md` records v0/expert provenance and remaining work;
-//! the instruction contracts here supersede the retired v0 encodings/model.
+//! The translator holds non-arithmetic EFLAGS in bank-1 x18. XFLOAD on
+//! entry and XFGET at export transfer arithmetic status. Firmware cannot
+//! overwrite shared status while an invocation is suspended.
 //!
 //! # Software-filled guest TLB: custom-1 (opcode 0x2b)
 //!
@@ -451,6 +441,32 @@
 //! | XTSET rs1 | funct3 5, rd=0, imm12=0 | Guest budget = rs1 |
 //! | XTGET rd | funct3 6, rs1=0, imm12=0 | rd = guest budget |
 //!
+//! ## Bank-1 guest words
+//!
+//! GLD (bits 1:0 = 01) names a container x8 + bits 9:7. Bits 11:10 select
+//! the XALU lane. Bit 6 selects DS (0) or SS (1). The base is register
+//! {bit 19, bits 17:15}, including x0. When bit 18 is clear add signed
+//! {31:20,14:12}. When set, add signed 31:22 and the value in register
+//! x8 + bits 14:12 scaled by 1 << bits 21:20. All operands are old
+//! values. Offset arithmetic wraps at 32 bits.
+//! Qualify a read of the lane width with the XLDD rules, including service
+//! at this word with the fully formed offset. On success bits 4:2 select
+//! XALU.C kind 0..6 with the loaded value on the right, or 7 for MOV into
+//! just the selected lane preserving both status values. Bit 5 suppresses
+//! writeback for TEST (4) and CMP (5) only. Other uses of bit 5 and use
+//! outside bank 1 are illegal before memory access. Rejection changes
+//! neither the container nor arithmetic status.
+//!
+//! GLINK (bits 1:0 = 10) branches on committed x86 condition 19:15
+//! (16 means always). Values above 16 and use outside bank 1 are illegal.
+//! The signed word displacement {31:20,14:12,6:2} from this PC names the
+//! first body word, immediately after the destination XTICK. If taken,
+//! reserve 1 + bits 11:7 guest instructions. Failure leaves bank 1 exactly
+//! as expiry at that destination XTICK (saved PC = body - 4), without
+//! decrementing the budget. An untaken link falls through without charge.
+//! Firmware qualifies the entire block and its length before linking.
+//! As for JAL, an instruction access fault occurs on the subsequent fetch.
+//!
 //! XLDD/XSWD apply the XLD/XSW checks in the same order, with two differences.
 //! The offset is (rs1+imm) modulo 2^32, and it is the value a service records.
 //! An access need not be naturally aligned: it must lie inside one linear
@@ -653,9 +669,9 @@ pub struct Core {
     /// The other bank's x0..x31. Swapping arrays models selecting another RF
     /// bank; it does not prescribe a hardware register-copy loop or its latency.
     inactive: [u32; 32],
-    /// Unsigned 12-bit reason from the most recent completed XLEAVE, initially 0.
+    /// Most recent XLEAVE reason or 0xfff on budget expiry, initially zero.
     bank_reason: u32,
-    /// Native PC immediately after the most recent XLEAVE, initially 0.
+    /// Continuation after XLEAVE or the unexecuted XTICK, initially zero.
     bank_pc: u32,
     /// Bank 0's continuation after XENTER. Only one continuation exists;
     /// nested entry is illegal rather than overwriting the suspended runtime.
@@ -687,7 +703,7 @@ pub struct Core {
     ea_info: u32,
     /// XJT rows: (guest EIP, native target), indexed by EIP bits 9:0.
     jump_table: Box<[Option<(u32, u32)>; 1024]>,
-    /// Guest instruction budget consumed by XTICK.
+    /// Guest instruction budget consumed by XTICK and taken GLINK.
     tick: u32,
     /// XPUSHRET records, oldest first: (return EIP, native entry).
     return_stack: Vec<(u32, u32)>,
@@ -838,6 +854,20 @@ impl Core {
         self.guest_service = [self.pc, offset, word, reason];
         self.guest_service_active = true;
         Ok(self.guest_service_vector)
+    }
+
+    /// Charge a complete block or leave with its unexecuted XTICK PC.
+    fn reserve(&mut self, tick_pc: u32, count: u32) -> u32 {
+        if self.tick >= count {
+            self.tick -= count;
+            return tick_pc.wrapping_add(4);
+        }
+        self.pending_flags = self.flags;
+        self.bank_reason = 0xfff;
+        self.bank_pc = tick_pc;
+        self.bank = false;
+        core::mem::swap(&mut self.x, &mut self.inactive);
+        self.return_pc
     }
 
     /// Stopped-hart observation for native ISS/RTL comparisons. Return physical
@@ -1024,7 +1054,7 @@ impl Core {
         // rs1[19:15], rs2[24:20], funct7[31:25]. d/f/k are rd/funct3/funct7.
         // Capture both source values before a destination write or bank change;
         // rd may alias either source. I-immediates sign-extend from bit 31.
-        let d = ((word >> 7) & 31) as usize;
+        let mut d = ((word >> 7) & 31) as usize;
         let f = (word >> 12) & 7;
         let a_reg = ((word >> 15) & 31) as usize;
         let a = self.x[a_reg];
@@ -1045,6 +1075,56 @@ impl Core {
             };
         }
         match word & 127 {
+            op if op & 3 == 1 && self.bank => {
+                let kind = (word >> 2) & 7;
+                let discard = word & 32 != 0;
+                if discard && !matches!(kind, 4 | 5) {
+                    return Ok(Some(illegal));
+                }
+                d = 8 + (d & 7);
+                let lane = (word >> 10) & 3;
+                let base = self.x[(a_reg & 7) | ((a_reg >> 1) & 8)];
+                let addend = if word & (1 << 18) == 0 {
+                    sign((word >> 20) << 3 | f, 15)
+                } else {
+                    let index = self.x[8 + f as usize];
+                    (index << ((word >> 20) & 3)).wrapping_add(sign(word >> 22, 10))
+                };
+                let offset = base.wrapping_add(addend);
+                let access = GuestAccess {
+                    offset,
+                    segment: if word & 64 != 0 { 2 } else { 3 },
+                    bytes: [4, 2, 1, 1][lane as usize],
+                    store: false,
+                    rmw: false,
+                    fetch: false,
+                    span: true,
+                };
+                match self.guest_qualify(access) {
+                    Err(reason) => next = check!(self.guest_service(word, offset, reason)),
+                    Ok(native) => {
+                        check!(self.address_range(m, native, access.bytes, false));
+                        let rhs = m.read(native, (access.bytes * 8) as u8);
+                        if kind == 7 {
+                            let shift = if lane == 3 { 8 } else { 0 };
+                            let mask = u32::MAX >> (32 - access.bytes * 8);
+                            result = Some((self.x[d] & !(mask << shift)) | (rhs << shift));
+                        } else {
+                            let (value, flags) = xalu(self.x[d], rhs, lane, kind, self.flags);
+                            self.pending_flags = flags;
+                            self.flags = flags;
+                            result = (!discard).then_some(value);
+                        }
+                    }
+                }
+            }
+            op if op & 3 == 2 && self.bank && a_reg <= 16 => {
+                if a_reg == 16 || condition(a_reg, self.flags) {
+                    let words = ((word >> 20) << 8) | (f << 5) | ((word >> 2) & 31);
+                    let body = self.pc.wrapping_add(sign(words, 20) << 2);
+                    next = self.reserve(body.wrapping_sub(4), d as u32 + 1);
+                }
+            }
             // LUI supplies bits 31:12 and clears the low 12 bits; AUIPC adds
             // that same U-immediate to this instruction's PC, not PC+4.
             0x37 => result = Some(word & 0xfffff000),
@@ -1511,17 +1591,7 @@ impl Core {
                         self.return_stack.clear();
                     }
                     4 if self.bank && d == 0 && a_reg == 0 => {
-                        let n = word >> 20;
-                        if self.tick >= n {
-                            self.tick -= n;
-                        } else {
-                            self.pending_flags = self.flags;
-                            self.bank_reason = 0xfff;
-                            self.bank_pc = self.pc;
-                            self.bank = false;
-                            core::mem::swap(&mut self.x, &mut self.inactive);
-                            next = self.return_pc;
-                        }
+                        next = self.reserve(self.pc, word >> 20);
                     }
                     5 if d == 0 && word >> 20 == 0 => self.tick = a,
                     6 if a_reg == 0 && word >> 20 == 0 => result = Some(self.tick),
@@ -1600,7 +1670,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4231_000c,
+                            2 => 0x4232_0001,
                             _ => return Ok(Some(illegal)),
                         }
                     });

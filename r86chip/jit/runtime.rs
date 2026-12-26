@@ -406,7 +406,8 @@ impl Engine {
             if let Some(slot) = self.cache.index.find(target, cs, source(target)) {
                 let record = self.cache.index.get(slot);
                 if record.version == version && record.address != 0 {
-                    self.cache.link(patches[i - 1], record.address);
+                    self.cache
+                        .link(patches[i - 1], record.address, record.instructions);
                 }
             }
         }
@@ -422,6 +423,14 @@ impl Engine {
     ) -> Option<u32> {
         let f = (word >> 12) & 7;
         let (seg, write) = match word & 127 {
+            op if op & 3 == 1 => (
+                if word & 64 == 0 {
+                    SegmentReg::Ds
+                } else {
+                    SegmentReg::Ss
+                },
+                false,
+            ),
             0x07 => (SegmentReg::Ds, matches!(f, 3 | 6 | 7)),
             0x47 => (SegmentReg::Ss, matches!(f, 3 | 6 | 7)),
             0x27 => (SegmentReg::Ds, true),
@@ -585,14 +594,14 @@ impl Engine {
                         // names a patch directly; no entry or link-list search.
                         let source = unsafe { *(exit.pc as *const u32) };
                         let generation = self.cache.epoch;
-                        if let Lookup::Native(next, _) = self.lookup(cpu, bus, exit.eip) {
+                        if let Lookup::Native(next, count) = self.lookup(cpu, bus, exit.eip) {
                             self.publish(cs, exit.eip, next);
                             let distance = source & 4095;
                             if generation == self.cache.epoch
                                 && distance != 0
                                 && cs.wrapping_add(exit.eip) & !4095 == source & !4095
                             {
-                                self.cache.link(exit.pc - distance, next);
+                                self.cache.link(exit.pc - distance, next, count);
                             }
                             pc = next;
                             continue;

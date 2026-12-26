@@ -107,7 +107,7 @@ endmodule
 """
 
 
-def gowin(out, sources, datadir, nextpnr):
+def gowin(out, sources, datadir, nextpnr, seed=None):
     library, mapper, repairs = prepare_library(datadir, out)
 
     def synth(top, name, files, options):
@@ -140,16 +140,18 @@ stat
     (out / "area.json").write_text(json.dumps(dict(**area, cells=cells, library=repairs), indent=2) + "\n")
     if not nextpnr:
         return
+    if seed is None:
+        seed = 86
     (out / "probe.v").write_text(probe(module["ports"]))
     synth("r86_probe", "probe", ["probe.v", *sources], "")
     (out / "board.cst").write_text('IO_LOC "clock" V22;\nIO_LOC "stimulus" E21;\nIO_LOC "response" W19;\n')
     with (out / "route.log").open("w") as log:
         subprocess.run([nextpnr, "--device", "GW5AST-LV138PG484AC1/I0", "--vopt", "family=GW5AST-138C",
                         "--vopt", "cst=board.cst", "--json", "probe.json", "--router", "router2", "--freq", "60",
-                        "--timing-allow-fail", "--seed", "86", "--report", "route.json"], cwd=out,
+                        "--timing-allow-fail", "--seed", str(seed), "--report", "route.json"], cwd=out,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
     routed = json.loads((out / "route.json").read_text())
-    print("Timing probe including registered I/O", routed["utilization"]["LUT4"], routed["fmax"])
+    print(f"Timing probe including registered I/O, seed {seed}", routed["utilization"]["LUT4"], routed["fmax"])
     if not routed["fmax"] or any(t["achieved"] < t["constraint"] for t in routed["fmax"].values()):
         raise ValueError("timing probe missed the clock constraint")
 
@@ -163,6 +165,7 @@ def main():
     parser.add_argument("--sets", type=int, nargs=2, metavar=("I_BITS", "D_BITS"),
                         help="log2 sets per cache at generation time (default 12 10, 256 and 64 KiB)")
     parser.add_argument("--pnr", metavar="NEXTPNR", help="map and route the Tang Console 138K timing probe")
+    parser.add_argument("--seed", type=int, help="nextpnr seed (default 86)")
     parser.add_argument("--yosys-data", type=Path, default=Path(shutil.which("yosys") or "/usr/bin/yosys")
                         .resolve().parent.parent / "share/yosys")
     parser.add_argument("--latency", type=int, default=24, help="request wait in core clocks per burst")
@@ -170,6 +173,8 @@ def main():
     parser.add_argument("--cycles", type=int, default=100_000_000_000)
     parser.add_argument("images", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.seed is not None and (not args.pnr or args.seed < 0):
+        parser.error("--seed requires --pnr and a nonnegative seed")
     if not 0 <= args.latency <= 0xffffffff or not 1 <= args.beat <= 0xffffffff or args.cycles <= 0:
         parser.error("require nonnegative latency, positive beat period and positive cycle limit")
     if args.system:
@@ -188,7 +193,7 @@ def main():
         sources = generate(out / "sys", bits=i_bits, data_bits=d_bits)
         executable = build(out / "sys", sources)
         if args.gowin or args.pnr:
-            gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None)
+            gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None, args.seed)
     for image in args.images:
         verify(executable, image, args.cycles, args.latency, beat=args.beat)
 

@@ -240,6 +240,45 @@ impl Asm {
             A
         }
     }
+    /// GLD encodes the source address and the old destination container.
+    /// Wider displacements and unusual segments keep the ordinary sequence.
+    fn load_operand(
+        &mut self,
+        address: Address,
+        reg: u32,
+        lane: u32,
+        kind: u32,
+        discard: bool,
+    ) -> bool {
+        if address.bits != 32 || !matches!(address.segment, SegmentReg::Ds | SegmentReg::Ss) {
+            return false;
+        }
+        let disp = address.displacement;
+        let fields = if let Some(index) = address.index {
+            if !(-512..512).contains(&(disp as i32)) {
+                return false;
+            }
+            disp << 22 | u32::from(address.scale) << 20 | 1 << 18 | u32::from(index) << 12
+        } else {
+            if !(-16384..16384).contains(&(disp as i32)) {
+                return false;
+            }
+            (disp >> 3) << 20 | (disp & 7) << 12
+        };
+        let base = address.base.map_or(0, |n| 1 << 19 | u32::from(n) << 15);
+        self.words.push(
+            fields
+                | base
+                | lane << 10
+                | (reg - EAX) << 7
+                | u32::from(address.segment == SegmentReg::Ss) << 6
+                | u32::from(discard) << 5
+                | kind << 2
+                | 1,
+        );
+        true
+    }
+
     fn load(&mut self, address: Address, bits: u8, signed: bool, write: bool, dst: u32) {
         let width = match bits {
             8 => 0,
@@ -331,6 +370,12 @@ impl Asm {
             Alu::Sub | Alu::Cmp => 5,
             Alu::Xor => 6,
         };
+        if let Value::Memory { address, .. } = rhs
+            && (EAX..=EDI).contains(&lhs)
+            && self.load_operand(address, lhs, Self::lane(bits, high), op, dst == 0)
+        {
+            return;
+        }
         if bits == 32 {
             if carry && rhs == Value::Immediate(1) && matches!(kind, Alu::Add | Alu::Sub) {
                 self.i(
@@ -801,9 +846,19 @@ fn supported(op: Op) -> bool {
     }
 }
 
-/// A native JAL link is valid only after runtime has qualified its target page
-/// and code version. The caller retains the entire code generation until reset.
-pub fn jump(offset: i64) -> Option<u32> {
+/// A checked link targets the first body word. Expiry reports its XTICK.
+pub fn link(to_tick: i64, count: u32, cc: u32) -> Option<u32> {
+    let bytes = to_tick + 4;
+    if !(-0x200000..0x200000).contains(&bytes) || bytes & 3 != 0 || !(1..=32).contains(&count) {
+        return None;
+    }
+    let off = bytes as u32;
+    Some(
+        2 | (off & 0x7c) | (count - 1) << 7 | ((off >> 7) & 7) << 12 | cc << 15 | (off >> 10) << 20,
+    )
+}
+
+fn jump(offset: i64) -> Option<u32> {
     if !(-1048576..1048576).contains(&offset) || offset & 3 != 0 {
         return None;
     }
@@ -1039,7 +1094,18 @@ fn lower(
             Op::Mov {
                 dst,
                 src: Value::Memory { address, bits },
-            } if dst.bits == 32 => a.load(address, bits, false, false, guest(dst)),
+            } => {
+                let lane = Asm::lane(bits, dst.shift != 0);
+                // A plain dword already fits XLDD. GLD saves an address
+                // word on indexed loads and the merge on partial writes.
+                if dst.bits == 32 && address.index.is_none() && small(address.displacement) {
+                    a.load(address, bits, false, false, guest(dst));
+                } else if !a.load_operand(address, guest(dst), lane, 7, false) {
+                    let out = if dst.bits == 32 { guest(dst) } else { V };
+                    a.load(address, bits, false, false, out);
+                    a.write(dst, out, false);
+                }
+            }
             Op::Mov { dst, src } => {
                 let (src, high) = a.raw(src, V);
                 a.write(dst, src, high);
@@ -1134,9 +1200,18 @@ fn lower(
                 source_bits,
                 signed,
             } => {
-                a.value(src, V);
-                a.extend(V, source_bits, signed);
-                a.write(dst, V, false);
+                let (input, high) = a.raw(src, V);
+                let out = if dst.bits == 32 { guest(dst) } else { V };
+                // Select and extend once. Shifting AH directly into the
+                // sign bit also works when the input aliases the output.
+                if !high && source_bits == 8 && !signed {
+                    a.i(0x13, out, input, 7, 255);
+                } else {
+                    let shift = 32 - u32::from(source_bits);
+                    a.i(0x13, out, input, 1, shift - u32::from(high) * 8);
+                    a.i(0x13, out, out, 5, shift | (u32::from(signed) << 10));
+                }
+                a.write(dst, out, false);
             }
             Op::Lea { dst, address } => {
                 let src = a.offset(address);
@@ -1282,13 +1357,33 @@ fn lower(
                 terminal = true;
             }
             Op::Branch { condition, target } => {
-                if let Some(BranchCondition::Flags(c)) = condition {
-                    let at = a.words.len();
-                    a.words.push(0);
-                    a.exit(instruction.next_eip, MISS);
-                    a.branch(at, c);
+                let at = a.words.len();
+                let cc = match condition {
+                    Some(BranchCondition::Flags(c)) => u32::from(c),
+                    None => 16,
+                    _ => unreachable!(),
+                };
+                if target == eip && instructions < 32 {
+                    let back = i64::from(ENTRY_OFFSET) - at as i64 * 4;
+                    a.words.push(link(back, instructions + 1, cc).unwrap());
+                    if cc != 16 {
+                        a.exit(instruction.next_eip, MISS);
+                    }
+                } else {
+                    if cc != 16 {
+                        a.words.push(0);
+                        a.exit(instruction.next_eip, MISS);
+                        a.branch(at, cc as u8);
+                    }
+                    a.exit(target, MISS);
+                    if cc != 16 && target != eip {
+                        // Patch the condition itself. Its original displacement
+                        // still reaches the slow taken stub after revalidation.
+                        a.links.last_mut().unwrap().start = at as u32 * 4;
+                        let footer = a.words.len() - 1;
+                        a.words[footer] = a.source_page | (footer - at) as u32 * 4;
+                    }
                 }
-                a.exit(target, MISS);
                 terminal = true;
             }
             _ => unreachable!(),

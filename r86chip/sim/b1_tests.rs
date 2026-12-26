@@ -1056,3 +1056,59 @@ fn b1_guarded_continuation_precedes_effects() {
         assert_eq!(c.x[3], leave);
     }
 }
+
+#[test]
+fn b1_scaled_operands_keep_guest_aliases_flags_and_fault_boundaries() {
+    let regs = [0x7fff_fffe, 3, 0, 0x4000, 0x4800, 0x4000, 0, 0];
+    for op in [0x03, 0x0b, 0x13, 0x1b, 0x23, 0x2b, 0x33, 0x3b, 0x8b] {
+        for code in [
+            vec![op, 0x44, 0x8b, 8],       // EAX,[EBX + ECX*4 + 8]
+            vec![0x66, op, 0x4c, 0x8b, 8], // CX also indexes the operand
+            vec![op - 1, 0x64, 0x8d, 8],   // AH,[EBP + ECX*4 + 8]
+        ] {
+            for flags in [0x202, 0xad7] {
+                differential_memory(&code, regs, flags, 1, &[(0x4014, 0x00ff_0097)], [0; 6]);
+            }
+        }
+    }
+    for op in [0xb6, 0xbe, 0xb7, 0xbf] {
+        for reg in 0..8 {
+            differential(&[0x0f, op, 0xc0 | reg], regs, 0x8d7, 1);
+            differential(&[0x66, 0x0f, op, 0xc0 | reg], regs, 0x8d7, 1);
+        }
+    }
+}
+
+#[test]
+fn b1_linked_condition_reserves_only_the_selected_block() {
+    // INC EAX / JNZ to a two-instruction block. The other path is a miss.
+    let mut block = compile::block(&[0x40, 0x75, 0x10], 0x1000, 0, u32::MAX, 32).unwrap();
+    let target = compile::block(&[0x41, 0x42], 0x1013, 0, u32::MAX, 32).unwrap();
+    let link = block.links.iter().find(|link| link.eip == 0x1013).unwrap();
+    let at = (link.start / 4) as usize;
+    let cc = (block.words[at] >> 15) & 31;
+    let tick = 0x2400 + compile::ENTRY_OFFSET;
+    block.words[at] =
+        compile::link(i64::from(tick) - i64::from(0x2000 + link.start), 2, cc).unwrap();
+    for (eax, budget, ran, expired) in [(0, 4, 1, false), (0, 3, 0, true), (u32::MAX, 3, 0, false)]
+    {
+        let mut regs = [0; 8];
+        regs[0] = eax;
+        let (mut c, mut m) = native_fixture(&block, regs, 2, &[], [0; 6], budget);
+        words(&mut m, 0x2400, &target.words);
+        assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+        let bank = c.register_banks()[1];
+        assert_eq!(
+            [bank[8], bank[9], bank[10]],
+            [eax.wrapping_add(1), ran, ran]
+        );
+        word(&mut c, &mut m, i(0x6b, 6, 3, 0, 0), 0, 0);
+        assert_eq!(c.x[3], budget - 2 - 2 * ran);
+        if expired {
+            word(&mut c, &mut m, r(0x7b, 6, 1, 3, 1, 0), 0, 0);
+            assert_eq!(c.x[3], tick);
+        } else {
+            assert_eq!(bank[16], if ran == 0 { 0x1003 } else { 0x1015 });
+        }
+    }
+}

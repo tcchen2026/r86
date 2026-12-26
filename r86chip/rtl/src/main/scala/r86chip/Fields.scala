@@ -19,6 +19,20 @@ class Fields(w: UInt) {
   val immU = Cat(w(31, 12), 0.U(12.W))
   def is(code: Int): Bool = opcode === code.U
 
+  // Bank-1 guest words share the existing memory, status and budget units.
+  val gld = w(1, 0) === 1.U
+  val glink = w(1, 0) === 2.U
+  val indexed = gld && w(18)
+  val container = Cat(1.U(2.W), w(9, 7))
+  val base = Cat(0.U(1.W), w(19), w(17, 15))
+  val index = Cat(1.U(2.W), w(14, 12))
+  val lane = w(11, 10)
+  val operation = w(4, 2)
+  val discard = w(5)
+  val copyLane = operation === 7.U
+  val readLegal = !discard || operation(2, 1) === 2.U
+  val linkOffset = Cat(Fill(10, w(31)), w(31, 20), w(14, 12), w(6, 2), 0.U(2.W))
+
   // Guest memory words. 0x5b: offset in rs1, segment in funct7 (or rs2).
   // 0x07/0x27 load/store through DS and 0x47/0x77 through SS with the RV I/S
   // displacement; they may be unaligned inside a page. Displacement loads:
@@ -28,7 +42,7 @@ class Fields(w: UInt) {
   val guestOld = is(0x5b)
   val guestLoadD = is(0x07) || is(0x47)
   val guestStoreD = is(0x27) || is(0x77)
-  val guestMemory = guestOld || guestLoadD || guestStoreD
+  val guestMemory = guestOld || guestLoadD || guestStoreD || gld
   val nativeMemory = is(0x03) || is(0x23)
   val memory = guestMemory || nativeMemory
   val store = is(0x23) || (guestOld && f3(2)) || guestStoreD
@@ -38,15 +52,16 @@ class Fields(w: UInt) {
   val guestUpdate = guestStoreD && f3(2)
   val pushRet = is(0x77) && f3 === 7.U
   val guestSpan = !guestOld || (guestFetch && f7(5))
-  val guestWidth = Mux(guestLoadD,
-    Mux(f3(2) || !f3(1), Cat(0.U(1.W), f3(0)), 2.U(2.W)), Mux(pushRet, 2.U(2.W), f3(1, 0)))
+  val guestWidth = Mux(gld, Mux(lane(1), 0.U, Mux(lane(0), 1.U, 2.U)), Mux(guestLoadD,
+    Mux(f3(2) || !f3(1), Cat(0.U(1.W), f3(0)), 2.U(2.W)), Mux(pushRet, 2.U(2.W), f3(1, 0))))
   val guestRegisterSegment = guestOld && f7(6)
   def guestSegment(b: UInt): UInt = Mux(guestOld, Mux(guestRegisterSegment, b(2, 0), f7(2, 0)),
     Mux(opcode(6), 2.U(3.W), 3.U(3.W)))
   val guestRequired = Mux(store, 2.U(3.W),
     Mux(guestFetch, 4.U(3.W), Mux(guestRmw, 3.U(3.W), 1.U(3.W))))
-  val displacement = Mux(guestOld, 0.U(32.W),
-    Mux(pushRet, "hfffffffc".U(32.W), Mux(opcode(5), immS, immI)))
+  val displacement = Mux(gld,
+    Mux(indexed, Cat(Fill(22, w(31)), w(31, 22)), Cat(Fill(17, w(31)), w(31, 20), f3)),
+    Mux(guestOld, 0.U(32.W), Mux(pushRet, "hfffffffc".U(32.W), Mux(opcode(5), immS, immI))))
   val xtlook = is(0x2b) && f3 === 0.U
   val xjt = is(0x6b) && f3 === 0.U
   val ea = is(0x7b) && f3 === 0.U
@@ -65,9 +80,9 @@ class Fields(w: UInt) {
   // Register written when the word commits normally (XEA32 only on a hit).
   val writes = Seq(0x37, 0x17, 0x6f, 0x67, 0x13, 0x33, 0x03, 0x1b, 0x3b).map(is).reduce(_ || _) ||
     (is(0x0b) && f3 =/= 4.U) || (is(0x2b) && (f3 === 0.U || (f3 === 7.U && f7 === 1.U))) ||
-    (guestMemory && (!store || guestUpdate)) || (is(0x6b) && f3 === 6.U) ||
+    (guestMemory && (!store || guestUpdate) && !(gld && discard)) || (is(0x6b) && f3 === 6.U) ||
     (is(0x7b) && (f3 === 6.U || f3 === 7.U || f3 <= 1.U))
-  val dest = Mux(guestUpdate, rs1, rd)
+  val dest = Mux(gld, container, Mux(guestUpdate, rs1, rd))
   val crossWrite = is(0x7b) && f3 === 7.U
 
   // Results the address stage can produce: constants, the link value, and

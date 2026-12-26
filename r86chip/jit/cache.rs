@@ -1,5 +1,5 @@
 //! The MCU and chip share the backing-qualified RV32 block index. Chip links
-//! additionally need two saved words per record. A direct JAL never leaves the
+//! additionally need two saved words per record. A direct link never leaves the
 //! source page, so changing that page retires both ends. Requalifying only the
 //! caller restores its slow exits before it can reach an unchecked successor.
 use super::{
@@ -167,10 +167,16 @@ impl Cache {
         }
     }
 
-    pub fn link(&mut self, source: u32, target: u32) {
-        if let Some(word) = compile::jump(i64::from(target) - i64::from(source)) {
-            let at = source.wrapping_sub(self.code.as_ptr() as u32) / 4;
-            self.code[at as usize] = word;
+    pub fn link(&mut self, source: u32, target: u32, count: u32) {
+        let at = (source.wrapping_sub(self.code.as_ptr() as u32) / 4) as usize;
+        let old = self.code[at];
+        let cc = if old & 0x707f == 0x307b || old & 3 == 2 {
+            (old >> 15) & 31
+        } else {
+            16
+        };
+        if let Some(word) = compile::link(i64::from(target) - i64::from(source), count, cc) {
+            self.code[at] = word;
             self.dirty = true;
         }
     }
@@ -202,7 +208,7 @@ mod tests {
         let block = compile::block(&bytes, 0x2000, 0, u32::MAX, 32).unwrap();
         let pc = c.install(key(0x2000), &block, &bytes);
         for link in &block.links {
-            c.link(pc - ENTRY_OFFSET + link.start, pc);
+            c.link(pc - ENTRY_OFFSET + link.start, pc, block.instructions);
         }
         assert_ne!(c.code, block.words);
         c.dirty = false;
