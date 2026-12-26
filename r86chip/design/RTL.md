@@ -19,8 +19,9 @@ guide](../rtl/README.md) specifies the measured configuration.
 [Front.scala](../rtl/src/main/scala/r86chip/Front.scala) holds a decode-time
 JAL or guest return prediction once across stalls. Bits 13:2 of the native PC
 index two 52-bit rows. Each holds a valid bit, an 18-bit tag, a return
-bit, a 30-bit word target and a two-bit direction counter. Train the
-matching way. On a miss prefer an empty way, then the way opposite
+bit, a 30-bit word target and a two-bit direction counter. Only the
+commit path trains a row, including a JAL predicted at decode. Train
+the matching way. On a miss prefer an empty way, then the way opposite
 the last write to this set. A bank-0
 `jalr x0,0(x1)` sets the return bit. Such a row predicts from the last
 bank-0 x1 write, which can lag a nearby restore. Jumps train the counter

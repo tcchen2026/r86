@@ -1086,7 +1086,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val offTarget = xPred && !xTargetOk
   val trainBranch = conditional && Mux(xHit, counted =/= xCounter || (taken && (xFixed || offTarget)), taken)
   val trainJalr = isJalr && (!xHit || xFixed || mismatch)
-  val trainJal = isJal && offTarget
+  // Decode may have supplied the correct target despite a table miss.
+  val trainJal = isJal && (!xHit || !xCounter(1) || offTarget)
   val stray = xHit && !(isJal || isJalr || conditional)
   // Send training alongside W. Fetch validates every prediction, so it
   // need not wait for this write. Keep commit off the predictor RAM pins.

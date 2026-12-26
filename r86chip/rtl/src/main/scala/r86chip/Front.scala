@@ -54,11 +54,9 @@ class FrontIO extends Bundle {
 //
 // Read two ways of valid, tag18, return, target30, counter2 in block RAM alongside
 // instruction fetch. A match with the high counter bit set sends the next
-// fetch to its target at no cost. Rows for JAL are
-// written when decode first sees one (two clocks, as is XJT.R predicted by
-// the top of the guest return stack); rows for conditional branches and JALR
-// are written by the back end. Every prediction is only a hint that the back
-// end checks.
+// fetch to its target at no cost. Decode can redirect a cold JAL or predict
+// XJT.R from the guest return stack. The back end checks all predictions
+// and trains the table at commit.
 class Front extends Module {
   val io = IO(new FrontIO)
   val pc = RegInit("h1000".U(32.W))
@@ -174,19 +172,13 @@ class Front extends Module {
     when(take) { first := first + 1.U }
   }
 
-  // The back end's training has the write port first; a JAL seen at decode
-  // is learned when the port is free.
-  val learn = predict && !ret
-  val way = Mux(io.train, io.train_way, head.way)
-  lastWay.io.write_enable := (io.train || learn) && !sweeping
-  lastWay.io.write_addr := Mux(io.train, io.train_pc(tagLow - 1, 2), head.pc(tagLow - 1, 2))
-  lastWay.io.write_data := way
-  val payload = Mux(io.train, Cat(io.train_pc(31, tagLow), io.train_row),
-    Cat(head.pc(31, tagLow), false.B, direct(31, 2), 3.U(2.W)))
+  lastWay.io.write_enable := io.train && !sweeping
+  lastWay.io.write_addr := io.train_pc(tagLow - 1, 2)
+  lastWay.io.write_data := io.train_way
   for ((t, i) <- ways.zipWithIndex) {
-    t.write := lastWay.io.write_enable && way === i.U
-    t.writeLive := !io.train || io.train_live
+    t.write := lastWay.io.write_enable && io.train_way === i.U
+    t.writeLive := io.train_live
     t.writeIndex := lastWay.io.write_addr
-    t.writePayload := payload
+    t.writePayload := Cat(io.train_pc(31, tagLow), io.train_row)
   }
 }
