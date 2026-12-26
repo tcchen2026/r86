@@ -450,19 +450,37 @@ def detect_engine_regions(
     target_counts: dict[int, int] = {}
     loop_candidates: list[tuple[int, int, int]] = []
 
-    for index, instruction in enumerate(instructions):
+    for instruction in instructions:
         target = direct_target(instruction)
         if target is None or not instruction.mnemonic.startswith("j"):
             continue
         target_counts[target] = target_counts.get(target, 0) + 1
-        if (
-            instruction.mnemonic != "jmp"
-            and parent.address <= target < parent.address + 0x1000
-            and target < instruction.address
+
+    for index, instruction in enumerate(instructions):
+        if not instruction.mnemonic.startswith("j") or instruction.mnemonic == "jmp":
+            continue
+        target = direct_target(instruction)
+        if target is None:
+            continue
+        prior = instructions[max(0, index - 4) : index]
+        if target < instruction.address:
+            if not any(item.mnemonic in ("add", "sub", "inc", "dec") for item in prior):
+                continue
+        elif (
+            instruction.mnemonic == "je"
+            and prior
+            and prior[-1].mnemonic == "dec"
+            and target_counts.get(prior[-1].address, 0) > 1
+            and index + 1 < len(instructions)
+            and instructions[index + 1].address in target_counts
         ):
-            prior = instructions[max(0, index - 4) : index]
-            if any(item.mnemonic in ("add", "sub", "inc", "dec") for item in prior):
-                loop_candidates.append((instruction.address - target, index, target))
+            # Handlers jump back to the shared decrement. The zero case
+            # exits and the next iteration falls through to the entry.
+            target = instructions[index + 1].address
+        else:
+            continue
+        if parent.address <= target < parent.address + 0x1000:
+            loop_candidates.append((instruction.address - target, index, target))
 
     loop_candidates = [
         candidate

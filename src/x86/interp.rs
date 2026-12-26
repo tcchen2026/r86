@@ -366,37 +366,6 @@ const COLD_OPCODE_BOUNDARY: [u8; 256] = {
     table
 };
 
-const PREFIX_NONE: u8 = 0;
-const PREFIX_SEG_ES: u8 = 1;
-const PREFIX_SEG_CS: u8 = 2;
-const PREFIX_SEG_SS: u8 = 3;
-const PREFIX_SEG_DS: u8 = 4;
-const PREFIX_SEG_FS: u8 = 5;
-const PREFIX_SEG_GS: u8 = 6;
-const PREFIX_LOCK: u8 = 7;
-const PREFIX_REPNE: u8 = 8;
-const PREFIX_REP: u8 = 9;
-const PREFIX_OPERAND_SIZE: u8 = 10;
-const PREFIX_ADDRESS_SIZE: u8 = 11;
-
-const OPCODE_PREFIX_CLASS: [u8; 256] = build_opcode_prefix_class();
-
-const fn build_opcode_prefix_class() -> [u8; 256] {
-    let mut table = [PREFIX_NONE; 256];
-    table[0x26] = PREFIX_SEG_ES;
-    table[0x2e] = PREFIX_SEG_CS;
-    table[0x36] = PREFIX_SEG_SS;
-    table[0x3e] = PREFIX_SEG_DS;
-    table[0x64] = PREFIX_SEG_FS;
-    table[0x65] = PREFIX_SEG_GS;
-    table[0xf0] = PREFIX_LOCK;
-    table[0xf2] = PREFIX_REPNE;
-    table[0xf3] = PREFIX_REP;
-    table[0x66] = PREFIX_OPERAND_SIZE;
-    table[0x67] = PREFIX_ADDRESS_SIZE;
-    table
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MemAddr {
     seg: SegmentReg,
@@ -1051,58 +1020,43 @@ impl Interpreter {
             let mut dynamic_control = false;
             let mut cold_boundary = false;
 
-            // Prefixes occupy entries in the same dispatch table as ordinary
-            // opcodes. Only their cold arm scans more prefix bytes; each handler
-            // consumes the sizes it needs and ignores irrelevant overrides.
+            // Prefix bytes dispatch like opcodes. Only a prefix fetches
+            // another opcode, still inside the same guest instruction.
             'instruction: loop {
-                match opcode {
-                    0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 => {
-                        opcode = {
-                            let mut byte = opcode;
-                            // An instruction is at most 15 bytes, so a fifteenth
-                            // prefix is #GP(0). Counting here bounds the loop (a guest
-                            // can map every page to prefixes) at no cost to
-                            // instructions without prefixes.
-                            let mut prefixes = 0u8;
-                            loop {
-                                match OPCODE_PREFIX_CLASS[byte as usize] {
-                                    PREFIX_SEG_ES => cpu.segment_override = Some(SegmentReg::Es),
-                                    PREFIX_SEG_CS => cpu.segment_override = Some(SegmentReg::Cs),
-                                    PREFIX_SEG_SS => cpu.segment_override = Some(SegmentReg::Ss),
-                                    PREFIX_SEG_DS => cpu.segment_override = Some(SegmentReg::Ds),
-                                    PREFIX_SEG_FS => cpu.segment_override = Some(SegmentReg::Fs),
-                                    PREFIX_SEG_GS => cpu.segment_override = Some(SegmentReg::Gs),
-                                    PREFIX_LOCK => lock_prefix = true,
-                                    PREFIX_REPNE => prefix = Prefix::Repne,
-                                    PREFIX_REP => prefix = Prefix::Rep,
-                                    PREFIX_OPERAND_SIZE => {
-                                        // tiny386 and Bochs decode overrides relative to CS.D:
-                                        // repeated 66/67 prefixes do not toggle the size back.
-                                        operand16 = !default16;
-                                        operand_size_prefix = true;
-                                    }
-                                    PREFIX_ADDRESS_SIZE => {
-                                        address16 = !default16;
-                                    }
-                                    _ => break byte,
-                                }
-                                prefixes += 1;
-                                if prefixes == 15 {
-                                    stop!(BatchStepStop::Error(StepError::GeneralProtection {
-                                        eip: start_eip,
-                                        code: 0,
-                                    }));
-                                }
-                                byte = step_try!(fetch_u8(cpu, bus));
-                            }
-                        };
+                macro_rules! apply_prefix {
+                    ($effect:expr) => {{
+                        $effect;
+                        if cpu.eip.wrapping_sub(start_eip) == 15 {
+                            stop!(BatchStepStop::Error(StepError::GeneralProtection {
+                                eip: start_eip,
+                                code: 0,
+                            }));
+                        }
+                        opcode = step_try!(fetch_u8(cpu, bus));
                         if lock_prefix && !lock_prefix_candidate(opcode) {
                             stop!(BatchStepStop::Error(StepError::InvalidOpcode {
                                 eip: start_eip
                             }));
                         }
                         continue 'instruction;
-                    }
+                    }};
+                }
+                match opcode {
+                    0x26 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Es)),
+                    0x2e => apply_prefix!(cpu.segment_override = Some(SegmentReg::Cs)),
+                    0x36 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Ss)),
+                    0x3e => apply_prefix!(cpu.segment_override = Some(SegmentReg::Ds)),
+                    0x64 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Fs)),
+                    0x65 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Gs)),
+                    // Repeated overrides always refer to CS.D.
+                    0x66 => apply_prefix!({
+                        operand16 = !default16;
+                        operand_size_prefix = true;
+                    }),
+                    0x67 => apply_prefix!(address16 = !default16),
+                    0xf0 => apply_prefix!(lock_prefix = true),
+                    0xf2 => apply_prefix!(prefix = Prefix::Repne),
+                    0xf3 => apply_prefix!(prefix = Prefix::Rep),
                     0xfc => cpu.set_flag(EFLAGS_DF, false),
                     0xfd => cpu.set_flag(EFLAGS_DF, true),
                     0xfa => step_try!(cli(cpu, start_eip)),
@@ -4008,7 +3962,9 @@ fn execute_fpu_df<B: Bus>(
 fn lock_prefix_candidate(opcode: u8) -> bool {
     matches!(
         opcode,
-        0x00 | 0x01
+        // More prefixes can intervene before the lockable operation.
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+            | 0x00 | 0x01
             | 0x08
             | 0x09
             | 0x10
