@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
-// Core plus caches against a slow burst RAM on the RamPort. Prints the same
-// R/T/C lines as core_tb, then writes dirty lines back (sync) and prints the
+// Core plus caches against a slow burst RAM on the RamPort. Prints retirement,
+// trap and cycle records, then writes dirty lines back (sync) and prints the
 // FNV-64 of the RAM model as "M". +LATENCY is the clocks before a request is
 // accepted; +GAPS=1 also inserts idle clocks between beats.
 module system_tb;

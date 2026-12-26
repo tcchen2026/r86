@@ -145,7 +145,7 @@ impl Pair {
         Interpreter::step(&mut self.oracle, &mut self.ram).unwrap();
         let flags = self.oracle.effective_eflags() & STATUS_MASK;
         let zero_shift = self.word & 0x7f == 0x3b
-            && (if self.word >> 25 == 1 {
+            && (if (self.word >> 25) & 1 != 0 {
                 (self.word >> 20) & 31
             } else {
                 self.input[1] & 31
@@ -274,29 +274,57 @@ fn xinc_xdec_match_register_inc_dec_preserving_carry() {
 #[test]
 fn xsh_matches_immediate_and_cl_including_masked_zero() {
     let mut report = Report::default();
-    for a in operands() {
-        for (kind, group) in [4, 5, 7, 0, 1].into_iter().enumerate() {
-            for flags in [0, 1, STATUS_MASK & !1, STATUS_MASK] {
-                for (immediate, counts) in [
-                    (true, &[0, 1, 2, 31][..]),
-                    (false, &[0, 1, 2, 31, 32, 33, 63, 64, 255, 0x12345620][..]),
-                ] {
-                    for &count in counts {
-                        let mut input = regs(a);
-                        input[1] = count;
-                        let rs2 = if immediate { count } else { 9 };
-                        let word = 0x3b
-                            | 8 << 7
-                            | (kind as u32) << 12
-                            | 8 << 15
-                            | rs2 << 20
-                            | u32::from(immediate) << 25;
-                        let mut bytes =
-                            vec![if immediate { 0xc1 } else { 0xd3 }, 0xc0 | group << 3];
-                        if immediate {
-                            bytes.push(count as u8);
+    for lane in 0..4 {
+        for a in operands()
+            .into_iter()
+            .take(if lane == 0 { 394 } else { 32 })
+        {
+            for (kind, group) in [4, 5, 7, 0, 1].into_iter().enumerate() {
+                for flags in [0, 1, STATUS_MASK & !1, STATUS_MASK] {
+                    for immediate in [false, true] {
+                        for count in [
+                            0,
+                            1,
+                            2,
+                            7,
+                            8,
+                            9,
+                            15,
+                            16,
+                            17,
+                            24,
+                            31,
+                            32,
+                            33,
+                            63,
+                            64,
+                            255,
+                            0x12345620u32,
+                        ] {
+                            if immediate && count > 31 {
+                                continue;
+                            }
+                            let mut input = regs(a);
+                            input[1] = count;
+                            let rs2 = if immediate { count } else { 9 };
+                            let word = 0x3b
+                                | 8 << 7
+                                | (kind as u32) << 12
+                                | 8 << 15
+                                | rs2 << 20
+                                | u32::from(immediate) << 25
+                                | lane << 26;
+                            let mut bytes = Vec::new();
+                            if lane == 1 {
+                                bytes.push(0x66);
+                            }
+                            bytes.push((if immediate { 0xc0 } else { 0xd2 }) | u8::from(lane < 2));
+                            bytes.push(0xc0 | group << 3 | if lane == 3 { 4 } else { 0 });
+                            if immediate {
+                                bytes.push(count as u8);
+                            }
+                            Pair::new(word, &bytes, input, flags).compare(&mut report, None);
                         }
-                        Pair::new(word, &bytes, input, flags).compare(&mut report, None);
                     }
                 }
             }

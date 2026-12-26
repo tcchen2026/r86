@@ -25,11 +25,11 @@ use core::cell::Cell;
 
 /// Conservative reverse ownership: no slot, one slot, or multiple slots.
 /// Reuse need not unlink the old page; consumers check the remembered identity.
-#[cfg(any(a64_jit, rv32_jit))]
+#[cfg(any(a64_jit, rv32_jit, chip_jit))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AliasSlot(u16);
 
-#[cfg(any(a64_jit, rv32_jit))]
+#[cfg(any(a64_jit, rv32_jit, chip_jit))]
 impl AliasSlot {
     pub const MANY: Self = Self(u16::MAX);
 
@@ -129,7 +129,12 @@ pub struct CodePages {
     // Cell keeps published raw version pointers valid across notifications.
     // The allocation never moves or grows; execution and mutation are exclusive.
     versions: Vec<Cell<u64>>,
-    #[cfg(any(a64_jit, rv32_jit))]
+    // Win98 puts PIT counters and a hot routine on the same page. One
+    // bit per 64 bytes keeps unrelated data writes from retiring the
+    // whole page. The TLB still denies writes to the entire page.
+    #[cfg(chip_jit)]
+    covered: Vec<Cell<u64>>,
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     write_aliases: Vec<Cell<AliasSlot>>,
 }
 
@@ -139,9 +144,11 @@ impl CodePages {
             epoch: 0,
             retired_page: usize::MAX,
             versions: alloc::vec![Cell::new(0); bytes.div_ceil(4096)],
+            #[cfg(chip_jit)]
+            covered: alloc::vec![Cell::new(0); bytes.div_ceil(4096)],
             // Translations granted before JIT activation are not recorded.
             // The first promotion scans; later grants are tracked at fill.
-            #[cfg(any(a64_jit, rv32_jit))]
+            #[cfg(any(a64_jit, rv32_jit, chip_jit))]
             write_aliases: alloc::vec![Cell::new(AliasSlot::MANY); bytes.div_ceil(4096)],
         }
     }
@@ -152,6 +159,8 @@ impl CodePages {
         let version = &self.versions[page];
         let promoted = version.get() & 1 == 0;
         if promoted {
+            #[cfg(chip_jit)]
+            self.covered[page].set(0);
             version.set(
                 version
                     .get()
@@ -160,6 +169,29 @@ impl CodePages {
             );
         }
         (version.get(), promoted)
+    }
+
+    #[cfg(chip_jit)]
+    fn lines(start: usize, end: usize) -> u64 {
+        let first = (start & 4095) >> 6;
+        let last = ((end - 1) & 4095) >> 6;
+        (u64::MAX << first) & (u64::MAX >> (63 - last))
+    }
+
+    /// Register the entire single-page dependency before publishing a block,
+    /// including a reused body. Omitted marks before publication are conservative.
+    #[cfg(chip_jit)]
+    pub(crate) fn cover(&self, start: usize, len: usize) {
+        debug_assert!(len != 0 && (start & 4095) + len <= 4096);
+        let cell = &self.covered[start >> 12];
+        cell.set(cell.get() | Self::lines(start, start + len));
+    }
+
+    #[cfg(chip_jit)]
+    pub(crate) fn disjoint(&self, start: usize, end: usize) -> bool {
+        debug_assert!(start < end && start >> 12 == (end - 1) >> 12);
+        let covered = self.covered[start >> 12].get();
+        covered != 0 && covered & Self::lines(start, end) == 0
     }
 
     pub fn watched(&self, page: usize) -> bool {
@@ -185,14 +217,14 @@ impl CodePages {
             .then_some(self.retired_page)
     }
 
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     pub(crate) fn record_write_alias(&self, page: usize, slot: usize) {
         let mut aliases = self.write_aliases[page].get();
         aliases.record(slot);
         self.write_aliases[page].set(aliases);
     }
 
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     pub(crate) fn take_write_alias(&mut self, page: usize) -> AliasSlot {
         self.write_aliases[page].replace(AliasSlot::default())
     }
@@ -234,6 +266,15 @@ impl CodePages {
             .enumerate()
         {
             if version.get() & 1 != 0 {
+                #[cfg(chip_jit)]
+                {
+                    let page = first + offset;
+                    let from = start.max(page << 12);
+                    let to = (start + len).min((page + 1) << 12);
+                    if self.disjoint(from, to) {
+                        continue;
+                    }
+                }
                 retired_page = if retired { usize::MAX } else { first + offset };
                 retired = true;
                 version.set(

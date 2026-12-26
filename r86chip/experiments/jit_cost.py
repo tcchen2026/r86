@@ -176,10 +176,14 @@ def measure(directory, firmware, iss, config, endpoints, jit, ranges, seconds):
                       - samples[0]["cache_estimate"][side]["fills"][region]
                       for region in ("firmware", "heap", "guest")}
     cache["line_fills"] = sum(sum(cache[side].values()) for side in ("instruction", "data"))
-    cache["estimated_clocks"] = 1.15 * delta["retired_native"] + 45 * cache["line_fills"]
+    for name in ("estimated_clocks", "forwarded"):
+        cache[name] = samples[1]["cache_estimate"].get(name, 0) - samples[0]["cache_estimate"].get(name, 0)
     costs = attribute(directory, firmware, ranges, delta["jit_invocations"])
     assert sum(sum(f) for _, f in costs["cache_functions"]) == cache["line_fills"]
     hist = difference(samples[0]["histogram"], samples[1]["histogram"])
+    # I/O, string helpers and guard exits share the residual count.
+    hist["leaves"]["other"] = delta["jit_invocations"] - sum(hist["leaves"].values())
+    assert hist["leaves"]["other"] >= 0
     assert costs["bank1_service_native"] == hist["leaves"]["service"]
     report = dict(samples=samples, delta=delta, interval_profile=interval,
                   histogram=hist,

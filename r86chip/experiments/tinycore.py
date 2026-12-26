@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run the shared x86 Machine as RV32IM firmware with large simulated RAM.
 
---engine iss uses the Rust RV instruction simulator; --engine rtl uses the
-generated Chisel B1 core under Verilator. No host x86 execution callbacks.
+Always run the Rust ISS first. --engine rtl also runs the same binary on
+the cached system under Verilator and checks all RAM and retirements.
 Host-side loading/decompression sets up a direct-kernel boot, not BIOS boot.
-A missing guest boot marker returns 2; a timeout is never reported as a pass.
+Only --prefix accepts the exact step limit without a guest boot marker.
 """
 import argparse
 import hashlib
@@ -17,9 +17,11 @@ import subprocess
 import sys
 import lua_assets
 import compare_machine
+from jit_diagnostics import HISTOGRAM_FLAGS
+import system_rtl
 
 ROOT = Path(__file__).resolve().parents[2]
-RTL = ROOT / "r86chip/rtl"
+TARGET = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
 FIRMWARE = ROOT / "r86chip/firmware"
 
 
@@ -53,23 +55,30 @@ def flatten_elf(path):
     return image
 
 
-def finish(args, runner):
-    command(runner)
-    report = json.loads((args.out / f"{args.engine}-run.json").read_text())
-    metadata = json.loads((args.out / f"{args.engine}-inputs.json").read_text())
+def finish(args, metadata):
+    report = json.loads((args.out / "iss-run.json").read_text())
     passed = report["marker"] and report["status"] == 3
+    prefix = args.prefix and report["status"] == 4 and report["x86_steps"] == args.x86_steps
+    if prefix and "cause: Breakpoint" not in report["trap"]:
+        raise ValueError("bounded run did not stop at EBREAK")
+    passed |= prefix
     if metadata.get("jit"):
         passed = passed and report.get("jit_native_steps", 0) > 0 and report.get("jit_invocations", 0) > 0
-        if metadata.get("lua"):
+        if metadata.get("lua") and not prefix:
             passed = passed and report.get("jit_user_steps", 0) > 0
     if metadata.get("extensions"):
         passed = passed and report.get("chip_extensions") == 1
     if passed and metadata.get("reference"):
-        comparison = compare_machine.compare(args.out, args.engine)
+        comparison = compare_machine.compare(args.out, prefix=prefix)
         if not comparison["passed"]:
             print("FAIL: reference comparison: " + json.dumps(comparison))
             return 1
-    print(("PASS" if passed else "INCOMPLETE") + ": " + json.dumps(report))
+    if passed and args.engine == "rtl":
+        sources = system_rtl.generate(args.out / "sys", banks=args.rf_banks)
+        executable = system_rtl.build(args.out / "sys", sources)
+        system_rtl.verify(executable, args.out, args.cycles, args.latency, args.seconds)
+    label = "PASS PREFIX" if prefix else "PASS"
+    print((label if passed else "INCOMPLETE") + ": " + json.dumps(report))
     return 0 if passed else 2
 
 
@@ -86,11 +95,12 @@ def main():
     parser.add_argument("--jit", action="store_true", help="enable the experimental same-core B1 translator")
     parser.add_argument("--extensions", action="store_true", help="compile the same interpreter with chip EFLAGS/TLB primitives")
     parser.add_argument("--rf-banks", type=int, choices=(1, 2), help="RTL RF banks (default: 1; the B1 JIT requires 2)")
-    parser.add_argument("--boundaries", action="store_true", help="record guest state at firmware observation boundaries for differential debugging")
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--histogram", action="store_true", help="write cumulative translation counters at the endpoint")
+    diagnostics.add_argument("--boundaries", action="store_true", help="record guest state at firmware observation boundaries for differential debugging")
     parser.add_argument("--reference", action="store_true", help="also execute a separately labelled host reference")
-    preserved = parser.add_mutually_exclusive_group()
-    preserved.add_argument("--resume", action="store_true", help="resume the RTL checkpoint with identical inputs")
-    preserved.add_argument("--prepared", action="store_true", help="run the preserved RTL executable and boot images from reset, without rebuilding")
+    parser.add_argument("--prefix", action="store_true", help="accept the exact bounded endpoint without a boot marker")
+    parser.add_argument("--latency", type=int, default=24, help="clocks before each RAM burst")
     args = parser.parse_args()
     if args.extensions and args.jit:
         parser.error("--extensions and --jit select separate build experiments")
@@ -100,71 +110,52 @@ def main():
         parser.error("the separate B1 JIT requires two RF banks")
     args.out = args.out.resolve()
     args.iso = args.iso.resolve()
-    if (args.resume or args.prepared) and args.engine != "rtl":
-        parser.error("--resume/--prepared require --engine rtl")
     if not math.isfinite(args.seconds) or min(args.seconds, args.rv_steps, args.cycles, args.x86_steps) <= 0:
         parser.error("limits must be positive")
-    if args.resume or args.prepared:
-        # Preserved runs retain their original executable and boot inputs;
-        # rebuilding could destroy the matching firmware during other work.
-        metadata = json.loads((args.out / "rtl-inputs.json").read_text())
-        for path, expected in metadata["hashes"].items():
-            if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
-                raise ValueError(f"preserved input changed: {path}")
-        executable = args.out / "obj/Vr86_core"
-        expected = metadata.get("simulation_executable_sha256")
-        if expected and hashlib.sha256(executable.read_bytes()).hexdigest() != expected:
-            raise ValueError("preserved simulation executable changed")
-        runner = [executable, args.out, args.cycles, args.seconds]
-        if args.resume:
-            runner.append("--resume")
-        return finish(args, runner)
+    if args.latency < 0:
+        parser.error("negative RAM latency")
     args.out.mkdir(parents=True, exist_ok=True)
     features = "machine,r86chip" + (",r86chip-native" if args.extensions else "")
-    command(["cargo", "rustc", "--release", "--no-default-features", "--features", features,
+    command(["cargo", "rustc", "--locked", "--release", "--no-default-features", "--features", features,
              "--bin", "r86chip-machine", "--target", "riscv32im-unknown-none-elf", "--", "-C",
              f"link-arg=-T{FIRMWARE / 'machine.ld'}", "-C", "link-arg=--no-relax", "-C", "relocation-model=static"])
-    elf = ROOT / "target/riscv32im-unknown-none-elf/release/r86chip-machine"
+    elf = TARGET / "riscv32im-unknown-none-elf/release/r86chip-machine"
     # Keep an immutable copy of the executable associated with these boot inputs.
     (args.out / "firmware.elf").write_bytes(elf.read_bytes())
     (args.out / "firmware.bin").write_bytes(flatten_elf(elf))
-    command(["cargo", "build", "--release", "--bin", "r86chip-machine"])
-    prepare = [ROOT / "target/release/r86chip-machine", args.iso, args.out, args.x86_steps]
+    command(["cargo", "build", "--locked", "--release", "--bin", "r86chip-machine"])
+    prepare = [TARGET / "release/r86chip-machine", args.iso, args.out, args.x86_steps]
     if args.lua:
         prepare.extend(["--lua-tree", lua_assets.prepare(ROOT / "r86chip/experiments/out/lua-assets")])
     if args.reference:
         prepare.append("--reference")
+        if args.prefix:
+            prepare.append("--prefix")
     if args.jit:
         prepare.append("--jit")
     if args.boundaries:
         prepare.append("--boundaries")
     command(prepare)
+    if args.histogram:
+        cfg = args.out / "config.bin"
+        control = bytearray(cfg.read_bytes())
+        struct.pack_into("<I", control, 28, struct.unpack_from("<I", control, 28)[0] | HISTOGRAM_FLAGS)
+        cfg.write_bytes(control)
     inputs = [args.iso, args.out / "firmware.elf", args.out / "guest.ram", args.out / "config.bin"]
-    metadata = dict(engine=args.engine, native_ram_mib=512, x86_ram_mib=128,
-                    rf_banks=args.rf_banks,
+    metadata = dict(engine="iss", native_ram_mib=512, x86_ram_mib=128,
+                    rf_banks=args.rf_banks, histogram=args.histogram,
                     lua=args.lua, jit=args.jit, extensions=args.extensions, boundaries=args.boundaries, reference=args.reference,
                     lua_packages=lua_assets.PACKAGES if args.lua else {},
                     boot="host-decompressed direct kernel; RV32IM/B1 firmware",
                     limits=dict(seconds=args.seconds, rv_steps=args.rv_steps,
                                 cycles=args.cycles, x86_steps=args.x86_steps),
                     hashes={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs})
-    (args.out / f"{args.engine}-inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    if args.engine == "iss":
-        command(["cargo", "build", "--release", "--no-default-features", "--features", "r86chip",
-                 "--bin", "r86chip-sim"])
-        runner = [ROOT / "target/release/r86chip-sim", "machine", args.out / "firmware.elf",
-                  args.out, args.rv_steps, args.seconds]
-    else:
-        env = os.environ.copy()
-        env.pop("CHISEL_FIRTOOL_PATH", None)
-        emitted = args.out / "generated"
-        command(["sbt", "-batch", f"runMain r86chip.Generate {args.rf_banks} {emitted}"], cwd=RTL, env=env)
-        command(["verilator", "--cc", "--exe", "--build", "--savable", "--top-module", "r86_core",
-                 "-O3", "-CFLAGS", "-O3 -std=c++17", "-j", "2", "--Mdir", args.out / "obj",
-                 emitted / "r86_core.sv", emitted / "MulDiv.sv", RTL / "r86_regfile.v", RTL / "r86_ram.v",
-                 RTL / "tests/machine_tb.cpp"])
-        runner = [args.out / "obj/Vr86_core", args.out, args.cycles, args.seconds]
-    return finish(args, runner)
+    (args.out / "iss-inputs.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    command(["cargo", "build", "--locked", "--release", "--no-default-features", "--features", "r86chip",
+             "--bin", "r86chip-sim"])
+    command([TARGET / "release/r86chip-sim", "machine", args.out / "firmware.elf",
+             args.out, args.rv_steps, args.seconds])
+    return finish(args, metadata)
 
 
 if __name__ == "__main__":

@@ -443,7 +443,7 @@ fn fill_cached_write_translation<B: Bus>(
     user: bool,
 ) {
     cpu.fill_cached_write_translation(linear, backing, user);
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     bus.cached_write_translation_granted(linear, backing);
     #[cfg(not(a64_jit))]
     let _ = bus;
@@ -528,7 +528,11 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
         #[cfg(not(a64_jit))]
         return bus.jit_uncached_data_source(phys, write);
     };
-    let writable = pte & PTE_DIRTY != 0
+    // On the chip a read fills only R, just as in the reference machine.
+    // If the guest clears A on a dirty page, the first write must still
+    // perform its own qualification, even with a live read grant.
+    let writable = (!cfg!(chip_jit) || write)
+        && pte & PTE_DIRTY != 0
         && permits_write(cpu.cr0, priv_, pde & pte)
         && bus.cached_write_translation_allowed(phys);
     if write && !writable {
@@ -540,8 +544,10 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
         cpu.fill_cached_read_translation(linear, token, priv_.is_user());
     }
     cpu.mark_cached_translation_global(linear, global);
-    cpu.record_translation_recheck(linear, leaf, [pde, pte]);
-    cpu.translation_cache.walk_root = root.0 - u64::from(linear.0 >> 22) * 4;
+    if !cfg!(chip_jit) {
+        cpu.record_translation_recheck(linear, leaf, [pde, pte]);
+        cpu.translation_cache.walk_root = root.0 - u64::from(linear.0 >> 22) * 4;
+    }
     Some(token)
 }
 
@@ -583,6 +589,17 @@ pub(crate) fn resident_write_phys(
     {
         return None;
     }
+    resident_store_phys(cpu, bus, linear)
+}
+
+/// A store without a cached W grant may use a resident write translation
+/// once. The caller still has to qualify the backing and the exact range.
+#[cfg(any(chip_jit, all(arm32_pm16, feature = "machine")))]
+pub(crate) fn resident_store_phys(
+    cpu: &Cpu,
+    bus: &mut impl Bus,
+    linear: LinearAddr,
+) -> Option<PhysAddr> {
     if cpu.cr0 & CR0_PG == 0 {
         Some(PhysAddr(u64::from(linear.0)))
     } else {
@@ -637,7 +654,9 @@ pub(crate) fn try_resident_fetch_translation<B: Bus>(
         .as_ref()
         .is_some_and(|p| cpu.cr4 & CR4_PGE != 0 && p.pte & (1 << 8) != 0);
     cpu.fill_fetch_cache_with_backing(linear, phys, backing, global);
-    if let Some(page) = page {
+    if !cfg!(chip_jit)
+        && let Some(page) = page
+    {
         cpu.record_fetch_recheck(linear, page.leaf, [page.pde, page.pte]);
         cpu.translation_cache.walk_root = page.root.0 - u64::from(linear.0 >> 22) * 4;
     }
@@ -1835,7 +1854,9 @@ fn walk_non_pae<B: Bus>(
     #[cfg(feature = "jit")]
     let translation = {
         let mut translation = translation;
-        if cpu.translation_cache.walk_root == 0 {
+        // The chip refills from the shared TLB or a fresh resident walk.
+        // It has no consumer of retained PTE witnesses.
+        if !cfg!(chip_jit) && cpu.translation_cache.walk_root == 0 {
             if let Some(root_entry) = bus.jit_page_table_source(pde_addr) {
                 cpu.translation_cache.walk_root =
                     root_entry.0.wrapping_sub(u64::from(dir_index) * 4);

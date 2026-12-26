@@ -400,6 +400,40 @@ fn segment_limits_linear_wrap_and_service_order() {
 }
 
 #[test]
+fn expand_down_checks_first_and_last_offset_before_linear_wrap() {
+    for (base, limit, offset, rights, reason) in [
+        (0, 0x4004, 0x4004u32, 11, 2),
+        (0, 0x4003, 0x4004, 11, 0),
+        (0, 0x4003, 0x4004, 9, 2),
+        (0, 0x4004, 0x5004, 11, 4),
+        (0x4008, 0xee60, 0xffff_fffc, 11, 0),
+        (0x4006, 0xee60, 0xffff_fffe, 11, 2),
+        (0x4005, 0xee60, 0xffff_ffff, 11, 2),
+        (0, u32::MAX, 0x4004, 11, 2),
+    ] {
+        let (mut c, mut m) = setup();
+        configure(&mut c, &mut m, 6, 2, base, limit, rights);
+        service_vector(&mut c, &mut m);
+        c.x[3] = offset.wrapping_add(4);
+        let pc = c.pc;
+        // XSWD.U through SS. The base update and store are inseparable.
+        let old = m.read(0x10004, 32);
+        execute(&mut c, &mut m, r(0x77, 6, 28, 3, 4, 127));
+        assert_eq!(
+            c.x[3],
+            if reason == 0 {
+                offset
+            } else {
+                offset.wrapping_add(4)
+            }
+        );
+        assert_eq!(c.guest_service[3], reason);
+        assert_eq!(c.pc, if reason == 0 { pc + 4 } else { 0x8000 });
+        assert_eq!(m.read(0x10004, 32), if reason == 0 { c.x[4] } else { old });
+    }
+}
+
+#[test]
 fn changed_context_retires_page_and_segment_proofs() {
     for (control, identity) in [
         (0x37, 17),
@@ -669,6 +703,8 @@ fn invalid_guest_encodings_leave_all_architectural_effects_untouched() {
         r(0x2b, 5, 0, 1, 2, 1),
         r(0x2b, 6, 6, 1, 2, 0),
         r(0x2b, 6, 3, 1, 2, 8),
+        r(0x2b, 6, 1, 1, 2, 11), // No expand-down CS
+        r(0x2b, 6, 3, 1, 2, 13), // No expand-down fetch
         r(0x2b, 7, 1, 0, 0, 0),
         r(0x2b, 7, 0, 0, 1, 0),
         r(0x2b, 7, 5, 8, 0, 1),

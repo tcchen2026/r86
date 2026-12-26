@@ -17,6 +17,10 @@ module r86_blockram #(
     always @(posedge clk) begin
         if (write_enable) words[write_addr] <= write_data;
         read_data <= words[read_addr];
+`ifdef R86_POISON_COLLISIONS
+        if (write_enable && write_addr == read_addr)
+            read_data <= {WIDTH{1'bx}};
+`endif
     end
 endmodule
 

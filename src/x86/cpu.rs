@@ -433,7 +433,7 @@ pub struct Cpu {
     #[cfg(feature = "jit")]
     jit_global_epoch: u64,
     /// Segments loaded since the RV32 JIT last refreshed its view of them.
-    #[cfg(rv32_jit)]
+    #[cfg(any(rv32_jit, chip_jit))]
     jit_changed_segments: u8,
     /// Rights, base and inclusive offset bounds used by ARM11 Win16 memory operands.
     #[cfg(arm32_pm16)]
@@ -697,7 +697,7 @@ impl LinearTranslationCache {
     }
 
     /// A reverse hint may name a reused row. Revoke only the original backing.
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     pub(crate) fn revoke_writable_row(&mut self, slot: usize, backing_page: u64) {
         let entry = &mut self.entries[slot];
         if entry
@@ -920,6 +920,10 @@ impl LinearTranslationCache {
         let current = self.entries[slot];
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::invalidate(current.tag as u32 & LINEAR_TRANSLATION_PAGE_MASK);
+        // A hardware grant is a subset of its shared row. A software fill
+        // (including an interpreted access) must evict the same collider.
+        #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
+        crate::chipjit::native::invalidate_data(linear.0);
         let expected_identity = Self::tag(
             linear_page,
             (self.state & LINEAR_TRANSLATION_GENERATION_MASK) | user_flag,
@@ -1098,6 +1102,10 @@ impl FetchCache {
             .0
             .wrapping_sub(phys.0 & u64::from(FETCH_PAGE_OFFSET_MASK));
         let slot = Self::slot(linear);
+        #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
+        if self.entries[slot].valid_for(self.generation) {
+            crate::chipjit::native::invalidate_data(linear.0);
+        }
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         if self.entries[slot].valid_for(self.generation) {
             crate::chipinterp::native::invalidate(self.entries[slot].tag as u32 & FETCH_PAGE_MASK);
@@ -1328,7 +1336,7 @@ impl Cpu {
             jit_mapping_epoch: 0,
             #[cfg(feature = "jit")]
             jit_global_epoch: 0,
-            #[cfg(rv32_jit)]
+            #[cfg(any(rv32_jit, chip_jit))]
             jit_changed_segments: 0x3f,
             #[cfg(arm32_pm16)]
             arm_pm16_segments: [[0; 4]; 6],
@@ -1607,7 +1615,7 @@ impl Cpu {
             crate::chipinterp::native::disable_guest();
         }
         self.segments[seg as usize] = cache;
-        #[cfg(rv32_jit)]
+        #[cfg(any(rv32_jit, chip_jit))]
         {
             self.jit_changed_segments |= 1 << seg as u8;
         }
@@ -1694,18 +1702,7 @@ impl Cpu {
         (self.flat_segment_write_mask & FLAT_32BIT_STACK_MASK) != 0
     }
 
-    /// Chip segment proofs reuse the interpreter's cached-descriptor qualification.
-    /// Hardware checks the actual base/limit; unsupported descriptors get no grant.
-    #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
-    pub(crate) fn chip_segment_rights(&self, seg: SegmentReg) -> u32 {
-        let mut cache = self.seg(seg);
-        cache.base = 0;
-        cache.limit = u32::MAX;
-        u32::from(flat_data_segment(cache, false))
-            | (u32::from(flat_data_segment(cache, true)) << 1)
-    }
-
-    #[cfg(rv32_jit)]
+    #[cfg(any(rv32_jit, chip_jit))]
     pub(crate) fn take_jit_changed_segments(&mut self) -> u8 {
         core::mem::take(&mut self.jit_changed_segments)
     }
@@ -1738,6 +1735,7 @@ impl Cpu {
     #[cfg(any(
         feature = "jit-t32",
         feature = "jit-rv32",
+        all(feature = "r86chip", target_arch = "riscv32"),
         all(feature = "jit-arm32-pm16", target_arch = "arm")
     ))]
     pub(crate) fn jit_data_segment_range(&self, seg: SegmentReg) -> (u32, u32, u32, u32) {

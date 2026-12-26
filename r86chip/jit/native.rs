@@ -1,4 +1,5 @@
 //! Small bank/context boundary. Only explicit arrays cross it, never Cpu layout.
+use crate::x86::cpu::EFLAGS_DF;
 use core::arch::{asm, naked_asm};
 
 #[unsafe(naked)]
@@ -6,7 +7,8 @@ pub(super) unsafe extern "C" fn service() {
     naked_asm!(".insn i 0x7b, 5, x0, x0, 2");
 }
 
-pub(super) fn import(regs: &[u32; 8], flags: u32) {
+pub(super) fn import(regs: &[u32; 8], flags: u32, pop_mask: u32) {
+    let step = if flags & EFLAGS_DF == 0 { 1i32 } else { -1 };
     unsafe {
         asm!(
             "lw t0, 0({regs})", ".insn i 0x7b, 7, x8, t0, 0",
@@ -17,12 +19,16 @@ pub(super) fn import(regs: &[u32; 8], flags: u32) {
             "lw t0, 20({regs})", ".insn i 0x7b, 7, x13, t0, 0",
             "lw t0, 24({regs})", ".insn i 0x7b, 7, x14, t0, 0",
             "lw t0, 28({regs})", ".insn i 0x7b, 7, x15, t0, 0",
+            ".insn i 0x7b, 7, x17, {step}, 0",
+            ".insn i 0x7b, 7, x18, {flags}, 0",
+            ".insn i 0x7b, 7, x19, {mask}, 0",
             ".insn i 0x0b, 4, x0, {flags}, 0",
+            step = in(reg) step, mask = in(reg) pop_mask,
             regs = in(reg) regs, flags = in(reg) flags, out("t0") _, options(nostack)
         );
     }
 }
-pub(super) fn export(regs: &mut [u32; 8], flags: u32) -> u32 {
+pub(super) fn export(regs: &mut [u32; 8]) -> u32 {
     let result;
     unsafe {
         asm!(
@@ -34,12 +40,55 @@ pub(super) fn export(regs: &mut [u32; 8], flags: u32) -> u32 {
             ".insn i 0x7b, 6, t0, x13, 0", "sw t0, 20({regs})",
             ".insn i 0x7b, 6, t0, x14, 0", "sw t0, 24({regs})",
             ".insn i 0x7b, 6, t0, x15, 0", "sw t0, 28({regs})",
-            ".insn i 0x0b, 5, {result}, {flags}, 0",
-            regs = in(reg) regs, flags = in(reg) flags, result = lateout(reg) result,
+            ".insn i 0x7b, 6, t0, x18, 0",
+            ".insn i 0x0b, 5, {result}, t0, 0",
+            regs = in(reg) regs, result = lateout(reg) result,
             out("t0") _, options(nostack)
         );
     }
     result
+}
+
+pub(super) fn read<const REG: u32>() -> u32 {
+    let value;
+    unsafe {
+        asm!(".insn i 0x7b, 6, {0}, x{reg}, 0", out(reg) value, reg = const REG, options(nostack));
+    }
+    value
+}
+
+/// Bank-1 sources selected by compile::Asm::store. No dynamic RF
+/// port or third operand is needed on the normal store path.
+pub(super) fn store_value(word: u32) -> u32 {
+    match (word >> 20) & 31 {
+        2 => read::<2>(),
+        4 => read::<4>(),
+        8 => read::<8>(),
+        9 => read::<9>(),
+        10 => read::<10>(),
+        11 => read::<11>(),
+        12 => read::<12>(),
+        13 => read::<13>(),
+        14 => read::<14>(),
+        15 => read::<15>(),
+        _ => panic!("unexpected chip store source {word:#x}"),
+    }
+}
+pub(super) fn set_eax(value: u32) {
+    unsafe {
+        asm!(".insn i 0x7b, 7, x8, {0}, 0", in(reg) value, options(nostack));
+    }
+}
+
+pub(super) fn timestamp(value: u64) {
+    unsafe {
+        asm!(
+            ".insn i 0x7b, 7, x8, {low}, 0",
+            ".insn i 0x7b, 7, x10, {high}, 0",
+            low = in(reg) value as u32, high = in(reg) (value >> 32) as u32,
+            options(nostack)
+        );
+    }
 }
 pub(super) struct Exit {
     pub reason: u32,
@@ -82,12 +131,12 @@ pub(super) fn fill_jump(eip: u32, pc: u32) {
         asm!(".insn r 0x6b, 1, 0, x0, {0}, {1}", in(reg) eip, in(reg) pc, options(nostack));
     }
 }
-pub(super) fn flush_data() {
+pub(crate) fn flush_data() {
     unsafe {
         asm!(".insn i 0x2b, 3, x0, x0, 0", options(nostack));
     }
 }
-pub(super) fn invalidate_data(linear: u32) {
+pub(crate) fn invalidate_data(linear: u32) {
     unsafe {
         asm!(".insn i 0x2b, 2, x0, {linear}, 0", linear = in(reg) linear, options(nostack));
     }
@@ -95,6 +144,11 @@ pub(super) fn invalidate_data(linear: u32) {
 pub(super) fn fill_data(linear: u32, native_rights: u32) {
     unsafe {
         asm!(".insn r 0x2b, 1, 0, x0, {0}, {1}", in(reg) linear, in(reg) native_rights, options(nostack));
+    }
+}
+pub(super) fn fill_fetch(linear: u32, native_page: u32) {
+    unsafe {
+        asm!(".insn r 0x2b, 1, 1, x0, {0}, {1}", in(reg) linear, in(reg) native_page | 4, options(nostack));
     }
 }
 pub(super) fn region(start: u32, end: u32) {
@@ -117,6 +171,10 @@ pub(super) fn segment<const S: u32>(base: u32, limit: u32, rights: u32) {
     match rights {
         1 => publish!(1),
         3 => publish!(3),
+        4 => publish!(4),
+        5 => publish!(5),
+        9 => publish!(9),
+        11 => publish!(11),
         _ => publish!(0),
     }
 }

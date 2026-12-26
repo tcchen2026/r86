@@ -45,7 +45,7 @@ def image(kind, count):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    executable = rtl.OUT / "b2/obj/Vcore_tb"
+    executable = rtl.OUT / "b2/obj/Vsystem_tb"
     rows = []
     for kind, words in (("probe", 1), ("load", 3), ("store", 3), ("rmw", 6)):
         endpoints = []
@@ -58,10 +58,7 @@ def main():
             rtl.compare_iss(path, expected, memory)
             log = rtl.run([executable, f"+IMAGE={path}", "+LATENCY=0", "+SEED=1"])
             path.with_suffix(".log").write_text(log)
-            actual = [(line[0], *[int(v, 16) for v in line.split()[1:]])
-                      for line in log.splitlines() if line.startswith(("R ", "D ", "S ", "T "))]
-            assert actual == expected, (kind, count)
-            cycles, retired, *_ = map(int, next(s for s in log.splitlines() if s.startswith("C ")).split()[1:])
+            cycles, retired, _ = rtl.check_trace(log, expected, memory, (kind, count))
             reads = sum(e[0] == "D" and e[2] == 0 for e in expected)
             stores = sum(e[0] == "S" for e in expected)
             assert reads == (count if kind in ("load", "rmw") else 0)
@@ -73,9 +70,9 @@ def main():
         assert large["retired"] - small["retired"] == words * delta
         rows.append(dict(operation=kind, native_words=words,
                          clocks=(large["cycles"]-small["cycles"])/delta, endpoints=endpoints))
-    report = dict(scope="warm guest-TLB primitive only, zero-wait native RAM; no x86 decoder/segments/events/services",
+    report = dict(scope="warm guest-TLB primitive only, cached core with zero extra burst latency; no x86 decoder/segments/events/services",
                   executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
-                  iss_sha256=hashlib.sha256((rtl.ROOT / "target/release/r86chip-sim").read_bytes()).hexdigest(),
+                  iss_sha256=hashlib.sha256(rtl.SIMULATOR.read_bytes()).hexdigest(),
                   results=rows)
     (OUT / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     for row in rows:

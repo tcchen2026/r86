@@ -33,6 +33,15 @@ fn main() {
     {
         println!("cargo::rustc-cfg=whp");
     }
+    // The chip and MCU emit different RV32 instruction sets. Both use the
+    // shared interpreter's cold batches, segment hints and write aliases.
+    println!("cargo::rustc-check-cfg=cfg(chip_jit)");
+    if env::var_os("CARGO_FEATURE_R86CHIP").is_some()
+        && env::var_os("CARGO_FEATURE_MACHINE").is_some()
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32")
+    {
+        println!("cargo::rustc-cfg=chip_jit");
+    }
     // The RV32 backend is built as `jit::runtime`.
     println!("cargo::rustc-check-cfg=cfg(rv32_jit)");
     if env::var_os("CARGO_FEATURE_JIT_RV32").is_some()

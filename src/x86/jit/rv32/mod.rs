@@ -13,13 +13,15 @@
 //! `design/VALIDATION.md`. An ESP32-S31 boots Windows 95 with it, with guest RAM
 //! identical to QEMU's.
 
-#[cfg(all(feature = "machine", target_arch = "riscv32"))]
+#[cfg(all(feature = "machine", rv32_jit))]
 pub mod arena;
+#[cfg(feature = "jit-rv32")]
 pub mod asm;
+#[cfg(feature = "jit-rv32")]
 pub mod lower;
-#[cfg(all(feature = "machine", target_arch = "riscv32"))]
+#[cfg(all(feature = "machine", rv32_jit))]
 pub mod runtime;
-#[cfg(any(test, target_arch = "riscv32"))]
+#[cfg(any(test, rv32_jit, feature = "r86chip"))]
 pub mod store;
 #[cfg(all(feature = "jit-rv32-check", target_arch = "riscv32"))]
 pub mod tests;

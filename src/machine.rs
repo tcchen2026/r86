@@ -1384,6 +1384,11 @@ impl Machine {
         Ok(())
     }
 
+    #[cfg(all(chip_jit, feature = "mcu"))]
+    pub fn chip_cold_resume(&mut self) {
+        self.chip_jit.as_mut().unwrap().cold_resume();
+    }
+
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
     pub fn chip_jit_stats(&self) -> Option<&crate::chipjit::runtime::Stats> {
         self.chip_jit.as_ref().map(|engine| &engine.stats)
@@ -3193,7 +3198,7 @@ impl HostBus {
 
     /// Native IN and PIC/PIT OUT must preserve all mapping and code proofs.
     /// PS/2 can change A20. An overlapping USB BAR can advance DMA into RAM.
-    #[cfg(a64_jit)]
+    #[cfg(any(a64_jit, chip_jit))]
     pub(crate) fn jit_byte_io_allowed(&self, port: u16) -> bool {
         !self.physical_mapping_changed
             && !matches!(port, 0x60 | 0x64)
@@ -3244,6 +3249,7 @@ impl HostBus {
         all(feature = "wasm-jit", target_arch = "wasm32"),
         a64_jit,
         rv32_jit,
+        chip_jit,
         all(feature = "jit", target_arch = "arm")
     ))]
     pub(crate) fn jit_release_code_pages(&mut self) {
@@ -3270,7 +3276,10 @@ impl HostBus {
             .get_or_insert_with(|| crate::x86::jit::validity::CodePages::new(self.ram.len()));
         let (version, promoted) = pages.watch(offset >> 12);
         if promoted {
-            #[cfg(any(a64_jit, rv32_jit))]
+            // Hardware retains grants independently of the software TLB.
+            #[cfg(chip_jit)]
+            crate::chipjit::native::flush_data();
+            #[cfg(any(a64_jit, rv32_jit, chip_jit))]
             match pages.take_write_alias(offset >> 12).single() {
                 Some(Some(slot)) => cpu
                     .translation_cache
@@ -3280,11 +3289,42 @@ impl HostBus {
                     .translation_cache
                     .revoke_writable_aliases(self.ram.as_ptr() as u64 + (offset & !4095) as u64),
             }
-            #[cfg(not(any(a64_jit, rv32_jit)))]
+            #[cfg(not(any(a64_jit, rv32_jit, chip_jit)))]
             cpu.translation_cache
                 .revoke_writable_aliases(self.ram.as_ptr() as u64 + (offset & !4095) as u64);
         }
         (offset as u64, version, pages.version_ptr(offset >> 12))
+    }
+
+    #[cfg(chip_jit)]
+    pub(crate) fn chip_cover_code(&self, offset: u64, len: usize) {
+        self.jit_code_pages
+            .as_ref()
+            .unwrap()
+            .cover(offset as usize, len);
+    }
+
+    /// A checked scalar store can complete without granting a writable
+    /// page. VGA still owns its latches, banks, plane masks and aperture.
+    /// Ordinary RAM must be disjoint from every translated dependency.
+    #[cfg(chip_jit)]
+    pub(crate) fn chip_store_once(&mut self, phys: PhysAddr, bytes: &[u8]) -> bool {
+        let Some(token) = self.jit_page_table_source(phys) else {
+            if !self.jit_rechecks_enabled() || !self.vga.memory_write_bytes(phys.0, bytes) {
+                return false;
+            }
+            self.record_tracked_write(PhysWrite::new(WriteOrigin::Cpu, phys, bytes.len() as u8));
+            return true;
+        };
+        let start = token.0 as usize - self.ram.as_ptr() as usize;
+        let end = start + bytes.len();
+        let pages = self.jit_code_pages.as_ref().unwrap();
+        if !pages.watched(start >> 12) || !pages.disjoint(start, end) {
+            return false;
+        }
+        self.record_tracked_write(PhysWrite::new(WriteOrigin::Cpu, phys, bytes.len() as u8));
+        self.ram[start..end].copy_from_slice(bytes);
+        true
     }
 
     #[cfg(all(feature = "jit", target_arch = "arm", not(feature = "jit-t32")))]
@@ -3319,7 +3359,7 @@ impl HostBus {
 
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
-        any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm"))
+        any(a64_jit, rv32_jit, chip_jit, all(feature = "jit", target_arch = "arm"))
     ))]
     pub(crate) fn jit_code_bytes(&self, backing: u64, len: usize) -> &[u8] {
         // The execute-cache hit already approved this backing window. Borrowing
@@ -4743,7 +4783,7 @@ impl Bus for HostBus {
         index < self.frame_roles.len()
     }
 
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     #[inline]
     fn cached_write_translation_granted(&self, linear: LinearAddr, backing: BackingToken) {
         if let Some(pages) = &self.jit_code_pages {

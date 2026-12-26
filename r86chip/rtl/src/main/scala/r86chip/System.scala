@@ -35,7 +35,6 @@ class System(banks: Int, iSetBits: Int, dSetBits: Int) extends Module {
   val core = Module(new Core(banks, cache.dShape))
   cache.io.i_addr := core.io.i_addr
   cache.io.i_check := core.io.i_check
-  cache.io.i_flush := core.io.i_flush
   core.io.i_hit := cache.io.i_hit
   core.io.i_word := cache.io.i_word
   core.io.i_error := cache.io.i_error
@@ -46,10 +45,9 @@ class System(banks: Int, iSetBits: Int, dSetBits: Int) extends Module {
   core.io.d_hit := cache.io.d_hit
   core.io.d_way := cache.io.d_way
   core.io.d_word := cache.io.d_word
-  core.io.d_words := cache.io.d_words
   core.io.d_error := cache.io.d_error
   cache.io.s_valid := core.io.s_valid
-  cache.io.s_slot := core.io.s_slot
+  cache.io.s_word := core.io.s_word
   cache.io.s_way := core.io.s_way
   cache.io.s_data := core.io.s_data
   cache.io.s_strb := core.io.s_strb

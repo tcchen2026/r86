@@ -1,46 +1,59 @@
 //! Host-only cache traffic estimate, never an execution or timing authority.
-//! Two separate 64 KiB, two-way, 32-byte-line caches. Stores allocate; FENCE.I
-//! empties instruction tags. Replacement alternates globally as in the current
-//! RTL sequencer. No speculation, writeback clocks, replay or pipeline model.
+//! 256 KiB I and 64 KiB D, two ways, 32-byte lines. Stores drop matching instruction
+//! sets. An instruction miss can forward from data. Replacement alternates
+//! globally. No speculation, writeback clocks, replay or pipeline model.
 
-const SETS: usize = 1024;
+const I_SETS: usize = 4096;
+const D_SETS: usize = 1024;
 const EMPTY: u32 = u32::MAX;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
 pub struct Estimate {
     instruction: Cache,
     data: Cache,
+    forwarded: u64,
     turn: usize,
     pub active: bool,
     data_phase: bool,
     pc: u32,
 }
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            instruction: Cache::new(I_SETS),
+            data: Cache::new(D_SETS),
+            forwarded: 0,
+            turn: 0,
+            active: false,
+            data_phase: false,
+            pc: 0,
+        }
+    }
+}
 struct Cache {
-    tags: Box<[[u32; 2]; SETS]>,
+    tags: Box<[[u32; 2]]>,
     accesses: u64,
     fills: [u64; 3],
     profile: Option<BTreeMap<u32, [u64; 3]>>,
 }
-impl Default for Cache {
-    fn default() -> Self {
+impl Cache {
+    fn new(sets: usize) -> Self {
         Self {
-            tags: Box::new([[EMPTY; 2]; SETS]),
+            tags: vec![[EMPTY; 2]; sets].into_boxed_slice(),
             accesses: 0,
             fills: [0; 3],
             profile: None,
         }
     }
-}
-impl Cache {
-    fn access(&mut self, addr: u32, bytes: usize, turn: &mut usize, pc: u32) {
+    fn access(&mut self, addr: u32, bytes: usize, turn: &mut usize, pc: u32, local: bool) {
         if addr & 0x8000_0000 != 0 || bytes == 0 {
             return;
         }
         let last = (u64::from(addr) + bytes as u64 - 1) >> 5;
         for line in u64::from(addr >> 5)..=last {
             self.accesses += 1;
-            let row = &mut self.tags[line as usize & (SETS - 1)];
+            let mask = self.tags.len() - 1;
+            let row = &mut self.tags[line as usize & mask];
             let tag = line as u32;
             if row.contains(&tag) {
                 continue;
@@ -48,6 +61,9 @@ impl Cache {
             let way = row.iter().position(|&n| n == EMPTY).unwrap_or(*turn);
             row[way] = tag;
             *turn ^= 1;
+            if local {
+                continue;
+            }
             let addr = line << 5;
             let region = if addr < 0x0200_0000 {
                 0
@@ -73,7 +89,12 @@ impl Estimate {
     pub fn fetch(&mut self, pc: u32) {
         self.pc = pc;
         if self.active {
-            self.instruction.access(pc, 4, &mut self.turn, pc);
+            let line = pc >> 5;
+            let local = self.data.tags[line as usize & (D_SETS - 1)].contains(&line);
+            if local && !self.instruction.tags[line as usize & (I_SETS - 1)].contains(&line) {
+                self.forwarded += 1;
+            }
+            self.instruction.access(pc, 4, &mut self.turn, pc, local);
         }
         self.data_phase = false;
     }
@@ -82,22 +103,31 @@ impl Estimate {
     }
     pub fn data(&mut self, addr: u32, bytes: usize) {
         if self.active && self.data_phase {
-            self.data.access(addr, bytes, &mut self.turn, self.pc);
+            self.data
+                .access(addr, bytes, &mut self.turn, self.pc, false);
         }
     }
-    pub fn fence_i(&mut self) {
-        if self.active {
-            self.instruction.tags.fill([EMPTY; 2]);
+    pub fn store(&mut self, addr: u32, bytes: usize) {
+        self.data(addr, bytes);
+        if !self.active || !self.data_phase || addr & 0x8000_0000 != 0 || bytes == 0 {
+            return;
+        }
+        for line in addr >> 5..=(addr + bytes as u32 - 1) >> 5 {
+            let row = &mut self.instruction.tags[line as usize & (I_SETS - 1)];
+            if row.contains(&line) {
+                *row = [EMPTY; 2];
+            }
         }
     }
     pub fn json(&self, retired: u64) -> String {
         let fills: u64 = self.instruction.fills.iter().chain(&self.data.fills).sum();
         format!(
-            "{{\"line_bytes\":32,\"bytes_per_side\":65536,\"ways\":2,\"instruction\":{},\"data\":{},\"line_fills\":{},\"estimated_clocks\":{:.2}}}",
+            "{{\"line_bytes\":32,\"instruction_bytes\":262144,\"data_bytes\":65536,\"ways\":2,\"instruction\":{},\"data\":{},\"line_fills\":{},\"forwarded\":{},\"estimated_clocks\":{:.2}}}",
             self.instruction.json(),
             self.data.json(),
             fills,
-            retired as f64 * 1.15 + fills as f64 * 45.0
+            self.forwarded,
+            retired as f64 * 1.15 + fills as f64 * 45.0 + self.forwarded as f64 * 15.0
         )
     }
     pub fn profile(&mut self) {
@@ -155,20 +185,30 @@ mod tests {
         e.data(0x0200_001f, 4); // Two heap lines.
         e.data(0x1000_0000, 4);
         assert_eq!(e.data.fills, [0, 2, 1]);
-        e.fence_i();
+        e.store(0, 4);
+        assert_eq!(e.instruction.tags[0], [EMPTY; 2]);
         e.fetch(0);
         e.operands();
         e.data(0x1000_0000, 4);
-        assert_eq!(e.instruction.fills, [2, 0, 0]);
-        assert_eq!(e.data.fills, [0, 2, 1]);
-        let mut c = Cache::default();
+        assert_eq!(e.instruction.fills, [1, 0, 0]);
+        assert_eq!(e.forwarded, 1);
+        assert_eq!(e.data.fills, [1, 2, 1]);
+        // Same D set as zero, distinct I set. The snoop and forwarding
+        // path must use the respective cache's own index.
+        e.fetch(0x8000);
+        e.operands();
+        e.store(0x8000, 4);
+        e.fetch(0x8000);
+        assert_eq!(e.forwarded, 2);
+        assert!(e.instruction.tags[0].contains(&0));
+        let mut c = Cache::new(D_SETS);
         let mut turn = 0;
-        c.access(0, 4, &mut turn, 0);
-        c.access(32768, 4, &mut turn, 0);
-        c.access(0, 4, &mut turn, 0);
-        c.access(65536, 4, &mut turn, 0);
+        c.access(0, 4, &mut turn, 0, false);
+        c.access(32768, 4, &mut turn, 0, false);
+        c.access(0, 4, &mut turn, 0, false);
+        c.access(65536, 4, &mut turn, 0, false);
         assert_eq!(c.fills[0], 3);
-        c.access(0, 4, &mut turn, 0);
+        c.access(0, 4, &mut turn, 0, false);
         assert_eq!(c.fills[0], 4);
     }
 }

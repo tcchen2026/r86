@@ -53,11 +53,9 @@ or remove physical-alias, SMC and device-coherence obligations. Firmware and
 generated RV code remain trusted native code; explicit guest opcodes do not
 sandbox arbitrary native loads/stores.
 
-The resulting default direction is a **single-bank RV32 core with explicit
-guest operations**. A service ABI must preserve resident guest registers and
-the committed boundary. Banking can be reconsidered as a measured context-save
-optimization; it is not part of view selection, guest mode or precise commit.
-The existing implementation and replacement requirements are distinguished below.
+The standalone interpreter fits one register bank. The [translator
+ABI](TRANSLATOR.md) uses a second bank to preserve resident guest state
+across services. Both banks see the same memory and guest context.
 
 ## Three address layers
 
@@ -96,11 +94,12 @@ These are a 512 MiB simulation layout, not a board DDR-capacity or bus-map claim
 | Native range (end exclusive) | Owner |
 |---|---|
 | `0x00001000 .. 0x00800000` | Firmware text/data/BSS |
-| `0x00800000` control area, `0x00900000 .. 0x00a00000` output | Simulation interface |
+| `0x00800000` control area, `0x00900000 .. 0x00a00000` output | Simulation interface, replay cursor and optional key records |
 | `0x02000000 .. 0x06000000` | Runtime heap, including generated native code and metadata |
 | Stack grows down from `0x08000000` | RV firmware stack |
 | `0x10000000 .. 0x18000000` | Exclusive 128 MiB guest RAM backing |
-| `0x18000000 .. 0x1c000000` | Optional guest-boundary trace, owned by firmware |
+| `0x18000000 .. 0x1c000000` | Guest trace, histogram or final scanout scratch |
+| `0x80000000 .. 0x80000010` | [PC sector port](../firmware/pc.rs) |
 
 For example, an x86 PTE mapping linear `0x00403000` to physical `0x00005000`
 produces native `0x10005000`. Guest physical zero refers to native `0x10000000`,
@@ -139,50 +138,13 @@ contract. Guest translation alone cannot provide it. For the current single
 trusted interpreter/JIT, do not add a second page-table walker merely to run
 firmware. Keep firmware native addresses stable while guest CR3/CPL change.
 
-## Guest-memory interface: separate operations, one RF bank
+## Guest memory
 
-The [different-views principle](#different-instructions-different-views) leads
-to dedicated guest `XLD/XSW` operations alongside native `LW/SW`. They now exist
-in the ISS and Chisel, with context publication, segment proofs and a same-bank
-software-service redirect. [GUEST_MEMORY.md](GUEST_MEMORY.md) records validation,
-resources and remaining integration. Their operands and effects are documented
-beside the ISS implementation, not defined independently here.
-
-The operation must be qualified for the **current guest context**: real/protected
-mode and paging are separate state, together with CPL/WP, relevant CR4 state,
-segments and A20/backing rules. Software guest state remains authoritative;
-hardware lookup state is a cached proof. A changed assumption must update the
-access context and invalidate old proofs before the next guest memory operation.
-The current interface invalidates TLB and segment proofs on changed published
-context. Software must publish changes to its authoritative x86 state before
-the next guest operation; hardware cannot observe arbitrary Rust field writes.
-XTLOOK remains a translation-only primitive and does not qualify segmentation.
-
-Initially accelerate qualified 32-bit protected-mode RAM. Other states, including
-complex segmentation and real/v8086-mode cases, can execute through software
-while preserving their exact behavior. A miss handler may fill and retry only
-after a valid cacheable-RAM proof. MMIO/unsupported cases execute once in software;
-guest faults preserve the old instruction boundary and are delivered as x86
-exceptions. Miss is not synonymous with #PF, nor does every miss permit a fill.
-Hardware rejection reasons describe a failed proof, not an x86 exception.
-Software must determine exact fault priority and side effects. A native bus
-error on an allegedly valid RAM hit is a backing/firmware error. Store-completion
-flag publication is implemented; multi-register/EIP/time commit remains software.
-
-The guest service does not swap RF banks. The [single interpreter](../experiments/INTERPRETER.md)
-uses ordinary Rust calls and a scoped translation table, with no second Frame
-or whole-instruction fallback. All guest GPRs/EFLAGS belong to its Cpu. The
-current integration publishes qualified flat-segment proofs for selected XLD
-reads. Its miss adapter returns within the original inline-asm boundary to the
-same Rust memory helper. Other reads use XTLOOK; all stores retain software write
-notifications. Page proofs follow the software cache lifetimes. Banking cannot
-establish address isolation, x86 mode or rollback.
-
-Existing B1 generated-code entry/exit still depends on banking; it has not been
-removed by the TLB probe. A replacement follows ISS-first validation, including
-both returned native registers and guest state. Do not retain an unused banking
-ABI solely for private backwards compatibility, or remove it before its callers
-have a tested replacement.
+[Guest memory](GUEST_MEMORY.md) describes segment proofs, read and write
+grants, software service and backing faults. A guest service enters the
+current register bank. The interpreter returns to its Rust helper.
+The translator explicitly leaves bank 1 for firmware work. Guest and
+native memory stay distinct through both paths.
 
 ## Lifetime and coherence
 

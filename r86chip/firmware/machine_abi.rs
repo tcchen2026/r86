@@ -8,6 +8,13 @@
 #![allow(dead_code)]
 pub const NATIVE_BYTES: usize = 512 * 1024 * 1024;
 pub const CONFIG: usize = 0x0080_0000;
+/// Optional cold replay at the return from a PC observation ECALL.
+/// Slot zero is the resume PC, followed by x1..x30. t6 is call-clobbered.
+pub const REPLAY: usize = CONFIG + 0x200;
+pub const REPLAY_STEPS: usize = REPLAY + 128;
+pub const REPLAY_END: usize = REPLAY_STEPS + 4;
+/// PC test input. Byte count, then records (step u64, size u32, set-2 bytes).
+pub const KEY_INPUT: usize = CONFIG + 0x1000;
 pub const OUTPUT: usize = 0x0090_0000;
 pub const OUTPUT_BYTES: usize = 1024 * 1024;
 pub const HEAP: usize = 0x0200_0000;
@@ -18,6 +25,7 @@ pub const MAGIC: u32 = 0x5238_364d;
 pub const WORKLOAD_FLAGS: usize = CONFIG + 28;
 pub const WORKLOAD_LUA: u32 = 1;
 pub const WORKLOAD_JIT: u32 = 2;
+pub const WORKLOAD_PC: u32 = 16;
 pub const WORKLOAD_BOUNDARIES: u32 = 4;
 pub const STATUS: usize = CONFIG + 0x40;
 pub const STEPS_LO: usize = CONFIG + 0x44;
@@ -68,4 +76,4 @@ pub fn boundary(step: u64, cpu: &r86::x86::Cpu) -> [u32; BOUNDARY_WORDS] {
 /// changes: the host runner already exports this buffer verbatim after EBREAK.
 pub const WORKLOAD_JIT_HISTOGRAM: u32 = 8;
 pub const JIT_HIST_MAGIC: u32 = 0x4a49_5432;
-pub const JIT_HIST_BYTES: usize = 4288; // 16-byte header + 533 u64 counters, padded to 64.
+pub const JIT_HIST_BYTES: usize = 4352; // 16-byte header + 536 u64 counters, padded to 64.

@@ -76,7 +76,7 @@ fn b1_contexts_preserve_runtime_and_use_ordinary_rv_semantics() {
     assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
     assert_eq!(
         &core.x[..8],
-        &[0, 0x200, 123, 128, 17, 0x20c, 0x4231000a, 0]
+        &[0, 0x200, 123, 128, 17, 0x20c, 0x4231000c, 0]
     );
     assert_eq!(core.bank_enters, 1);
 }
@@ -410,4 +410,48 @@ fn elf_loader_validates_before_mutating_memory() {
     for end in 0..elf.len() {
         assert!(rv32::load_elf(&elf[..end], &mut m).is_err());
     }
+}
+
+#[test]
+fn native_word_device_has_ordered_effects_only_at_aligned_data_accesses() {
+    let mut m = Memory::new(4096);
+    let mut sequence = 0;
+    m.device = Some(super::memory::WordPort {
+        transfer: Box::new(move |_, _| {
+            sequence += 1;
+            Ok(sequence)
+        }),
+        trace: Some(Vec::new()),
+    });
+    let mut c = Core::new(0x100);
+    c.x[1] = 0x8000_0000;
+    c.x[2] = 97;
+    put(
+        &mut m,
+        0x100,
+        &[
+            store(1, 2, 2, 0),
+            i(3, 0, 1, 2, 12),
+            i(3, 3, 1, 2, 12),
+            store(1, 2, 2, 1),
+            i(3, 4, 1, 0, 12),
+        ],
+    );
+    assert_eq!(c.run(&mut m, 12).unwrap().cause, Cause::StoreMisaligned);
+    assert_eq!((c.x[0], c.x[3], c.pc), (0, 3, 0x10c));
+    c.pc += 4;
+    assert_eq!(c.step(&mut m).unwrap().unwrap().cause, Cause::LoadAccess);
+    c.pc = c.x[1];
+    assert_eq!(
+        c.step(&mut m).unwrap().unwrap().cause,
+        Cause::InstructionAccess
+    );
+    assert_eq!(
+        m.device.unwrap().trace.unwrap(),
+        [
+            (97 << 32) | 0x8000_0001u64,
+            (2 << 32) | 0x8000_000c,
+            (3 << 32) | 0x8000_000c,
+        ]
+    );
 }

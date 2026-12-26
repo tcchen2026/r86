@@ -97,7 +97,7 @@ def main():
     args = parser.parse_args()
     OUT, rtl.OUT, rtl.SIMULATOR = args.out.resolve(), args.rtl_out.resolve(), args.simulator.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
-    executable = rtl.OUT / "b1/obj/Vcore_tb"
+    executable = rtl.OUT / "b1/obj/Vsystem_tb"
     rows = []
     for kind, words in (("load", 1), ("store", 1), ("rmw", 3), ("refill-stub", 7),
                         *((name, 1) for name in FETCH_CASES),
@@ -112,10 +112,7 @@ def main():
             rtl.compare_iss(path, expected, memory)
             log = rtl.run([executable, f"+IMAGE={path}", "+LATENCY=0", "+SEED=1"])
             path.with_suffix(".log").write_text(log)
-            actual = [(s[0], *[int(v, 16) for v in s.split()[1:]])
-                      for s in log.splitlines() if s.startswith(("R ", "D ", "S ", "T "))]
-            assert actual == expected, (kind, count)
-            cycles, retired, *_ = map(int, next(s for s in log.splitlines() if s.startswith("C ")).split()[1:])
+            cycles, retired, _ = rtl.check_trace(log, expected, memory, (kind, count))
             reads = (EA_CASES[kind][3] if kind in EA_CASES else
                      2 if kind == "refill-stub" or kind.endswith("two-words") else int(kind != "store"))
             assert sum(e[0] == "D" and e[2] == 0 for e in expected) == count * reads

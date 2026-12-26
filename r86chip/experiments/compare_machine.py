@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare a completed RV machine run with its independent host x86 reference.
+"""Compare the ISS firmware run with its independent host x86 reference.
 
 --prefix permits matched bounded endpoints, without treating them as a boot pass.
 Native wall time and implementation counters are deliberately not guest state.
+system_rtl.verify checks the same firmware on RTL against all of ISS RAM.
 """
 import argparse
 import json
@@ -20,21 +21,20 @@ def boundary(record):
                 x86_regs=words[6:14], cr0=words[14], cr3=words[15])
 
 
-def compare(directory, engine, reference=None, prefix=False):
+def compare(directory, reference=None, prefix=False):
     directory = Path(directory)
     reference = Path(reference) if reference else directory
-    actual = json.loads((directory / f"{engine}-run.json").read_text())
+    actual = json.loads((directory / "iss-run.json").read_text())
     expected = json.loads((reference / "host-run.json").read_text())
-    metadata = json.loads((directory / f"{engine}-inputs.json").read_text())
+    metadata = json.loads((directory / "iss-inputs.json").read_text())
     differences = {}
-    native_finished = (actual.get("trap") == 1 and actual.get("trap_cause") == 3
-                       if engine == "rtl" else "cause: Breakpoint" in actual.get("trap", ""))
+    native_finished = "cause: Breakpoint" in actual.get("trap", "")
     if not native_finished or actual.get("status") not in (3, 4):
         differences["native_stop"] = "comparison requires the firmware's terminal EBREAK, not a live observation"
     for field in FIELDS:
         if field not in actual or field not in expected or actual[field] != expected[field]:
             differences[field] = dict(expected=expected.get(field), actual=actual.get(field))
-    serial = (directory / f"{engine}-serial.log").read_bytes()
+    serial = (directory / "iss-serial.log").read_bytes()
     reference_serial = (reference / "host-serial.log").read_bytes()
     if not serial.startswith(PREFIX):
         differences["firmware_console_prefix"] = "missing"
@@ -47,7 +47,7 @@ def compare(directory, engine, reference=None, prefix=False):
                                          actual_bytes=len(serial))
     records = None
     if metadata.get("boundaries"):
-        trace = (directory / f"{engine}-boundaries.bin").read_bytes()
+        trace = (directory / "iss-boundaries.bin").read_bytes()
         oracle = (reference / "host-boundaries.bin").read_bytes()
         if len(trace) % 64 or len(oracle) % 64:
             raise ValueError("partial boundary record")
@@ -67,18 +67,17 @@ def compare(directory, engine, reference=None, prefix=False):
                   passed=not differences and (complete or prefix),
                   compared_fields=FIELDS, serial_bytes=len(serial), boundary_records=records,
                   differences=differences)
-    (directory / f"{engine}-comparison.json").write_text(json.dumps(result, indent=2) + "\n")
+    (directory / "iss-comparison.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--engine", choices=("iss", "rtl"), required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--prefix", action="store_true")
     args = parser.parse_args()
-    result = compare(args.directory, args.engine, args.reference, args.prefix)
+    result = compare(args.directory, args.reference, args.prefix)
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
 

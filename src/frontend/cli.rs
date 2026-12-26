@@ -69,7 +69,25 @@ const DEFAULT_VGA_BIOS: &str = "vgabios-stdvga.bin";
 const DEFAULT_WS_SLICE_STEPS: u64 = 250_000;
 const DEFAULT_SDL2_SLICE_STEPS: u64 = 250_000;
 const DEFAULT_SDL2_SCALE: u32 = 2;
+#[cfg(all(
+    feature = "r86chip",
+    feature = "mcu",
+    feature = "clock-rate",
+    not(target_os = "horizon")
+))]
+#[path = "../../r86chip/sim/pc.rs"]
+mod chip_pc;
+
 fn main() -> ExitCode {
+    #[cfg(all(
+        feature = "r86chip",
+        feature = "mcu",
+        feature = "clock-rate",
+        not(target_os = "horizon")
+    ))]
+    if env::args().nth(1).as_deref() == Some("r86chip") {
+        return exit_result(chip_pc::run(&env::args().skip(2).collect::<Vec<_>>()));
+    }
     exit_result(run(env::args().skip(1)))
 }
 

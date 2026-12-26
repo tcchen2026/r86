@@ -1,15 +1,27 @@
-//! Basic blocks for the resident bank-1 ABI: x8..x15 = EAX..EDI, x16 = next EIP.
+//! Basic blocks for the resident bank-1 ABI: x8..x15 = EAX..EDI, x16 = exit EIP,
+//! x17 = +1/-1 from DF, x18 = control flags, x19 = quiet POPFD mask.
+//! x1..x7 are scratch, dead at guest boundaries.
 //! No Cpu layout or frame pointer enters generated code. XTICK reserves a whole
 //! block; runtime uses the per-instruction native offsets to refund an unfinished
 //! suffix on a service/fallback. Unsupported instructions execute in the shared
 //! interpreter. The caller supplies an approved, single-page CS32 fetch window.
 use crate::x86::cpu::SegmentReg;
-use crate::x86::jit::decode::{self, Address, Alu, BranchCondition, Op, Register, Value};
+use crate::x86::jit::decode::{
+    self, Address, Alu, BranchCondition, ExchangeOp, Op, Register, StringOp, Value,
+};
 use alloc::vec::Vec;
 
 pub const MISS: u32 = 1;
 pub const SERVICE: u32 = 2;
 pub const INTERPRET: u32 = 3;
+pub const INVLPG: u32 = 4; // Six reasons, one per segment.
+pub const RDTSC: u32 = 10;
+pub const RETRY: u32 = 11; // A runtime guard declined the current instruction.
+pub const IN: u32 = 12;
+pub const OUT: u32 = 13;
+// Six MOVS source segments, then STOS. Each has byte, word and dword forms.
+pub const REP: u32 = 14;
+pub const REP_LAST: u32 = REP + 7 * 3 - 1;
 pub const TICK: u32 = 0xfff;
 pub const PC: u32 = 16;
 /// An unexecuted source-EIP word precedes XTICK for constant-time expiry.
@@ -21,7 +33,20 @@ const V: u32 = 4;
 const T: u32 = 5;
 const TARGET: u32 = 6;
 const RETURN: u32 = 7;
+const EAX: u32 = 8;
+const ECX: u32 = 9;
+const EDX: u32 = 10;
+const EBX: u32 = 11;
 const ESP: u32 = 12;
+const EBP: u32 = 13;
+const ESI: u32 = 14;
+const EDI: u32 = 15;
+const STEP: u32 = 17;
+const CONTROL: u32 = 18;
+const POP_MASK: u32 = 19;
+const IF: u32 = 1 << 9;
+const DF: u32 = 1 << 10;
+const RF: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
@@ -50,9 +75,10 @@ pub struct Block {
     pub end: End,
 }
 impl Block {
+    /// Resolve a native memory service to the x86 instruction it interrupted.
     pub fn site(&self, offset: u32) -> Site {
         let at = self.sites.partition_point(|site| site.offset <= offset);
-        self.sites[at.saturating_sub(1)]
+        self.sites[at - 1]
     }
 }
 
@@ -116,6 +142,13 @@ impl Asm {
     fn add(&mut self, dst: u32, lhs: u32, rhs: u32) {
         self.r(0x33, 0, 0, dst, lhs, rhs);
     }
+    fn indexed(&mut self, dst: u32, base: u32, index: u32, scale: u8) {
+        if scale == 0 {
+            self.add(dst, base, index);
+        } else {
+            self.r(0x33, u32::from(scale) * 2, 0x10, dst, index, base);
+        }
+    }
     fn add_imm(&mut self, dst: u32, lhs: u32, imm: u32) {
         if small(imm) {
             self.i(0x13, dst, lhs, 0, imm);
@@ -174,26 +207,29 @@ impl Asm {
         }
     }
     fn address(&mut self, address: Address) -> (u32, u32) {
-        if address.index.is_none() && small(address.displacement) {
-            return (
-                address.base.map_or(0, |r| u32::from(r) + 8),
-                address.displacement,
-            );
-        }
-        if let Some(base) = address.base {
-            self.add_imm(A, u32::from(base) + 8, address.displacement);
-        } else {
-            self.literal(A, address.displacement);
-        }
+        let mut base = address.base.map_or(0, |r| u32::from(r) + EAX);
         if let Some(index) = address.index {
-            let index = u32::from(index) + 8;
-            if address.scale == 0 {
-                self.add(A, A, index);
-            } else {
-                self.r(0x33, u32::from(address.scale) * 2, 0x10, A, index, A);
-            }
+            self.indexed(A, base, u32::from(index) + EAX, address.scale);
+            base = A;
         }
-        (A, 0)
+        let disp = address.displacement;
+        if address.bits == 16 {
+            // Wrap the complete offset before any segment checks or base add.
+            self.add_imm(A, base, disp);
+            self.extend(A, 16, false);
+            return (A, 0);
+        }
+        if small(disp) {
+            return (base, disp);
+        }
+        // Keep the signed low twelve bits in XLDD / XSWD.
+        let low = ((disp as i32) << 20 >> 20) as u32;
+        self.literal(T, disp.wrapping_sub(low));
+        if base == 0 {
+            return (T, low);
+        }
+        self.add(A, base, T);
+        (A, low)
     }
     fn offset(&mut self, address: Address) -> u32 {
         let (base, imm) = self.address(address);
@@ -323,6 +359,329 @@ impl Asm {
             rhs,
         );
     }
+    // LOCK already requires a memory operand in decode. This is the only
+    // executing CPU and devices never run inside an instruction. Only RAM
+    // with both grants can get past the write-intent load.
+    fn exchange(&mut self, kind: ExchangeOp, dst: Value, src: Register) {
+        let (old, high) = match dst {
+            Value::Register(other) => (guest(other), other.shift != 0),
+            Value::Memory { address, bits } => {
+                self.load(address, bits, false, true, L);
+                (L, false)
+            }
+            _ => unreachable!(),
+        };
+        let bits = src.bits;
+        if kind == ExchangeOp::Compare {
+            self.r(
+                0x0b,
+                Self::lane(bits, false),
+                13 | (u32::from(high) << 4),
+                0,
+                EAX,
+                old,
+            );
+            let acc = Register {
+                index: 0,
+                shift: 0,
+                bits,
+            };
+            match dst {
+                Value::Register(other) => {
+                    let equal = self.words.len();
+                    self.words.push(0);
+                    self.write(acc, old, high);
+                    let end = self.words.len();
+                    self.words.push(0);
+                    self.branch(equal, 4);
+                    self.write(other, guest(src), src.shift != 0);
+                    self.words[end] = jump((self.words.len() - end) as i64 * 4).unwrap();
+                }
+                Value::Memory { address, .. } => {
+                    // A failed compare writes the original bytes too. Capture
+                    // the source and address before changing the accumulator.
+                    self.copy(V, old);
+                    let different = self.words.len();
+                    self.words.push(0);
+                    self.i(0x13, V, guest(src), 5, u32::from(src.shift));
+                    self.branch(different, 5);
+                    self.store(address, bits, V);
+                    self.write(acc, old, false);
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if kind == ExchangeOp::Add {
+            self.arithmetic(Alu::Add, old, bits, high, Value::Register(src), V, false);
+        } else {
+            self.copy(V, guest(src));
+        }
+        match dst {
+            Value::Register(other) => {
+                // XADD r,r retains the sum. Preserve the neighbouring lane
+                // when the operands are AL and AH in either order.
+                self.write(src, old, high);
+                self.write(
+                    other,
+                    V,
+                    if kind == ExchangeOp::Add {
+                        high
+                    } else {
+                        src.shift != 0
+                    },
+                );
+            }
+            Value::Memory { address, .. } => {
+                if kind == ExchangeOp::Swap && src.shift != 0 {
+                    self.i(0x13, V, V, 5, 8);
+                }
+                self.store(address, bits, V);
+                self.write(src, old, false);
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn compare_exchange8(&mut self, address: Address) {
+        let base = self.offset(address);
+        self.copy(A, base);
+        self.literal(T, u32::MAX - 7);
+        self.guard(7, T, A); // no offset wrap between the two segment checks
+        self.add_imm(T, A, 4);
+        let seg = address.segment as u32;
+        // Probe both halves before changing anything. Adjacent linear pages
+        // have distinct translation slots. A miss on the second half can
+        // refill it or hand the complete instruction to the interpreter.
+        self.r(0x5b, 2, seg | 8, L, A, 0);
+        self.r(0x5b, 2, seg | 8, R, T, 0);
+        self.r(0x33, 4, 0, V, L, EAX);
+        self.r(0x33, 4, 0, TARGET, R, EDX);
+        self.r(0x33, 6, 0, V, V, TARGET);
+        self.read_flags(TARGET);
+        self.i(0x13, TARGET, TARGET, 7, !64);
+        let different = self.words.len();
+        self.words.push(0);
+        self.r(0x5b, 6, seg, 0, A, EBX);
+        self.r(0x5b, 6, seg, 0, T, ECX);
+        self.i(0x13, TARGET, TARGET, 6, 64);
+        let end = self.words.len();
+        self.words.push(0);
+        self.fix_branch(different, 0x1063 | V << 15);
+        self.r(0x5b, 6, seg, 0, A, L);
+        self.r(0x5b, 6, seg, 0, T, R);
+        self.copy(EAX, L);
+        self.copy(EDX, R);
+        self.words[end] = jump((self.words.len() - end) as i64 * 4).unwrap();
+        self.flags(TARGET);
+    }
+    fn bit_test(&mut self, src: Value, index: Value, bits: u8, kind: u8) {
+        let value = match src {
+            Value::Register(reg) => guest(reg),
+            Value::Memory { address, .. } => {
+                self.load(address, bits, false, kind != 0, L);
+                L
+            }
+            _ => unreachable!(),
+        };
+        // Register-indexed memory bit strings need signed address adjustment
+        // and are left to the interpreter. Register bits wrap in the operand.
+        match index {
+            Value::Immediate(n) => {
+                let bit = n & u32::from(bits - 1);
+                self.i(0x13, R, value, 5, bit);
+                if kind != 0 {
+                    self.literal(V, 1 << bit);
+                }
+            }
+            Value::Register(reg) => {
+                let by = if bits == 32 {
+                    guest(reg)
+                } else {
+                    self.i(0x13, T, guest(reg), 7, 15);
+                    T
+                };
+                self.r(0x33, 5, 0, R, value, by);
+                if kind != 0 {
+                    self.literal(V, 1);
+                    self.r(0x33, 1, 0, V, V, by);
+                }
+            }
+            _ => unreachable!(),
+        }
+        if kind != 0 {
+            if kind == 2 {
+                self.i(0x13, V, V, 4, !0);
+            }
+            self.r(0x33, [0, 6, 7, 4][kind as usize], 0, V, value, V);
+            match src {
+                Value::Register(reg) => self.write(reg, V, false),
+                Value::Memory { address, .. } => self.store(address, bits, V),
+                _ => unreachable!(),
+            }
+        }
+        self.read_flags(T);
+        self.i(0x13, T, T, 7, !1);
+        self.i(0x13, R, R, 7, 1);
+        self.r(0x33, 6, 0, T, T, R);
+        self.flags(T);
+    }
+    fn read_flags(&mut self, dst: u32) {
+        self.i(0x0b, dst, 0, 5, 0);
+    }
+    fn flags(&mut self, src: u32) {
+        self.i(0x0b, 0, src, 4, 0);
+    }
+    fn multiply(&mut self, dst: Option<Register>, lhs: Value, rhs: Value, signed: bool) {
+        let (left, _) = self.raw(lhs, L);
+        let (right, _) = self.raw(rhs, R);
+        let result = dst.map_or(EAX, guest);
+        self.r(0x33, if signed { 1 } else { 3 }, 1, V, left, right);
+        self.r(0x33, 0, 1, result, left, right);
+        if dst.is_none() {
+            self.copy(EDX, V);
+        }
+        if signed {
+            self.i(0x13, T, result, 5, 0x41f);
+            self.r(0x33, 4, 0, V, V, T);
+        }
+        self.r(0x33, 3, 0, V, 0, V); // high != sign extension of low
+        self.read_flags(T);
+        self.i(0x13, T, T, 7, 0xd4); // retain PF, AF, ZF and SF
+        self.r(0x33, 6, 0, T, T, V);
+        self.i(0x13, V, V, 1, 11);
+        self.r(0x33, 6, 0, T, T, V);
+        self.flags(T);
+    }
+    fn divide(&mut self, src: Value, signed: bool) {
+        let (divisor, _) = self.raw(src, R);
+        self.guard(1, divisor, 0); // #DE is delivered by the interpreter
+        if signed {
+            self.i(0x13, T, EAX, 5, 0x41f);
+            self.guard(0, EDX, T);
+            // MIN / -1 overflows. Reject the pair before writing either GPR.
+            self.literal(T, 1 << 31);
+            self.r(0x33, 4, 0, T, EAX, T);
+            self.add_imm(L, divisor, 1);
+            self.r(0x33, 6, 0, T, T, L);
+            self.guard(1, T, 0);
+        } else {
+            self.guard(0, EDX, 0);
+        }
+        let unsigned = u32::from(!signed);
+        self.r(0x33, 4 | unsigned, 1, V, EAX, divisor);
+        self.r(0x33, 6 | unsigned, 1, EDX, EAX, divisor);
+        self.copy(EAX, V);
+    }
+    // Zero count touches neither segment. For any nonempty range the
+    // firmware tries one all-or-nothing cached operation. Only a success
+    // returns here to update the indices and count.
+    fn repeat(&mut self, store: bool, bits: u8, segment: SegmentReg) {
+        let skip = self.words.len();
+        self.words.push(0);
+        let scale = (bits / 8).trailing_zeros() as u8;
+        self.copy(PC, ECX);
+        self.leave(REP + 3 * if store { 6 } else { segment as u32 } + u32::from(scale));
+        if !store {
+            self.indexed(ESI, ESI, ECX, scale);
+        }
+        self.indexed(EDI, EDI, ECX, scale);
+        self.copy(ECX, 0);
+        self.fix_branch(skip, 0x63 | ECX << 15);
+    }
+    fn string(&mut self, kind: Option<StringOp>, bits: u8, segment: SegmentReg) {
+        let src = Address {
+            segment,
+            base: Some(6),
+            ..Address::stack()
+        };
+        let dst = Address {
+            segment: SegmentReg::Es,
+            base: Some(7),
+            ..Address::stack()
+        };
+        // The first load is ordinary RAM. Neither pointer changes until the
+        // last access succeeds, including a destination miss after a MOVS load.
+        if matches!(kind, None | Some(StringOp::Load | StringOp::Compare)) {
+            self.load(src, bits, false, false, L);
+        }
+        match kind {
+            None => self.store(dst, bits, L),
+            Some(StringOp::Store) => self.store(dst, bits, EAX),
+            Some(StringOp::Load) => self.write(
+                Register {
+                    index: 0,
+                    shift: 0,
+                    bits,
+                },
+                L,
+                false,
+            ),
+            Some(StringOp::Compare | StringOp::Scan) => {
+                let lhs = if kind == Some(StringOp::Compare) {
+                    L
+                } else {
+                    EAX
+                };
+                self.arithmetic(
+                    Alu::Cmp,
+                    lhs,
+                    bits,
+                    false,
+                    Value::Memory { address: dst, bits },
+                    0,
+                    false,
+                );
+            }
+        }
+        let scale = (bits / 8).trailing_zeros() as u8;
+        if matches!(kind, None | Some(StringOp::Load | StringOp::Compare)) {
+            self.indexed(ESI, ESI, STEP, scale);
+        }
+        if kind != Some(StringOp::Load) {
+            self.indexed(EDI, EDI, STEP, scale);
+        }
+    }
+    /// Failure returns before changing guest state. The site's suffix
+    /// includes this instruction, even for a guard in the middle of a block.
+    fn guard(&mut self, condition: u32, left: u32, right: u32) {
+        let at = self.words.len();
+        self.words.push(0);
+        self.leave(RETRY);
+        self.fix_branch(at, 0x63 | condition << 12 | left << 15 | right << 20);
+    }
+    fn near_target(&mut self, target: u32, cs_limit: u32) {
+        if cs_limit != u32::MAX {
+            self.literal(T, cs_limit);
+            self.guard(7, T, target); // BGEU before changing ESP or the return stack
+        }
+    }
+    fn push_flags(&mut self, bits: u8) {
+        self.i(0x0b, V, CONTROL, 5, 0);
+        if bits == 32 {
+            self.literal(T, !RF); // VM is clear on entry.
+            self.r(0x33, 7, 0, V, V, T);
+        }
+        let size = u32::from(bits / 8);
+        self.s(0x77, 4 + size.trailing_zeros(), ESP, V, size.wrapping_neg());
+    }
+    fn pop_flags(&mut self) {
+        self.guard(1, POP_MASK, 0);
+        self.load(Address::stack(), 32, false, false, V);
+        self.r(0x33, 4, 0, R, V, CONTROL);
+        // TF and alignment-check changes need an interpreter boundary.
+        self.literal(T, (1 << 8) | (1 << 18));
+        self.r(0x33, 7, 0, T, R, T);
+        self.guard(0, T, 0);
+        self.r(0x33, 7, 0, R, R, POP_MASK);
+        self.r(0x33, 4, 0, CONTROL, R, CONTROL);
+        self.literal(T, !RF);
+        self.r(0x33, 7, 0, CONTROL, CONTROL, T);
+        self.flags(CONTROL);
+        self.i(0x13, STEP, CONTROL, 1, 21);
+        self.i(0x13, STEP, STEP, 5, 0x41f);
+        self.i(0x13, STEP, STEP, 6, 1);
+        self.add_imm(ESP, ESP, 4);
+    }
     fn leave(&mut self, reason: u32) {
         self.i(0x7b, 0, 0, 5, reason);
         if reason == MISS {
@@ -355,10 +714,12 @@ impl Asm {
         }
     }
     fn branch(&mut self, at: usize, condition: u8) {
+        self.fix_branch(at, 0x307b | u32::from(condition) << 15);
+    }
+    fn fix_branch(&mut self, at: usize, word: u32) {
         let off = (self.words.len() - at) as u32 * 4;
         assert!(off < 4096);
-        self.words[at] = 0x307b
-            | u32::from(condition) << 15
+        self.words[at] = word
             | ((off >> 12) & 1) << 31
             | ((off >> 11) & 1) << 7
             | ((off >> 5) & 63) << 25
@@ -369,6 +730,10 @@ impl Asm {
 fn supported(op: Op) -> bool {
     match op {
         Op::Nop
+        | Op::ClearInterrupt
+        | Op::SetInterrupt
+        | Op::PushFlags { .. }
+        | Op::PopFlags { bits: 32 }
         | Op::Mov { .. }
         | Op::Store { .. }
         | Op::Alu { .. }
@@ -377,25 +742,59 @@ fn supported(op: Op) -> bool {
         | Op::MemoryAlu { .. }
         | Op::Lea { .. }
         | Op::Extend { .. }
+        | Op::Leave { bits: 32 }
+        | Op::SignExtendPair { .. }
+        | Op::Carry { .. }
+        | Op::Direction { .. }
+        | Op::Movs { .. }
+        | Op::String {
+            kind: StringOp::Store,
+            ..
+        }
+        | Op::String { repeat: None, .. }
+        | Op::ConditionalMove { .. }
+        | Op::Exchange { .. }
+        | Op::CompareExchange8 { .. }
+        | Op::BitTest {
+            src: Value::Register(_),
+            ..
+        }
+        | Op::BitTest {
+            index: Value::Immediate(_),
+            ..
+        }
+        | Op::Loop {
+            counter_bits: 32, ..
+        }
+        | Op::Multiply { bits: 32, .. }
+        | Op::Divide { bits: 32, .. }
+        | Op::Imul {
+            dst: Register { bits: 32, .. },
+            ..
+        }
         | Op::Not { .. }
         | Op::Negate { .. }
         | Op::SetCondition { .. } => true,
         Op::Shift {
-            dst: Value::Register(Register { bits: 32, .. }),
+            dst: Value::Register(_),
             kind: 0..=4,
             ..
-        } => true,
-        Op::Push { bits: 32, .. }
-        | Op::Pop {
-            dst: Register { bits: 32, .. },
         }
+        | Op::Shift {
+            dst: Value::Memory { .. },
+            kind: 0..=2,
+            count: Value::Immediate(_),
+        } => true,
+        Op::Push { .. }
+        | Op::Pop { .. }
         | Op::Call { bits: 32, .. }
         | Op::Return { bits: 32, .. } => true,
         Op::IndirectJump {
             src: Value::Register(Register { bits: 32, .. }) | Value::Memory { bits: 32, .. },
         } => true,
         Op::Branch {
-            condition: None | Some(BranchCondition::Flags(_)),
+            condition:
+                None | Some(BranchCondition::Flags(_) | BranchCondition::EcxZero { bits: 32 }),
             ..
         } => true,
         _ => false,
@@ -417,37 +816,226 @@ pub fn jump(offset: i64) -> Option<u32> {
     )
 }
 
-pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block> {
+pub fn block(bytes: &[u8], eip: u32, cs_base: u32, cs_limit: u32, limit: usize) -> Option<Block> {
+    lower(bytes, eip, cs_base, cs_limit, limit, bytes.len())
+}
+
+/// Decode one instruction spanning a page from two approved fetch windows.
+/// Only the prefix is watched. Recheck every continuation byte through the
+/// live CS fetch view before making any guest change, even after a direct link.
+pub fn split_block(
+    prefix: &[u8],
+    next: &[u8],
+    eip: u32,
+    cs_base: u32,
+    cs_limit: u32,
+) -> Option<Block> {
+    let second = eip.checked_add(prefix.len() as u32)?;
+    if prefix.is_empty() || prefix.len() >= 15 || cs_base.wrapping_add(second) & 4095 != 0 {
+        return None;
+    }
+    let mut bytes = [0; 15];
+    bytes[..prefix.len()].copy_from_slice(prefix);
+    let n = next.len().min(15 - prefix.len());
+    bytes[prefix.len()..prefix.len() + n].copy_from_slice(&next[..n]);
+    lower(
+        &bytes[..prefix.len() + n],
+        eip,
+        cs_base,
+        cs_limit,
+        1,
+        prefix.len(),
+    )
+}
+
+fn lower(
+    bytes: &[u8],
+    eip: u32,
+    cs_base: u32,
+    cs_limit: u32,
+    limit: usize,
+    watched: usize,
+) -> Option<Block> {
+    let last = cs_limit.checked_sub(eip)?;
+    let bytes = &bytes[..bytes.len().min(last.saturating_add(1) as usize)];
+    let split = bytes.len() > watched;
     let limit = limit.min(4095);
-    let decoded = decode::block(bytes, eip, limit);
+    let decoded = decode::block_chip(bytes, eip, limit);
     let mut a = Asm {
         words: alloc::vec![eip, 0],
         links: Vec::new(),
         source: eip,
         source_page: cs_base.wrapping_add(eip) & !4095,
     };
-    let mut sites = alloc::vec![Site {
-        offset: ENTRY_OFFSET,
-        eip,
-        index: 0
-    }];
+    let mut sites = Vec::new();
     let mut instructions = 0;
     let mut end_eip = eip;
     let mut end = End::Window;
     let mut terminal = false;
     let mut return_stub = None;
     for instruction in decoded.instructions {
-        if !supported(instruction.op) {
+        let outside = match instruction.op {
+            Op::Call {
+                target: Value::Immediate(target),
+                ..
+            }
+            | Op::Branch { target, .. }
+            | Op::Loop { target, .. } => target > cs_limit,
+            _ => false,
+        };
+        if outside || !supported(instruction.op) {
             end = End::Unsupported(opcode(&bytes[instruction.eip.wrapping_sub(eip) as usize..]));
             break;
         }
-        sites.push(Site {
-            offset: a.words.len() as u32 * 4,
-            eip: instruction.eip,
-            index: instructions,
-        });
+        if split
+            || instruction.op.accesses_memory()
+            || matches!(
+                instruction.op,
+                Op::ClearInterrupt | Op::SetInterrupt | Op::Divide { .. }
+            )
+            || (cs_limit != u32::MAX && matches!(instruction.op, Op::IndirectJump { .. }))
+        {
+            sites.push(Site {
+                offset: a.words.len() as u32 * 4,
+                eip: instruction.eip,
+                index: instructions,
+            });
+        }
+        if split {
+            let len = instruction.next_eip.wrapping_sub(eip) as usize;
+            let mut at = watched;
+            if len <= at {
+                return None;
+            }
+            while at < len {
+                let width = (len - at).min(4).ilog2();
+                let n = 1 << width;
+                let mut expected = [0; 4];
+                expected[..n].copy_from_slice(&bytes[at..at + n]);
+                a.literal(L, eip + at as u32);
+                a.r(0x5b, width, 0x31, R, L, 0); // XLD.U through CS
+                a.literal(T, u32::from_le_bytes(expected));
+                a.guard(0, R, T);
+                at += n;
+            }
+        }
         match instruction.op {
             Op::Nop => (),
+            Op::Imul { dst, lhs, rhs } => a.multiply(Some(dst), lhs, rhs, true),
+            Op::Multiply { src, signed, .. } => {
+                let eax = Register {
+                    index: 0,
+                    bits: 32,
+                    shift: 0,
+                };
+                a.multiply(None, Value::Register(eax), src, signed);
+            }
+            Op::Divide { src, signed, .. } => a.divide(src, signed),
+            Op::Carry { value } => {
+                a.read_flags(V);
+                match value {
+                    Some(true) => a.i(0x13, V, V, 6, 1),
+                    Some(false) => a.i(0x13, V, V, 7, !1),
+                    None => a.i(0x13, V, V, 4, 1),
+                }
+                a.flags(V);
+            }
+            Op::Direction { backward } => {
+                a.literal(STEP, if backward { u32::MAX } else { 1 });
+                if backward {
+                    a.i(0x13, CONTROL, CONTROL, 6, DF);
+                } else {
+                    a.i(0x13, CONTROL, CONTROL, 7, !DF);
+                }
+            }
+            Op::PushFlags { bits } => a.push_flags(bits),
+            Op::PopFlags { .. } => a.pop_flags(),
+            Op::ClearInterrupt | Op::SetInterrupt => {
+                a.i(0x13, T, POP_MASK, 7, IF);
+                a.guard(1, T, 0);
+                if matches!(instruction.op, Op::SetInterrupt) {
+                    // The decoder ends the block here. Omit a quiet shadow
+                    // only if the next instruction fits before the deadline.
+                    a.i(0x6b, T, 0, 6, 0);
+                    a.guard(1, T, 0);
+                    a.i(0x13, CONTROL, CONTROL, 6, IF);
+                    a.exit(instruction.next_eip, MISS);
+                    terminal = true;
+                } else {
+                    a.i(0x13, CONTROL, CONTROL, 7, !IF);
+                }
+            }
+            Op::SignExtendPair { bits: 32 } => a.i(0x13, EDX, EAX, 5, 0x41f),
+            Op::SignExtendPair { bits } => {
+                a.i(0x13, V, EAX, 1, 16);
+                a.i(0x13, V, V, 5, 0x41f);
+                a.write(
+                    Register {
+                        index: 2,
+                        shift: 0,
+                        bits,
+                    },
+                    V,
+                    false,
+                );
+            }
+            Op::Movs {
+                repeat: true,
+                bits,
+                segment,
+            }
+            | Op::String {
+                kind: StringOp::Store,
+                repeat: Some(_),
+                bits,
+                segment,
+            } => {
+                let store = matches!(instruction.op, Op::String { .. });
+                a.repeat(store, bits, segment);
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
+            }
+            Op::Movs {
+                repeat: false,
+                bits,
+                segment,
+            } => {
+                a.string(None, bits, segment);
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
+            }
+            Op::String {
+                kind,
+                bits,
+                segment,
+                ..
+            } => a.string(Some(kind), bits, segment),
+            Op::ConditionalMove {
+                dst,
+                src,
+                condition,
+            } => {
+                // CMOV reads a memory source even when the condition is false.
+                let (src, _) = a.raw(src, V);
+                let skip = a.words.len();
+                a.words.push(0);
+                a.write(dst, src, false);
+                a.branch(skip, condition ^ 1);
+            }
+            Op::Exchange { kind, dst, src } => a.exchange(kind, dst, src),
+            Op::CompareExchange8 { address } => a.compare_exchange8(address),
+            Op::BitTest {
+                src,
+                index,
+                bits,
+                kind,
+            } => a.bit_test(src, index, bits, kind),
+            Op::Mov {
+                dst,
+                src: Value::Immediate(value),
+            } if dst.bits == 32 => {
+                a.literal(guest(dst), value);
+            }
             Op::Mov {
                 dst,
                 src: Value::Memory { address, bits },
@@ -560,10 +1148,32 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
                 count,
             } => {
                 let kind = [0, 1, 2, 4, 3][kind as usize]; // decoder ROR/ROL order
-                match count {
-                    Value::Immediate(n) => a.r(0x3b, kind, 1, guest(dst), guest(dst), n & 31),
-                    Value::Register(reg) => a.r(0x3b, kind, 0, guest(dst), guest(dst), guest(reg)),
+                let lane = Asm::lane(dst.bits, dst.shift != 0) << 1;
+                let (control, src) = match count {
+                    Value::Immediate(n) => (lane | 1, n & 31),
+                    Value::Register(reg) => (lane, guest(reg)),
                     _ => unreachable!(),
+                };
+                a.r(0x3b, kind, control, guest(dst), guest(dst), src);
+            }
+            Op::Shift {
+                dst: Value::Memory { address, bits },
+                kind,
+                count: Value::Immediate(count),
+            } => {
+                // Even a zero count must read. Require a write grant only
+                // when the instruction will actually perform the store.
+                a.load(address, bits, false, count != 0, L);
+                if count != 0 {
+                    a.r(
+                        0x3b,
+                        u32::from(kind),
+                        Asm::lane(bits, false) * 2 + 1,
+                        V,
+                        L,
+                        count,
+                    );
+                    a.store(address, bits, V);
                 }
             }
             Op::SetCondition {
@@ -580,19 +1190,40 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
                 a.i(0x0b, V, u32::from(condition), 7, 0);
                 a.store(address, bits, V);
             }
-            Op::Push { src, .. } => {
+            Op::Push { src, bits } => {
                 let (source, _) = a.raw(src, V);
-                a.s(0x77, 6, ESP, source, (-4i32) as u32);
+                let size = u32::from(bits / 8);
+                a.s(
+                    0x77,
+                    4 + size.trailing_zeros(),
+                    ESP,
+                    source,
+                    size.wrapping_neg(),
+                );
             }
             Op::Pop { dst } => {
-                a.load(Address::stack(), 32, false, false, guest(dst));
-                if dst.index != 4 {
-                    a.add_imm(ESP, ESP, 4);
+                let result = if dst.bits == 32 { guest(dst) } else { V };
+                a.load(Address::stack(), dst.bits, false, false, result);
+                if dst.index != 4 || dst.bits != 32 {
+                    a.add_imm(ESP, ESP, u32::from(dst.bits / 8));
                 }
+                if dst.bits != 32 {
+                    a.write(dst, result, false);
+                }
+            }
+            Op::Leave { .. } => {
+                let stack = Address {
+                    base: Some(5),
+                    ..Address::stack()
+                };
+                a.load(stack, 32, false, false, V);
+                a.add_imm(ESP, EBP, 4);
+                a.copy(EBP, V);
             }
             Op::Call { target, .. } => {
                 if !matches!(target, Value::Immediate(_)) {
                     a.value(target, TARGET); // capture even CALL ESP before the push
+                    a.near_target(TARGET, cs_limit);
                 }
                 a.literal(RETURN, instruction.next_eip);
                 let push = a.words.len();
@@ -609,6 +1240,7 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
             }
             Op::Return { pop, .. } => {
                 a.load(Address::stack(), 32, false, false, PC);
+                a.near_target(PC, cs_limit);
                 a.add_imm(ESP, ESP, 4 + u32::from(pop));
                 a.i(0x6b, 0, PC, 0, 1);
                 a.leave(MISS);
@@ -616,8 +1248,37 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
             }
             Op::IndirectJump { src } => {
                 a.value(src, PC);
+                a.near_target(PC, cs_limit);
                 a.i(0x6b, 0, PC, 0, 0);
                 a.leave(MISS);
+                terminal = true;
+            }
+            Op::Loop { target, zero, .. } => {
+                a.add_imm(ECX, ECX, u32::MAX);
+                let empty = a.words.len();
+                a.words.push(0);
+                let skip = zero.map(|_| {
+                    let at = a.words.len();
+                    a.words.push(0);
+                    at
+                });
+                a.exit(target, MISS);
+                a.fix_branch(empty, 0x63 | ECX << 15);
+                if let (Some(skip), Some(zero)) = (skip, zero) {
+                    a.branch(skip, if zero { 5 } else { 4 });
+                }
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
+            }
+            Op::Branch {
+                condition: Some(BranchCondition::EcxZero { .. }),
+                target,
+            } => {
+                let at = a.words.len();
+                a.words.push(0);
+                a.exit(instruction.next_eip, MISS);
+                a.fix_branch(at, 0x63 | ECX << 15);
+                a.exit(target, MISS);
                 terminal = true;
             }
             Op::Branch { condition, target } => {
@@ -639,6 +1300,76 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
             break;
         }
     }
+    if !terminal && !split && (instructions as usize) < limit {
+        let rest = &bytes[end_eip.wrapping_sub(eip) as usize..];
+        // The branch opcode ends its page. Fetch the displacement from
+        // the next executable page on *every* execution, even if untaken.
+        // Only the opcode bytes become code dependencies. This needs no
+        // second-page content watch and never reads ahead during translation.
+        let split = match rest {
+            [cc @ 0x70..=0x7f] => Some((cc & 15, 0)),
+            [0x0f, cc @ 0x80..=0x8f] => Some((cc & 15, 2)),
+            _ => None,
+        };
+        let displacement = end_eip.wrapping_add(rest.len() as u32);
+        if let Some((cc, width)) = split
+            && cs_limit == u32::MAX
+            && cs_base.wrapping_add(displacement) & 4095 == 0
+            && displacement.checked_add(1 << width).is_some()
+        {
+            sites.push(Site {
+                offset: a.words.len() as u32 * 4,
+                eip: end_eip,
+                index: instructions,
+            });
+            a.literal(L, displacement);
+            a.r(0x5b, width, 0x31, R, L, 0); // XLD.U through CS, fetch intent
+            if width == 0 {
+                a.extend(R, 8, true);
+            }
+            a.add_imm(PC, L, 1 << width);
+            let skip = a.words.len();
+            a.words.push(0);
+            a.add(PC, PC, R);
+            a.branch(skip, cc ^ 1);
+            a.i(0x6b, 0, PC, 0, 0);
+            a.leave(MISS);
+            end_eip = displacement;
+            instructions += 1;
+            end = End::Branch;
+            terminal = true;
+        } else if let Some((operation, len)) = decode::chip_service(rest) {
+            // The exit PC points at the fault and resume EIPs. Successful
+            // software operations continue with the following jump stub.
+            match operation {
+                decode::ChipService::Invlpg(address) => {
+                    let offset = a.offset(address);
+                    a.copy(PC, offset);
+                    a.leave(INVLPG + address.segment as u32);
+                }
+                decode::ChipService::Rdtsc => a.leave(RDTSC),
+                decode::ChipService::In(port) => {
+                    if let Some(port) = port {
+                        a.literal(PC, u32::from(port));
+                    } else {
+                        a.copy(PC, EDX);
+                    }
+                    a.leave(IN);
+                }
+                decode::ChipService::Out(port) => {
+                    a.literal(PC, u32::from(port));
+                    a.leave(OUT);
+                }
+            }
+            a.words.push(end_eip);
+            end_eip = end_eip.wrapping_add(len as u32);
+            a.words.push(end_eip);
+            a.exit(end_eip, MISS);
+            instructions += 1;
+            end = End::Branch;
+            terminal = true;
+        }
+    }
     if instructions == 0 {
         return None;
     }
@@ -647,13 +1378,16 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
         if instructions as usize == limit {
             end = End::Limit;
         } else if source_bytes < bytes.len() {
-            end = End::Unsupported(opcode(&bytes[source_bytes..]));
+            // Give a possible split instruction its own lookup. An ordinary
+            // unsupported opcode still hands off at its exact guest PC.
+            end = if bytes.len() - source_bytes < 15
+                && cs_base.wrapping_add(eip).wrapping_add(bytes.len() as u32) & 4095 == 0
+            {
+                End::Window
+            } else {
+                End::Unsupported(opcode(&bytes[source_bytes..]))
+            };
         }
-        sites.push(Site {
-            offset: a.words.len() as u32 * 4,
-            eip: end_eip,
-            index: instructions,
-        });
         a.exit(
             end_eip,
             if matches!(end, End::Unsupported(_)) {
@@ -678,7 +1412,7 @@ pub fn block(bytes: &[u8], eip: u32, cs_base: u32, limit: usize) -> Option<Block
     Some(Block {
         words: a.words,
         instructions,
-        source_bytes,
+        source_bytes: source_bytes.min(watched),
         sites,
         links: a.links,
         end,

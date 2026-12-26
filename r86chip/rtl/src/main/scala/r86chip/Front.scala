@@ -69,27 +69,36 @@ class Front extends Module {
   val npc = RegInit("h1000".U(32.W))
   val rewind = RegInit(false.B)
   val rewindPC = Reg(UInt(32.W))
-  val slots = Reg(Vec(4, new FrontWord))
+  val slots = Module(new LutRam(2, (new FrontWord).getWidth))
   val first = RegInit(0.U(2.W))
   val count = RegInit(0.U(3.W))
   val table = new EpochTable(clock, 10, 54)
 
   // Decode-time prediction on the head word.
-  val head = slots(first)
+  slots.io.clk := clock
+  slots.io.read_addr := first
+  val head = slots.io.read_data.asTypeOf(new FrontWord)
   val headValid = count =/= 0.U
+  // A stalled head may redirect fetch once. Retain that exact target
+  // until decode accepts it, leaving the queue with one arrival port.
+  val redirected = RegInit(false.B)
+  val heldTarget = Reg(UInt(30.W))
   val word = head.word
   val jal = word(6, 0) === "h6f".U
   val ret = word(6, 0) === "h6b".U && word(14, 7) === 0.U && word(31, 20) === 1.U
   val direct = head.pc +
     Cat(Fill(11, word(31)), word(31), word(19, 12), word(20), word(30, 21), 0.U(1.W))
   val predictTarget = Mux(ret, Cat(io.ras_native, 0.U(2.W)), direct)
-  val predict = headValid && !head.error && !head.predicted && !io.flush && !io.stopped &&
+  val predict = headValid && !head.error && !head.predicted && !redirected && !io.flush && !io.stopped &&
     head.pc(1, 0) === 0.U && Mux(ret, io.ras_valid, jal && direct(1, 0) === 0.U)
 
   // F1: the word for `pc`, and the table's row for it.
   val good = f1Valid && !io.flush && !rewind && !predict
   val row = table.payload
-  val rowHit = table.live && !table.sweeping && row(53, 34) === pc(31, 12)
+  // Ignore reads that coincide with training or the last reset write.
+  // A block RAM has no portable same-address collision value.
+  val collision = RegNext(table.sweeping || (table.write && table.readIndex === table.writeIndex), true.B)
+  val rowHit = !collision && table.live && !table.sweeping && row(53, 34) === pc(31, 12)
   val rowTarget = row(33, 4)
   val known = good && rowHit && (row(3, 2) =/= Front.conditional.U || row(1))
   val arrive = good && (io.i_hit || io.i_error)
@@ -118,29 +127,37 @@ class Front extends Module {
   // The buffer. A decode-time prediction keeps only the head.
   val last = first + count(1, 0)
   val take = io.take && headValid
+  val incoming = Wire(new FrontWord)
+  incoming.pc := pc
+  // Failed fetches have no instruction bytes. An uninitialized cache way
+  // must not decode into an operand wait, a device request or a redirect.
+  incoming.word := Mux(io.i_error, 0.U, io.i_word)
+  incoming.error := io.i_error
+  incoming.predicted := known
+  incoming.target := rowTarget
+  incoming.hit := rowHit
+  incoming.counter := row(1, 0)
+  slots.io.write_enable := arrive
+  slots.io.write_addr := last
+  slots.io.write_data := incoming.asUInt
   io.valid := headValid && !io.flush
   io.head := head
-  when(predict) {
+  when(predict || redirected) {
     io.head.predicted := true.B
-    io.head.target := predictTarget(31, 2)
+    io.head.target := Mux(redirected, heldTarget, predictTarget(31, 2))
+  }
+  when(io.flush || take) {
+    redirected := false.B
+  }.elsewhen(predict) {
+    redirected := true.B
+    heldTarget := predictTarget(31, 2)
   }
   when(io.flush) {
     count := 0.U
   }.elsewhen(predict) {
-    slots(first).predicted := true.B
-    slots(first).target := predictTarget(31, 2)
     count := Mux(take, 0.U, 1.U)
     when(take) { first := first + 1.U }
   }.otherwise {
-    when(arrive) {
-      slots(last).pc := pc
-      slots(last).word := io.i_word
-      slots(last).error := io.i_error
-      slots(last).predicted := known
-      slots(last).target := rowTarget
-      slots(last).hit := rowHit
-      slots(last).counter := row(1, 0)
-    }
     count := count + arrive.asUInt - take.asUInt
     when(take) { first := first + 1.U }
   }

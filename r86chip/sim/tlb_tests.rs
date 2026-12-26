@@ -73,6 +73,23 @@ fn guest_tlb_attribution_distinguishes_rights_churn_collisions_and_revocation() 
 }
 
 #[test]
+fn flush_counts_both_full_tables() {
+    let mut c = Core::new(0x1000);
+    let mut m = Memory::new(0x20000);
+    c.tlb_stats = Some(Box::default());
+    region(&mut c, &mut m, 0x10000, 0x18000);
+    for page in 0..DATA_ROWS {
+        fill_view(&mut c, &mut m, (page as u32) << 12, 0x10003, false);
+    }
+    for page in 0..FETCH_ROWS {
+        fill_view(&mut c, &mut m, (page as u32) << 12, 0x11004, true);
+    }
+    execute(&mut c, &mut m, word(3, 0, 0, 0));
+    let stats = c.tlb_stats.as_ref().unwrap();
+    assert_eq!(stats.invalidation[1][DATA_ROWS + FETCH_ROWS], 1);
+}
+
+#[test]
 fn data_and_execute_proofs_have_independent_capacity_but_shared_invalidation() {
     let mut c = Core::new(0x1000);
     let mut m = Memory::new(0x20000);

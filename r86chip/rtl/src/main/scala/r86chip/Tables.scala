@@ -35,8 +35,9 @@ class LutRam(addr: Int, width: Int) extends ExtModule(Map(
 // swept row cannot match. Users must not read, write or flush while `sweeping`.
 class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int) {
   private val ram = Module(new BlockRam(indexBits, 8 + payloadBits))
-  private val epoch = RegInit(1.U(8.W))
-  private val row = RegInit(0.U(indexBits.W))
+  // A smaller replica can use the same epoch and reset/wrap sweep.
+  val epoch = RegInit(1.U(8.W))
+  val row = RegInit(0.U(indexBits.W))
   val sweeping = RegInit(true.B)
   val readIndex = Wire(UInt(indexBits.W))
   val write = WireDefault(false.B)

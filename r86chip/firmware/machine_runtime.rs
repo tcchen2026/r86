@@ -14,8 +14,11 @@ use r86::{machine::Machine, x86::Cpu};
 #[cfg(feature = "r86chip")]
 #[path = "machine_heap.rs"]
 mod reusable_heap;
+#[cfg(all(feature = "mcu", feature = "r86chip"))]
+#[path = "pc_runtime.rs"]
+mod pc_runtime;
 
-global_asm!(include_str!("machine_entry.S"));
+global_asm!(include_str!("machine_entry.S"), replay = const REPLAY);
 
 // Single hart, no asynchronous allocator callers. One bounded VM lifetime;
 // buffers are allocated from RAM, not proposed on-chip hardware storage.
@@ -81,7 +84,7 @@ fn histogram(machine: &Machine) {
     }
     assert!(get(WORKLOAD_FLAGS) & WORKLOAD_BOUNDARIES != 0);
     put(BOUNDARIES, JIT_HIST_MAGIC);
-    put(BOUNDARIES + 4, 2);
+    put(BOUNDARIES + 4, 3);
     put(BOUNDARIES + 8, JIT_HIST_BYTES as u32);
     #[cfg(feature = "r86chip")]
     if let Some(stats) = machine.chip_jit_stats() {
@@ -93,6 +96,7 @@ fn histogram(machine: &Machine) {
             .chain(&stats.unsupported)
             .chain(&stats.unsupported_f7)
             .chain(&stats.unsupported_0f)
+            .chain([&stats.revalidations])
             .enumerate()
         {
             put64(BOUNDARIES + 16 + i * 8, *value);
@@ -131,6 +135,10 @@ extern "C" fn machine_main() -> ! {
     // Simulation loader owns this disjoint region until execution stops. It is
     // guest data; the RV firmware, heap, stack and output live outside it.
     let ram = unsafe { core::slice::from_raw_parts_mut(GUEST as *mut u8, GUEST_BYTES) };
+    #[cfg(all(feature = "mcu", feature = "r86chip"))]
+    if get(WORKLOAD_FLAGS) & WORKLOAD_PC != 0 {
+        pc_runtime::run(ram, limit);
+    }
     let mut machine = Machine::from_preloaded(cpu, ram);
     #[cfg(feature = "r86chip")]
     machine

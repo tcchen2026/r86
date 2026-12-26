@@ -100,7 +100,7 @@ pub mod frame;
 pub mod links;
 pub mod memory;
 pub mod soft;
-#[cfg(feature = "jit-rv32")]
+#[cfg(any(feature = "jit-rv32", feature = "r86chip"))]
 pub mod rv32;
 #[cfg(feature = "jit-t32")]
 pub mod t32;

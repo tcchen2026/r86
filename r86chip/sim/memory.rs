@@ -1,4 +1,4 @@
-//! Flat physical RAM for the native instruction interpreter.
+//! Flat physical RAM and an optional native word device for the ISS.
 //!
 //! The core validates instruction/data alignment and access bounds before
 //! performing native effects. This backing contains no x86 segment descriptors,
@@ -9,16 +9,36 @@
 use super::cache_estimate::Estimate;
 use std::cell::RefCell;
 
+/// Only an aligned native LW or SW in the device half can reach this port.
+/// A transaction records (address | store, value) as two little-endian words.
+pub struct WordPort {
+    pub transfer: Box<dyn FnMut(u32, Option<u32>) -> Result<u32, String>>,
+    pub trace: Option<Vec<u64>>,
+}
+
+impl WordPort {
+    pub fn access(&mut self, addr: u32, store: Option<u32>) -> Result<u32, String> {
+        let data = (self.transfer)(addr, store)?;
+        if let Some(log) = &mut self.trace {
+            let tag = addr | u32::from(store.is_some());
+            log.push(u64::from(tag) | u64::from(store.unwrap_or(data)) << 32);
+        }
+        Ok(data)
+    }
+}
+
 pub struct Memory {
     /// Zero-filled host backing for repeatable image loading. This describes
     /// simulation setup, not a requirement to reset all physical RAM in hardware.
     pub ram: Vec<u8>,
+    pub device: Option<WordPort>,
     pub cache_estimate: Option<RefCell<Estimate>>,
 }
 impl Memory {
     pub fn new(size: usize) -> Self {
         Self {
             ram: vec![0; size],
+            device: None,
             cache_estimate: None,
         }
     }
@@ -33,12 +53,6 @@ impl Memory {
             e.borrow_mut().operands();
         }
     }
-    pub fn observe_fence_i(&self) {
-        if let Some(e) = &self.cache_estimate {
-            e.borrow_mut().fence_i();
-        }
-    }
-
     /// Copy bytes for image loading or a validated native store. Reject an
     /// overflowing/out-of-RAM range before changing any byte. Native access
     /// faults are selected by Core before calling this host boundary.
@@ -53,7 +67,7 @@ impl Memory {
             .get_mut(start..end)
             .ok_or("write outside native RAM")?;
         if let Some(e) = &mut self.cache_estimate {
-            e.get_mut().data(addr, bytes.len());
+            e.get_mut().store(addr, bytes.len());
         }
         destination.copy_from_slice(bytes);
         Ok(())

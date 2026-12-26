@@ -746,6 +746,7 @@ impl Interpreter {
     #[cfg(any(
         a64_jit,
         rv32_jit,
+        chip_jit,
         all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
     ))]
     pub(crate) fn run_cold<B: Bus>(
@@ -782,7 +783,7 @@ impl Interpreter {
     /// Other JITs use their single-instruction specialization.
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
-        all(rv32_jit, feature = "machine"),
+        all(any(rv32_jit, chip_jit), feature = "machine"),
         all(feature = "jit", feature = "machine", target_arch = "arm"),
         a64_jit
     ))]
@@ -790,6 +791,7 @@ impl Interpreter {
         let shadowed = cpu.interrupt_shadow();
         const SHARED: bool = cfg!(any(
             rv32_jit,
+            chip_jit,
             all(target_arch = "arm", not(feature = "jit-t32"))
         ));
         let mut result = Self::run_counted_batch::<B, { !SHARED }, SHARED>(
@@ -4688,7 +4690,7 @@ fn is_valid_pat_mem_type(mem_type: u8) -> bool {
     mem_type == 7 || is_valid_mtrr_mem_type(mem_type)
 }
 
-fn timestamp_counter_privileged(cpu: &Cpu) -> bool {
+pub(crate) fn timestamp_counter_privileged(cpu: &Cpu) -> bool {
     (cpu.cr4 & CR4_TSD) != 0 && cpu.cpl() != 0
 }
 
@@ -11690,7 +11692,7 @@ fn after_translation_context_change<B: Bus>(
     bus.after_control_register_write(index, old, new);
 }
 
-fn after_invlpg<B: Bus>(cpu: &mut Cpu, bus: &mut B, linear: LinearAddr) {
+pub(crate) fn after_invlpg<B: Bus>(cpu: &mut Cpu, bus: &mut B, linear: LinearAddr) {
     cpu.invalidate_translation_page(linear);
     bus.after_invlpg(linear);
 }

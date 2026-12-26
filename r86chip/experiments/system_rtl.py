@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Build and check the cached r86_system. Optional GW5A map and timing probe.
+
+Each image is an ISS run directory produced by tinycore.py, jit_checks.py or
+r86-run r86chip --rtl-at. Compare after dirty lines reach the RAM model.
+The routing probe exposes all ports through registers on three package pins.
+It cannot boot a board or measure external memory timing.
+"""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+from rf_probe import prepare_library
+
+RTL = Path(__file__).resolve().parents[1] / "rtl"
+
+
+I_BITS, D_BITS = 12, 10
+
+
+def generate(out, bits=I_BITS, banks=2, data_bits=D_BITS):
+    env = os.environ.copy()
+    env.pop("CHISEL_FIRTOOL_PATH", None)
+    subprocess.run(["sbt", "-batch", f'runMain r86chip.GenerateSystem {banks} {bits} {data_bits} "{out}"'],
+                   env=env, cwd=RTL, check=True)
+    return [*sorted(out.glob("*.sv")), RTL / "r86_ram.v"]
+
+
+def testbench(directory, sources, four_state=False):
+    files = [*sources, RTL / "tests/system_tb.sv"]
+    with (directory / "fixture-build.log").open("w") as log:
+        subprocess.run(["verilator", "--binary", "--timing", "--top-module", "system_tb",
+                        "-Wno-TIMESCALEMOD", "-Wno-WIDTH", "--Mdir", directory / "obj", *files],
+                       check=True, stdout=log, stderr=subprocess.STDOUT)
+        if four_state:
+            subprocess.run(["iverilog", "-g2012", "-DR86_POISON_COLLISIONS", "-s", "system_tb", "-o", directory / "system.vvp", *files],
+                           check=True, stdout=log, stderr=subprocess.STDOUT)
+    return directory / "obj/Vsystem_tb"
+
+
+def build(out, sources):
+    subprocess.run(["verilator", "--cc", "--exe", "--build", "--top-module", "r86_system",
+                    "-O3", "-CFLAGS", "-O3 -std=c++17", "--Mdir", out / "obj", *sources,
+                    RTL / "tests/system_machine_tb.cpp"], check=True)
+    return out / "obj/Vr86_system"
+
+
+def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None):
+    iss = json.loads((image / "iss-run.json").read_text())
+    command = [executable, image, str(cycles), str(latency)]
+    if "start" in iss:
+        if ((image / "window.ram").stat().st_size != 512 << 20
+                or (image / "window.io").stat().st_size != 8 * iss["io_words"]):
+            raise ValueError(f"{image}: invalid replay size")
+        command.append("--window")
+    elif "cause: Breakpoint" not in iss["trap"] or iss["status"] not in (3, 4):
+        raise ValueError(f"{image}: require a completed boot or bounded ISS run")
+    result = json.loads(subprocess.check_output(command, timeout=seconds))
+    if not (result["synced"] and result["trap"] and result["trap_cause"] == 3):
+        raise ValueError(f"{image}: RTL did not reach EBREAK and sync: {result}")
+    fields = ["pc", "retired_native", "ram_fnv64", "guest_ram_fnv64", "x86_steps"]
+    if "start" in iss:
+        fields.append("io_words")
+    for field in fields:
+        if result[field] != iss[field]:
+            raise ValueError(f"{image}: {field} differs, RTL {result[field]}, ISS {iss[field]}")
+    (image / "rtl-run.json").write_text(json.dumps(result, indent=2) + "\n")
+    completed = iss["x86_completed"]
+    cost = f"{result['cycles'] / completed:.2f} clocks/x86" if completed else "no completed x86 instructions"
+    print(f"PASS {image} {result['cycles']} clocks, {cost}", flush=True)
+    return result
+
+
+def probe(ports):
+    """Exercise all input and output paths without needing hundreds of pins."""
+    counts = {"input": 0, "output": 0}
+    pins = [".clock(clock)"]
+    for name, port in ports.items():
+        if name == "clock":
+            continue
+        direction = port["direction"]
+        bus = {"input": "stim", "output": "resp"}[direction]
+        start = counts[direction]
+        counts[direction] += len(port["bits"])
+        pins.append(f".{name}({bus}[{counts[direction]-1}:{start}])")
+    connections = ",\n    ".join(pins)
+    return f"""module r86_probe(input clock,input stimulus,output reg response);
+  reg [{counts['input']-1}:0] stim;
+  wire [{counts['output']-1}:0] resp;
+  reg [{counts['output']-1}:0] observed;
+  always @(posedge clock) begin
+    stim <= {{stim[{counts['input']-2}:0], stimulus}};
+    observed <= resp;
+    response <= ^observed;
+  end
+  r86_system dut(
+    {connections}
+  );
+endmodule
+"""
+
+
+def gowin(out, sources, datadir, nextpnr):
+    library, mapper, repairs = prepare_library(datadir, out)
+
+    def synth(top, name, files, options):
+        flow = f"synth_gowin -nowidelut -family gw5a -top {top}{options}"
+        inputs = " ".join(json.dumps(str(path)) for path in files)
+        script = f"""read_verilog -sv {inputs}
+read_verilog -specify -lib "{datadir}/gowin/cells_sim.v"
+read_verilog -specify -lib "{library}"
+hierarchy -check -top {top}
+{flow} -run flatten:map_ram
+memory_libmap -lib +/gowin/lutrams.txt -lib +/gowin/brams.txt
+techmap -map +/gowin/lutrams_map.v -map "{mapper}"
+{flow} -run map_ffram: -json {name}.json
+check -assert
+stat
+"""
+        (out / f"{name}.ys").write_text(script)
+        with (out / f"{name}.log").open("w") as log:
+            subprocess.run(["yosys", "-Q", "-T", f"{name}.ys"], cwd=out, check=True,
+                           stdout=log, stderr=subprocess.STDOUT)
+
+    synth("r86_system", "mapped", sources, " -noiopads")
+    module = json.loads((out / "mapped.json").read_text())["modules"]["r86_system"]
+    cells = Counter(c["type"] for c in module["cells"].values())
+    area = dict(logic_luts=sum(cells[f"LUT{k}"] for k in range(1, 5)), alu=cells["ALU"],
+                ff=sum(n for cell, n in cells.items() if cell.startswith("DFF")),
+                bsram=sum(cells[k] for k in ("DPB", "DPX9B", "SDPB", "SDPX9B", "SPB", "SPX9B")),
+                lutram=cells["RAM16SDP4"])
+    print("GW5A mapping", area, flush=True)
+    (out / "area.json").write_text(json.dumps(dict(**area, cells=cells, library=repairs), indent=2) + "\n")
+    if not nextpnr:
+        return
+    (out / "probe.v").write_text(probe(module["ports"]))
+    synth("r86_probe", "probe", ["probe.v", *sources], "")
+    (out / "board.cst").write_text('IO_LOC "clock" V22;\nIO_LOC "stimulus" E21;\nIO_LOC "response" W19;\n')
+    with (out / "route.log").open("w") as log:
+        subprocess.run([nextpnr, "--device", "GW5AST-LV138PG484AC1/I0", "--vopt", "family=GW5AST-138C",
+                        "--vopt", "cst=board.cst", "--json", "probe.json", "--router", "router2", "--freq", "60",
+                        "--timing-allow-fail", "--seed", "86", "--report", "route.json"], cwd=out,
+                       stdout=log, stderr=subprocess.STDOUT, check=True)
+    routed = json.loads((out / "route.json").read_text())
+    print("Timing probe including registered I/O", routed["utilization"]["LUT4"], routed["fmax"])
+    if not routed["fmax"] or any(t["achieved"] < t["constraint"] for t in routed["fmax"].values()):
+        raise ValueError("timing probe missed the clock constraint")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--out", type=Path, help="generate and build r86_system here")
+    output.add_argument("--system", type=Path, help="use a previously built Vr86_system")
+    parser.add_argument("--gowin", action="store_true")
+    parser.add_argument("--sets", type=int, nargs=2, metavar=("I_BITS", "D_BITS"),
+                        help="log2 sets per cache at generation time (default 12 10, 256 and 64 KiB)")
+    parser.add_argument("--pnr", metavar="NEXTPNR", help="map and route the Tang Console 138K timing probe")
+    parser.add_argument("--yosys-data", type=Path, default=Path(shutil.which("yosys") or "/usr/bin/yosys")
+                        .resolve().parent.parent / "share/yosys")
+    parser.add_argument("--latency", type=int, default=24)
+    parser.add_argument("--cycles", type=int, default=100_000_000_000)
+    parser.add_argument("images", type=Path, nargs="*")
+    args = parser.parse_args()
+    if args.latency < 0 or args.cycles <= 0:
+        parser.error("require nonnegative latency and positive cycle limit")
+    if args.system:
+        if args.gowin or args.pnr or args.sets or not args.images:
+            parser.error("--system needs image directories and cannot synthesize")
+        executable = args.system.resolve()
+    else:
+        nextpnr = shutil.which(args.pnr) if args.pnr else None
+        if args.pnr and not nextpnr:
+            parser.error(f"missing router: {args.pnr}")
+        out = args.out.resolve()
+        out.mkdir(exist_ok=True, parents=True)
+        i_bits, d_bits = args.sets or (I_BITS, D_BITS)
+        if not all(3 <= bits <= 15 for bits in (i_bits, d_bits)):
+            parser.error("cache set widths must be in 3..15")
+        sources = generate(out / "sys", bits=i_bits, data_bits=d_bits)
+        executable = build(out / "sys", sources)
+        if args.gowin or args.pnr:
+            gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None)
+    for image in args.images:
+        verify(executable, image, args.cycles, args.latency)
+
+
+if __name__ == "__main__":
+    main()

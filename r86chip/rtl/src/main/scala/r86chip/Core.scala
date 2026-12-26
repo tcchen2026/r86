@@ -9,18 +9,16 @@ class CoreIO(d: CacheShape) extends Bundle {
   val i_hit = Input(Bool())
   val i_word = Input(UInt(32.W))
   val i_error = Input(Bool())
-  val i_flush = Output(Bool())
   val d_addr = Output(UInt(32.W))
   val d_hit = Input(Bool())
   val d_way = Input(Bool())
   val d_word = Input(UInt(32.W))
-  val d_words = Input(Vec(2, UInt(32.W)))
   val d_error = Input(Bool())
   val d_take = Output(Bool())
   val d_fill = Output(Bool())
   val d_fill_line = Output(UInt(27.W))
   val s_valid = Output(Bool())
-  val s_slot = Output(UInt(d.slotBits.W))
+  val s_word = Output(UInt(30.W))
   val s_way = Output(Bool())
   val s_data = Output(UInt(32.W))
   val s_strb = Output(UInt(4.W))
@@ -76,29 +74,30 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val guestFlags = RegInit(0.U(32.W))
   val pendingFlags = RegInit(0.U(32.W))
   // Guest data mappings: l2 is the architectural table, 1024 rows (tag10,
-  // page20, R/W2) in block RAM; l1 is an invisible 64-row copy (tag14,
-  // page20, R/W2) read inside A. Every l1 row is also in l2.
-  val l1 = Module(new LutRam(6, 36))
-  val l1Valid = RegInit(0.U(64.W))
+  // page20, R/W2) in block RAM; l1 is a 16-row replica (tag16,
+  // page20, R/W2) read inside A. The copies share an epoch. A refilled
+  // l1 row is live only until l2 replaces it or either table is flushed.
+  val l1 = Module(new LutRam(4, 46))
   val l2 = new EpochTable(clock, 10, 32)
   // Four fetch rows (tag18, page20, X1) for the interpreter's code reads.
-  val guestITlb = Reg(Vec(4, UInt(39.W)))
+  val guestITlb = Module(new LutRam(2, 39))
   val guestITlbValid = RegInit(0.U(4.W))
   val guestBasePage = RegInit(0.U(20.W))
   val guestLimitPage = RegInit(0.U(20.W))
   // Jump table: guest EIP (tag22) to native word (target30).
   val jt = new EpochTable(clock, 10, 52)
   // Guest return stack: (return EIP32, native30) rows.
-  val ras = Module(new LutRam(3, 62))
+  val ras = Module(new BlockRam(3, 62))
   val rasTop = RegInit(0.U(3.W))
   val rasCount = RegInit(0.U(4.W))
   val tick = RegInit(0.U(32.W))
   val guestContextValid = RegInit(false.B)
   val guestControl = RegInit(0.U(6.W))
   val guestIdentity = RegInit(0.U(32.W))
-  val segmentBases = Reg(Vec(6, UInt(32.W)))
-  val segmentLimits = Reg(Vec(6, UInt(32.W)))
-  val segmentRights = RegInit(VecInit(Seq.fill(6)(0.U(3.W))))
+  val segments = Module(new LutRam(3, 64))
+  val csBase = Reg(UInt(32.W))
+  val csLimit = Reg(UInt(32.W))
+  val segmentRights = RegInit(VecInit(Seq.fill(6)(0.U(4.W))))
   val serviceVector = RegInit(0.U(32.W))
   val serviceActive = RegInit(false.B)
   val serviceRecord = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
@@ -113,7 +112,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val front = Module(new Front)
   val access = Module(new WordAccess(d))
   val md = Module(new MulDiv)
-  val rf = Seq.fill(2)(Module(new LutRam(6, 32)))
+  val rf = Seq.fill(2)(Module(new BlockRam(6, 32)))
 
   // Pipeline registers. `Done` says Result already holds the word's value;
   // `Ok` says an operand has been captured.
@@ -152,7 +151,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val xBank = Reg(Bool())
   val xError = Reg(Bool())
   val xPred = Reg(Bool())
-  val xPredT = Reg(UInt(30.W))
   val xHit = Reg(Bool())
   val xCounter = Reg(UInt(2.W))
   val xFixed = Reg(Bool())
@@ -242,6 +240,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // by a register is still to be read (one extra clock in A).
   val aBase = Reg(UInt(32.W))
   val aBaseOk = Reg(Bool())
+  val aLimit = Reg(UInt(32.W))
+  val aRights = Reg(UInt(4.W))
   val headCross = (banks == 2).B && !bank && H.is(0x7b) && H.f3 === 6.U && H.f7 === 0.U
   val headRA = Cat(headCross || bank, H.rs1)
   val headRB = Cat(bank, H.rs2)
@@ -258,10 +258,17 @@ class Core(banks: Int, d: CacheShape) extends Module {
     fromM -> Mux(mGo, fromX, fromM), fromX -> Mux(xLeaves, fromW, fromX)))
 
   // ---- A: operands, small ALU, address ----
-  rf(0).io.clk := clock
-  rf(1).io.clk := clock
-  rf(0).io.read_addr := aRA
-  rf(1).io.read_addr := aRB
+  // Decode launches synchronous reads. A held operand keeps its address.
+  // W may write that row on the very same edge. Forward both the tag and
+  // data so neither port depends on a memory's read-during-write mode.
+  val priorWrite = RegNext(wWrite, false.B)
+  val priorRD = RegNext(wRD)
+  val priorValue = RegNext(wValue)
+  def readOperand(port: BlockRam, incoming: UInt, held: UInt): UInt = {
+    port.io.clk := clock
+    port.io.read_addr := Mux(front.io.take, incoming, held)
+    Mux(priorWrite && priorRD === held, priorValue, port.io.read_data)
+  }
   def operand(src: UInt, zero: Bool, stored: UInt): (UInt, Bool, Bool) = {
     val value = Mux(zero, 0.U, MuxLookup(src, stored)(Seq(
       fromM -> mResult, fromX -> Mux(xDone, xResult, xLoad), fromW -> Mux(wWrite, wValue, stored))))
@@ -270,8 +277,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
     val arriving = !zero && src === fromX && !xDone && !xQuick && xLeaves
     (value, ok, arriving)
   }
-  val (opA, okA, arrivingA) = operand(aSrcA, aZeroA, rf(0).io.read_data)
-  val (opB, okB, arrivingB) = operand(aSrcB, aZeroB, rf(1).io.read_data)
+  val (opA, okA, arrivingA) = operand(aSrcA, aZeroA, readOperand(rf(0), headRA, aRA))
+  val (opB, okB, arrivingB) = operand(aSrcB, aZeroB, readOperand(rf(1), headRB, aRB))
 
   val smallB = Mux(A.earlyUsesB, opB, A.immI)
   val smallA = MuxLookup(Mux(A.zbaOk, A.f3, 0.U), opA)(Seq(
@@ -291,9 +298,14 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val offset = opA + A.displacement
   val linear = opA + aBase
   l1.io.clk := clock
-  l1.io.read_addr := linear(17, 12)
+  l1.io.read_addr := linear(15, 12)
   val l1Slot = l1.io.read_data
-  val itlbSlot = guestITlb(linear(13, 12))
+  // XEA32 holds A until its last beat. Its fetch lookup can borrow the
+  // same read port as the address stage.
+  val eaFetchIndex = Wire(UInt(2.W))
+  guestITlb.io.clk := clock
+  guestITlb.io.read_addr := Mux(xValid && X.ea, eaFetchIndex, linear(13, 12))
+  val itlbSlot = guestITlb.io.read_data
   val fetchPresent = guestITlbValid(linear(13, 12)) && itlbSlot(38, 21) === linear(31, 14)
   val tlbPage = Mux(A.probeFetch, itlbSlot(20, 1), l1Slot(21, 2))
   val address = Mux(A.guestMemory || A.xtlook, Cat(tlbPage, linear(11, 0)), linear)
@@ -305,14 +317,24 @@ class Core(banks: Int, d: CacheShape) extends Module {
     (mValid && M.ea) || (xValid && X.ea) || l2.sweeping || jt.sweeping ||
     (A.xjt && ((mValid && (M.pushRet || M.xjt)) || (xValid && (X.pushRet || X.xjt))))
   val aGo = aValid && !redo && !aWait && mFree
-  when(!aBaseOk && okB) {
-    aBase := segmentBases(opB(2, 0))
+  // A segment selected by rs2 already holds decode for one cycle. Use
+  // that cycle for its lookup instead of building a second segment port.
+  val dynamicSegment = aValid && !aBaseOk
+  val segmentIndex = Mux(dynamicSegment, opB(2, 0), H.guestSegment(0.U))
+  segments.io.clk := clock
+  segments.io.read_addr := segmentIndex
+  val segmentBase = segments.io.read_data(63, 32)
+  when(front.io.take || (dynamicSegment && okB)) {
+    aLimit := segments.io.read_data(31, 0)
+    aRights := segmentRights(segmentIndex)
+  }
+  when(dynamicSegment && okB) {
+    aBase := segmentBase
     aBaseOk := true.B
   }
 
-  // JALR and RV conditional branches whose operands are ready are resolved
-  // here, two stages before X: fetch is corrected at once and the word goes
-  // on as correctly predicted. X still checks it. JALR waits for its operand.
+  // Correct direction early. A taken prediction with the wrong target is
+  // caught by the existing full target check in M/X.
   val aTaken = MuxLookup(A.f3, false.B)(Seq(
     0.U -> (opA === opB), 1.U -> (opA =/= opB),
     4.U -> (opA.asSInt < opB.asSInt), 5.U -> (opA.asSInt >= opB.asSInt),
@@ -322,7 +344,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val aJump = aJalr || (aBranch && aTaken)
   val aNext = Mux(aJalr, (opA + A.immI) & "hfffffffe".U, Mux(aTaken, aPC + A.immB, aPC + 4.U))
   val aWrong = (aJalr || aBranch) && !aError && aNext(1, 0) === 0.U &&
-    Mux(aPred, !aJump || aPredT =/= aNext(31, 2), aJump)
+    (aPred =/= aJump)
   redo := aGo && aWrong && !xRedirect
   redoTarget := aNext
 
@@ -346,7 +368,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     aZeroB := H.rs2 === 0.U
     aSrcA := producer(headRA)
     aSrcB := producer(headRB)
-    aBase := Mux(H.guestMemory, segmentBases(H.guestSegment(0.U)) + H.displacement,
+    aBase := Mux(H.guestMemory, segmentBase + H.displacement,
       Mux(H.nativeMemory, H.displacement, 0.U))
     aBaseOk := !H.guestRegisterSegment
   }.elsewhen(aGo || redo) { aValid := false.B }
@@ -359,14 +381,13 @@ class Core(banks: Int, d: CacheShape) extends Module {
   jt.readIndex := Mux(hold, mA(9, 0), opA(9, 0))
 
   // First-level row and fetch-row answer, compared in M.
-  val mL1Tag = Reg(UInt(14.W))
+  val mL1Tag = Reg(UInt(16.W))
   val mL1Rights = Reg(UInt(2.W))
-  val mL1Valid = Reg(Bool())
+  val mL1Epoch = Reg(UInt(8.W))
   val mFetchPresent = Reg(Bool())
   val mFetchRight = Reg(Bool())
   val mLimit = Reg(UInt(32.W))
-  val mRights = Reg(UInt(3.W))
-  val segmentA = A.guestSegment(opB)
+  val mRights = Reg(UInt(4.W))
   when(aGo) {
     mValid := true.B
     mPC := aPC
@@ -388,20 +409,20 @@ class Core(banks: Int, d: CacheShape) extends Module {
     mRD := aDest
     mAddr := address
     mLinear := linear
-    mL1Tag := l1Slot(35, 22)
+    mL1Tag := l1Slot(37, 22)
     mL1Rights := l1Slot(1, 0)
-    mL1Valid := l1Valid(linear(17, 12))
+    mL1Epoch := l1Slot(45, 38)
     mFetchPresent := fetchPresent
     mFetchRight := itlbSlot(0)
-    mLimit := segmentLimits(segmentA)
-    mRights := segmentRights(segmentA)
+    mLimit := aLimit
+    mRights := aRights
   }.elsewhen(mGo) { mValid := false.B }
   // An operand still owed to the word in M is the result of the word in X,
   // and M moves on exactly when X does: it is taken at that edge (below).
 
   // ---- M: cache answer and guest qualification ----
   val contextOk = guestContextValid && guestControl(0) && !guestControl(3)
-  val l1Present = mL1Valid && mL1Tag === mLinear(31, 18)
+  val l1Present = mL1Epoch === l2.epoch && mL1Tag === mLinear(31, 16)
   val tlbRightsOk = Mux(M.probeFetch, mFetchRight,
     (mL1Rights & M.probeRequired(1, 0)) === M.probeRequired(1, 0))
   val naturallyAligned = M.probeWidth === 0.U ||
@@ -417,13 +438,14 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mSplit = M.guestMemory && M.guestSpan &&
     ((M.guestWidth === 2.U && mAddr(1, 0) =/= 0.U) ||
      (M.guestWidth === 1.U && mAddr(1, 0) === 3.U))
-  // Inclusive limit: the offset must not exceed it, and the room above the
-  // offset must hold the remaining bytes.
+  // The same borrow tests offset <= limit or offset > limit. For a
+  // 32-bit expand-down segment the remaining room is UINT_MAX - offset.
   val limitRoom = Cat(0.U(1.W), mLimit) - Cat(0.U(1.W), mResult)
-  val segmentOk = (mRights & M.guestRequired) === M.guestRequired &&
-    !limitRoom(32) && MuxLookup(M.guestWidth, true.B)(Seq(
-      1.U -> limitRoom(31, 0).orR,
-      2.U -> (limitRoom(31, 2).orR || limitRoom(1, 0) === 3.U)))
+  def fits(room: UInt): Bool = MuxLookup(M.guestWidth, true.B)(Seq(
+    1.U -> room(31, 0).orR,
+    2.U -> (room(31, 2).orR || room(1, 0) === 3.U)))
+  val segmentOk = (mRights(2, 0) & M.guestRequired) === M.guestRequired &&
+    limitRoom(32) === mRights(3) && Mux(mRights(3), fits(~mResult), fits(limitRoom))
   val mReason = Mux(!contextOk, 1.U(3.W),
     Mux(!segmentOk, 2.U(3.W), Mux(!mSpanOk, 3.U(3.W), Mux(!mTlbHit, 4.U(3.W), 0.U(3.W)))))
   val walk = mWalk && Mux(M.guestMemory, contextOk && segmentOk, M.xtlook)
@@ -504,7 +526,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
           hi =/= 0.U || (f3 === 4.U && rd =/= 0.U) || (f3 === 7.U && rs1(4)))
       }
       is("h1b".U) { bad := F.incdec && hi =/= 1.U && hi =/= "hfff".U }
-      is("h3b".U) { bad := f3 > 4.U || f7 > 1.U }
+      is("h3b".U) { bad := f3 > 4.U || f7 > 7.U }
       is("h2b".U) {
         bad := MuxLookup(f3, true.B)(Seq(
           0.U -> (w(31, 24) =/= 0.U || w(21, 20) === 3.U),
@@ -513,7 +535,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
           3.U -> (rd =/= 0.U || rs1 =/= 0.U || hi =/= 0.U),
           4.U -> (rd =/= 0.U || f7 =/= 0.U),
           5.U -> (rd =/= 0.U || f7 =/= 0.U),
-          6.U -> (rd >= 6.U || f7 >= 8.U),
+          6.U -> (rd >= 6.U || (f7 >= 8.U && (rd === 1.U || (f7 =/= 9.U && f7 =/= 11.U)))),
           7.U -> MuxLookup(f7, true.B)(Seq(
             0.U -> (rd =/= 0.U || rs2 =/= 0.U),
             1.U -> (rs2 =/= 0.U || rs1 >= 8.U),
@@ -561,9 +583,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     mArith && (M.zba || M.f3 === 0.U),
     mPlain && (M.f3 === 4.U || M.f3 >= 6.U),
     mPlain && (M.f3 === 2.U || M.f3 === 3.U))
-  // Both ways are aligned and extended; the hit way is chosen last.
-  val loadWays = io.d_words.map(w => extend((w >> Cat(mAddr(1, 0), 0.U(3.W)))(31, 0), M))
-  val loadValue = Mux(io.d_way, loadWays(1), loadWays(0))
+  val loadValue = extend((io.d_word >> Cat(mAddr(1, 0), 0.U(3.W)))(31, 0), M)
 
   when(mGo) {
     xValid := true.B
@@ -572,7 +592,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
     xBank := mBank
     xError := mError
     xPred := mPred
-    xPredT := mPredT
     xHit := mHit
     xCounter := mCounter
     xFixed := mFixed
@@ -589,7 +608,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       Mux(mMisaligned, mAddr, Mux(mEcall, 0.U, Mux(mEbreak, mPC, mWord)))))
     xTargetBad := mTarget(1, 0) =/= 0.U
     xUnit := Cat(!units.reduce(_ || _), Cat(units.reverse))
-    xLane := Mux(M.xalui, 0.U, M.f3(1, 0))
+    xLane := Mux(M.is(0x0b), M.f3(1, 0), Mux(M.is(0x3b), M.f7(2, 1), 0.U))
     // XALUI is XALU on the dword lane with an immediate, always committed.
     // funct3 7 is INC (imm 1) or DEC (imm -1): ADD or SUB of one, CF kept.
     xControl := Mux(M.xalui,
@@ -643,7 +662,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val less = Mux(f3(0), a < b, a.asSInt < b.asSInt)
   val xCondition = XFlags.condition(rs1, flagsNow)
   val (guestResult, guestStatus) = XFlags.alu(a, b, xLane, xControl, flagsNow)
-  val (shiftResult, shiftStatus) = XFlags.shift(a, b(4, 0), xShiftKind, flagsNow)
+  val (shiftResult, shiftStatus) = XFlags.shift(a, b(4, 0), xShiftKind, xLane, flagsNow)
+  val merged = XFlags.merge(a, Mux(xUnit(1), shiftResult, guestResult), xLane)
   val strobes = (MuxLookup(X.accessWidth, 15.U(8.W))(Seq(
     0.U -> 1.U(8.W), 1.U -> 3.U(8.W))) << xAddr(1, 0))(7, 0)
   val storeData = (Cat(0.U(32.W), b) << Cat(xAddr(1, 0), 0.U(3.W)))(63, 0)
@@ -674,9 +694,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val eaFinish = Wire(Bool())
   val ea = Ea32(xValid && X.ea && eaEncodingValid && !xError && !eaDone && xPC(1, 0) === 0.U && live,
     eaFinish, a, b, eaConfigured, eaRegisters, contextOk,
-    segmentBases(1), segmentLimits(1), segmentRights(1)(2), guestITlb, guestITlbValid,
+    csBase, csLimit, segmentRights(1)(2), itlbSlot, guestITlbValid,
     eaBeatDone, access.io.rdata, access.io.error)
   eaFinish := ea.done
+  eaFetchIndex := ea.fetchIndex
   eaRequest := ea.request && !eaBeatDone
   eaAddress := ea.address
   when(xValid && X.ea && (!eaEncodingValid || xError || xPC(1, 0) =/= 0.U)) { eaDone := true.B }
@@ -803,7 +824,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       }
     }
     is("h03".U, "h23".U) { writeRD := !store }
-    is("h0f".U) { forced := f3 === 1.U } // FENCE.I: fetch again after the cache is emptied.
+    is("h0f".U) { forced := f3 === 1.U } // FENCE.I discards prefetched words. Stores snoop I tags.
     is("h0b".U) {
       when(f3 < 4.U) {
         writeRD := true.B
@@ -912,7 +933,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h4231000a".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h4231000c".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
@@ -920,7 +941,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   }
   when(conditional) { jump := taken }
   val value = Mux(xDone, xResult, Mux1H(Seq(
-    xUnit(0) -> guestResult, xUnit(1) -> shiftResult, xUnit(2) -> load,
+    (xUnit(0) || xUnit(1)) -> merged, xUnit(2) -> load,
     xUnit(3) -> addSub, xUnit(4) -> logic, xUnit(5) -> less.asUInt, xUnit(6) -> other)))
   xOut := value
 
@@ -978,7 +999,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.i_error := io.i_error
   io.i_addr := front.io.i_addr
   io.i_check := front.io.i_check
-  io.i_flush := effect && X.is(0x0f) && xWord(12)
   // Training of the target table. A conditional branch keeps a two-bit
   // counter in its row, created when it is first taken; JALR keeps its last
   // target; a row found on a word that is not a branch is removed.
@@ -991,24 +1011,37 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val trainJalr = isJalr && (!xHit || xFixed || mismatch)
   val trainJal = isJal && offTarget
   val stray = xHit && !(isJal || isJalr || conditional)
-  front.io.train := effect && (trainBranch || trainJalr || trainJal || stray)
-  front.io.train_pc := xPC
-  front.io.train_live := !stray
-  front.io.train_row := Mux(conditional,
+  // Send training alongside W. Fetch validates every prediction, so it
+  // need not wait for this write. Keep commit off the predictor RAM pins.
+  front.io.train := RegNext(effect && (trainBranch || trainJalr || trainJal || stray), false.B)
+  front.io.train_pc := RegNext(xPC)
+  front.io.train_live := RegNext(!stray)
+  front.io.train_row := RegNext(Mux(conditional,
     Cat(xTarget(31, 2), Front.conditional.U(2.W), Mux(xHit, counted, 2.U(2.W))),
-    Cat(xTarget(31, 2), Mux(isJalr, Front.indirect.U(2.W), Front.direct.U(2.W)), 3.U(2.W)))
-  front.io.ras_valid := rasCount =/= 0.U
+    Cat(xTarget(31, 2), Mux(isJalr, Front.indirect.U(2.W), Front.direct.U(2.W)), 3.U(2.W))))
+  // The return stack is synchronous. A waits behind an older push/pop,
+  // but speculative decode can arrive one cycle before the new top.
+  val rasMoving = RegNext(effect && (X.pushRet || xjtReturn), false.B)
+  front.io.ras_valid := rasCount =/= 0.U && !rasMoving
   front.io.ras_native := rasTopNative
   io.quiet := ((!aValid && !mValid && !xValid) || access.io.active) && !sValid
 
   // Table write ports, driven from X's operands.
-  val l1Index = a(17, 12)
-  val l1Mask = UIntToOH(l1Index, 64)
+  val l1Index = a(15, 12)
   val itlbIndex = a(13, 12)
   val itlbMask = UIntToOH(itlbIndex, 4)
-  l1.io.write_enable := false.B
-  l1.io.write_addr := l1Index
-  l1.io.write_data := Cat(a(31, 18), b(31, 12), b(1, 0))
+  guestITlb.io.write_enable := effect && tlbFill && f7(0)
+  guestITlb.io.write_addr := itlbIndex
+  guestITlb.io.write_data := Cat(a(31, 14), b(31, 12), b(2))
+  segments.io.write_enable := effect && segmentWrite
+  segments.io.write_addr := rd(2, 0)
+  segments.io.write_data := Cat(a, b)
+  // The pipeline already waits for the l2 sweep. Zero all l1 epochs
+  // during that same interval, including before epoch one is reused.
+  val l1Epoch = WireDefault(0.U(8.W))
+  l1.io.write_enable := l2.sweeping
+  l1.io.write_addr := Mux(l2.sweeping, l2.row(3, 0), l1Index)
+  l1.io.write_data := Cat(l1Epoch, a(31, 16), b(31, 12), b(1, 0))
   l2.writeIndex := a(21, 12)
   l2.writePayload := Cat(a(31, 22), b(31, 12), b(1, 0))
   jt.writeIndex := a(9, 0)
@@ -1033,9 +1066,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   }
   when(xLeaves && doRefill) {
     l1.io.write_enable := true.B
-    l1.io.write_addr := xLinearPage(5, 0)
-    l1.io.write_data := Cat(xLinearPage(19, 6), xRow)
-    l1Valid := l1Valid | UIntToOH(xLinearPage(5, 0), 64)
+    l1.io.write_addr := xLinearPage(3, 0)
+    l1.io.write_data := Cat(l2.epoch, xLinearPage(19, 4), xRow)
   }
   when(commit && serviceEnter) {
     serviceRecord(0) := xPC
@@ -1079,17 +1111,16 @@ class Core(banks: Int, d: CacheShape) extends Module {
       // range check sits in the hit path.
       val allowed = b(31, 12) >= guestBasePage && b(31, 12) < guestLimitPage
       when(f7(0)) {
-        guestITlb(itlbIndex) := Cat(a(31, 14), b(31, 12), b(2))
         guestITlbValid := (guestITlbValid & ~itlbMask) | Mux(allowed, itlbMask, 0.U)
       }.otherwise {
         l1.io.write_enable := true.B
-        l1Valid := (l1Valid & ~l1Mask) | Mux(allowed, l1Mask, 0.U)
+        when(allowed) { l1Epoch := l2.epoch }
         l2.write := true.B
         l2.writeLive := allowed
       }
     }
     when(tlbInvalidate) {
-      l1Valid := l1Valid & ~l1Mask
+      l1.io.write_enable := true.B
       l2.write := true.B
       guestITlbValid := guestITlbValid & ~itlbMask
     }
@@ -1107,14 +1138,12 @@ class Core(banks: Int, d: CacheShape) extends Module {
       guestIdentity := b
     }
     when(flushTables) {
-      l1Valid := 0.U
       l2.flush := true.B
       guestITlbValid := 0.U
     }
     when(segmentWrite) {
-      segmentBases(rd(2, 0)) := a
-      segmentLimits(rd(2, 0)) := b
-      segmentRights(rd(2, 0)) := f7(2, 0)
+      when(rd === 1.U) { csBase := a; csLimit := b }
+      segmentRights(rd(2, 0)) := f7(3, 0)
     }
     when(vectorWrite) { serviceVector := a }
     when(serviceReturn) { serviceActive := false.B }
@@ -1146,7 +1175,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   pValid := sValid
   pAddr := sAddr
   io.s_valid := sValid || access.io.s_valid
-  io.s_slot := Mux(access.io.s_valid, d.slot(access.io.addr), sAddr(d.slotBits - 1, 0))
+  io.s_word := Mux(access.io.s_valid, access.io.addr(31, 2), sAddr)
   io.s_way := Mux(access.io.s_valid, access.io.s_way, sWay)
   io.s_data := Mux(access.io.s_valid, access.io.wdata, sData)
   io.s_strb := Mux(access.io.s_valid, access.io.wstrb, sStrb)

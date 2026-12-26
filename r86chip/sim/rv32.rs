@@ -259,7 +259,7 @@
 //! native addresses, including inside a guest service. No bank change occurs.
 //! These instructions use a guest segment OFFSET in rs1 (no displacement).
 //! Software has already applied x86 address-size wrapping to that offset.
-//! Six segment proofs hold base, inclusive limit and R/W/X access rights for
+//! Six segment proofs hold base, limit and R/W/X access rights for
 //! ES=0, CS=1, SS=2, DS=3, FS=4, GS=5. They are qualified snapshots of software's
 //! x86 segment state, not an independently loaded x86 descriptor table.
 //!
@@ -298,7 +298,7 @@
 //! | Instruction | Encoding after opcode | Effect |
 //! |---|---|---|
 //! | XGCTX rs1, rs2 | funct3=5, rd=0, funct7=0 | Install access control rs1 and software context identity rs2 |
-//! | XGSEG segment, rs1, rs2, rights | funct3=6, rd=segment (0..5), funct7=rights (0..7) | Install segment base rs1, limit rs2, independent R/W/X proof bits |
+//! | XGSEG segment, rs1, rs2, rights | funct3=6, rd=segment (0..5), funct7=rights | Install base rs1 and limit rs2. 0..7 supply R/W/X bits for offsets 0..limit. 9 and 11 supply R and RW for 32-bit expand-down data, excluding CS |
 //! | XGSVEC rs1 | funct3=7, rd=0, rs2=0, funct7=0 | Configure aligned native service entry; zero disables it |
 //! | XGGET rd, selector | funct3=7, rs2=0, funct7=1, rs1=selector | Read service/context metadata below |
 //! | XGRET rs1 | funct3=7, rd=rs2=0, funct7=2 | Leave active service; rs1=x0 retries saved native PC, otherwise jump to rs1 value |
@@ -312,14 +312,17 @@
 //! Reusing it without retiring old proofs is a firmware error. XGSEG updates a
 //! segment proof in the current context; the linear-address TLB remains valid.
 //! Segment permission proofs must include present/type/privilege checks. Supply
-//! zero rights for unsupported expand-down/debug/alignment-check cases so they
+//! zero rights for 16-bit expand-down, debug or alignment-check cases so they
 //! cannot hit. Segment and paging bits are separate: protected paging-off RAM
 //! can hit with software-filled identity/backing mappings too.
 //!
 //! The initial fast path requires configured PE=1, VM=0. Real/v8086 mode always
 //! requests software regardless of cached entries. XLD/XSW checks in order:
-//! context -> segment rights and widened offset+size-1 <= limit -> linear
+//! context -> segment rights and bounds -> linear
 //! natural alignment (or same-page span for fetch .U) -> TLB tag/rights.
+//! With bit 3 set, offset must exceed limit and offset+size-1 must fit u32.
+//! Otherwise offset+size-1 must fit the inclusive limit. Check the full range
+//! before adding base, even if the linear address itself would wrap to RAM.
 //! Linear = (base+offset) modulo 2^32. Both forms reject page splits BEFORE
 //! reading any data. A .U miss leaves byte-by-byte page/segment fault ordering
 //! to the existing software fetcher, rather than inventing a fetch exception.
@@ -437,7 +440,7 @@
 //! | XSWD.U rs2, imm(rs1) | same, funct3 4/5/6 | Same store; on success also rs1 = rs1+imm (PUSH with imm = -size). rs2 is read before the update |
 //! | XALUI rd, rs1, imm | opcode 0x1b, I-type, funct3 = XALU kind 0..6 | Dword XALU.C with a sign-extended immediate; rd=x0 gives CMP/TEST |
 //! | XINC/XDEC rd, rs1 | opcode 0x1b, funct3 7, imm 1 or -1 | Dword ADD/SUB of one, committed, CF preserved; other immediates are illegal |
-//! | XSH rd, rs1, count | opcode 0x3b, funct3 0..4 = SHL/SHR/SAR/ROL/ROR, funct7 0 = count in rs2's value, 1 = count in the rs2 field | Dword shift or rotate by count & 31, committed status; a zero count copies rs1 and changes no status |
+//! | XSH rd, rs1, count | opcode 0x3b, funct3 0..4 = SHL/SHR/SAR/ROL/ROR, funct7 = 2 * XALU lane + immediate bit, upper bits zero | Shift or rotate that lane of rs1 by rs2 value or field (immediate) & 31, copying all other bits of rs1. Zero copies rs1 and changes no status |
 //! | XPUSHRET rs2, off(rs1) | opcode 0x77, funct3 7, S-type | Store dword rs2 at rs1-4 through SS; on success rs1 = rs1-4 and the return stack receives (rs2, PC + 4*off). The S-immediate is that signed word offset, not a displacement |
 //! | XJT rs1 | opcode 0x6b, funct3 0, rd=0, imm12=0 | Jump to the native target filled for guest EIP rs1; continue at PC+4 when there is none |
 //! | XJT.R rs1 | same, imm12=1 | Pop the return stack if it is not empty; when the popped EIP equals rs1 jump to its native address, otherwise behave as XJT |
@@ -460,8 +463,11 @@
 //! Shift status follows the shared interpreter. SHL/SHR/SAR define CF (last bit
 //! shifted out), PF/ZF/SF from the result, clear AF, and set OF to CF xor the
 //! result sign (SHL), the operand sign when the count is one (SHR) or zero
-//! (SAR). ROL/ROR replace CF and OF only: CF is result bit 0 (ROL) or 31 (ROR),
-//! OF is bit 31 xor CF (ROL) or bit 31 xor bit 30 (ROR).
+//! (SAR). ROL/ROR replace CF and OF only. CF is the result low bit (ROL) or
+//! sign (ROR). OF is sign xor CF (ROL) or the xor of the top two bits (ROR).
+//! All positions are relative to the selected lane. Nonzero whole turns set
+//! rotate flags. Shifting past the width shifts out zeros or the SAR sign.
+//! Nonzero counts publish both pending and committed status.
 //!
 //! The jump table has 1024 direct-mapped rows indexed by EIP bits 9:0 and
 //! tagged with the full EIP. It holds no context: software empties it when a
@@ -509,6 +515,8 @@ pub mod tlb_stats;
 
 /// Arithmetic status only; EFLAGS control/system/reserved bits belong to software.
 const STATUS_MASK: u32 = 0x8d5;
+const DATA_ROWS: usize = 1024;
+const FETCH_ROWS: usize = 4;
 
 #[cfg(test)]
 #[path = "flags_tests.rs"]
@@ -660,9 +668,9 @@ pub struct Core {
     pending_flags: u32,
     /// Software-filled data table; ordinary RV fetches/loads/stores never use
     /// either guest table. Native bank switches preserve both tables.
-    guest_dtlb: Box<[Option<GuestMapping>; 1024]>,
+    guest_dtlb: Box<[Option<GuestMapping>; DATA_ROWS]>,
     /// Execute-only translation capacity, not cached x86 bytes or decoded code.
-    guest_itlb: [Option<GuestMapping>; 4],
+    guest_itlb: [Option<GuestMapping>; FETCH_ROWS],
     /// Native [base,limit) aperture for table fills, page aligned and nonwrapping.
     /// Initially empty. It constrains guest lookups, not trusted native accesses.
     guest_region: (u32, u32),
@@ -717,8 +725,8 @@ impl Core {
             return_pc: 0,
             flags: 0,
             pending_flags: 0,
-            guest_dtlb: Box::new([None; 1024]),
-            guest_itlb: [None; 4],
+            guest_dtlb: Box::new([None; DATA_ROWS]),
+            guest_itlb: [None; FETCH_ROWS],
             guest_region: (0, 0),
             guest_context: None,
             guest_segments: [GuestSegment::default(); 6],
@@ -784,11 +792,15 @@ impl Core {
         } else {
             linear & (g.bytes - 1) != 0
         };
+        let last = u64::from(g.offset) + u64::from(g.bytes) - 1;
+        let in_bounds = if seg.rights & 8 != 0 {
+            g.offset > seg.limit && last <= u64::from(u32::MAX)
+        } else {
+            last <= u64::from(seg.limit)
+        };
         let reason = if !self.guest_context.is_some_and(|(ctl, _)| ctl & 9 == 1) {
             1
-        } else if seg.rights & required != required
-            || u64::from(g.offset) + u64::from(g.bytes) - 1 > u64::from(seg.limit)
-        {
+        } else if seg.rights & required != required || !in_bounds {
             2
         } else if bad_span {
             3
@@ -1079,8 +1091,17 @@ impl Core {
             0x03 if matches!(f, 0..=2 | 4 | 5) => {
                 let bytes = 1 << (f & 3);
                 let addr = a.wrapping_add(imm);
-                check!(self.address(m, addr, bytes, false));
-                let v = m.read(addr, (bytes * 8) as u8);
+                // The optional platform device is synchronous and word-only.
+                // Fetches and guest operations can never trigger this transfer.
+                let v = if addr & 0x8000_0003 == 0x8000_0000
+                    && bytes == 4
+                    && let Some(port) = &mut m.device
+                {
+                    port.access(addr, None)?
+                } else {
+                    check!(self.address(m, addr, bytes, false));
+                    m.read(addr, (bytes * 8) as u8)
+                };
                 result = Some(if f < 2 { sign(v, bytes * 8) } else { v });
             }
             // SB/SH/SW: S-immediate is [31:25|11:7], sign-extended from 12 bits.
@@ -1090,8 +1111,15 @@ impl Core {
                 let offset = (word >> 25) << 5 | (word >> 7) & 31;
                 let addr = a.wrapping_add(sign(offset, 12));
                 let bytes = 1 << f;
-                check!(self.address(m, addr, bytes, true));
-                m.write(addr, &b.to_le_bytes()[..bytes as usize])?;
+                if addr & 0x8000_0003 == 0x8000_0000
+                    && bytes == 4
+                    && let Some(port) = &mut m.device
+                {
+                    port.access(addr, Some(b))?;
+                } else {
+                    check!(self.address(m, addr, bytes, true));
+                    m.write(addr, &b.to_le_bytes()[..bytes as usize])?;
+                }
             }
             // ADDI/SLTI/SLTIU/XORI/ORI/ANDI use sign-extended imm12. SLTIU
             // compares unsigned values AFTER that extension (-1 is 0xffffffff).
@@ -1146,7 +1174,6 @@ impl Core {
             // x86 TLB invalidation is implied by native instruction publication.
             0x0f if f == 1 => {
                 self.fetched.fill(None);
-                m.observe_fence_i();
                 self.fences += 1;
             }
             // Only these exact SYSTEM encodings exist. The faulting PC remains
@@ -1201,7 +1228,7 @@ impl Core {
             // the runtime branches to software while old guest state is intact.
             // Indexing the table cannot touch guest RAM or perform MMIO.
             0x2b => {
-                let index = ((a >> 12) & 1023) as usize;
+                let index = (a >> 12) as usize & (DATA_ROWS - 1);
                 match f {
                     0 if word >> 24 == 0 && (word >> 20) & 3 != 3 => {
                         let mode = word >> 20;
@@ -1258,11 +1285,13 @@ impl Core {
                             stats.invalidate(
                                 0,
                                 usize::from(self.guest_dtlb[index].is_some())
-                                    + usize::from(self.guest_itlb[index & 3].is_some()),
+                                    + usize::from(
+                                        self.guest_itlb[index & (FETCH_ROWS - 1)].is_some(),
+                                    ),
                             );
                         }
                         self.guest_dtlb[index] = None;
-                        self.guest_itlb[index & 3] = None;
+                        self.guest_itlb[index & (FETCH_ROWS - 1)] = None;
                     }
                     3 if d == 0 && a_reg == 0 && word >> 20 == 0 => {
                         self.flush_guest_mappings(1);
@@ -1278,7 +1307,7 @@ impl Core {
                         }
                         self.guest_context = Some((a, b));
                     }
-                    6 if d < 6 && k < 8 => {
+                    6 if d < 6 && (k < 8 || d != 1 && matches!(k, 9 | 11)) => {
                         self.guest_segments[d] = GuestSegment {
                             base: a,
                             limit: b,
@@ -1440,12 +1469,16 @@ impl Core {
                 self.pending_flags = flags;
                 self.flags = flags;
             }
-            // XSH: dword shifts and rotates with committed status.
-            0x3b if f < 5 && k < 2 => {
-                let count = if k == 1 { (word >> 20) & 31 } else { b & 31 };
+            // XSH selects the same lane for input, writeback and status.
+            0x3b if f < 5 && k < 8 => {
+                let count = if k & 1 != 0 {
+                    (word >> 20) & 31
+                } else {
+                    b & 31
+                };
                 result = Some(a);
                 if count != 0 {
-                    let (value, flags) = xshift(a, count, f, self.flags);
+                    let (value, flags) = xshift(a, count, f, k >> 1, self.flags);
                     result = Some(value);
                     self.pending_flags = flags;
                     self.flags = flags;
@@ -1567,7 +1600,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4231_000a,
+                            2 => 0x4231_000c,
                             _ => return Ok(Some(illegal)),
                         }
                     });
@@ -1678,21 +1711,33 @@ fn xalu(a: u32, b: u32, lane: u32, control: u32, incoming: u32) -> (u32, u32) {
 }
 
 /// XSH for a nonzero count below 32. kind: SHL, SHR, SAR, ROL, ROR.
-fn xshift(a: u32, count: u32, kind: u32, incoming: u32) -> (u32, u32) {
+fn xshift(a: u32, count: u32, kind: u32, lane: u32, incoming: u32) -> (u32, u32) {
+    let width = [32, 16, 8, 8][lane as usize];
+    let shift = if lane == 3 { 8 } else { 0 };
+    let mask = u32::MAX >> (32 - width);
+    let src = (a >> shift) & mask;
+    let signed = sign(src, width);
+    let turn = count & (width - 1);
     let result = match kind {
-        0 => a << count,
-        1 => a >> count,
-        2 => ((a as i32) >> count) as u32,
-        3 => a.rotate_left(count),
-        _ => a.rotate_right(count),
-    };
-    let top = result >> 31;
+        0 => src << count,
+        1 => src >> count,
+        2 => ((signed as i32) >> count) as u32,
+        3 => (src << turn) | (src >> (width - turn)),
+        _ => (src >> turn) | (src << (width - turn)),
+    } & mask;
+    let top = result >> (width - 1);
     let (cf, of) = match kind {
-        0 => ((a >> (32 - count)) & 1, ((a >> (32 - count)) & 1) ^ top),
-        1 => ((a >> (count - 1)) & 1, u32::from(count == 1) & (a >> 31)),
-        2 => ((a >> (count - 1)) & 1, 0),
+        0 => {
+            let last = ((src << (count - 1)) >> (width - 1)) & 1;
+            (last, last ^ top)
+        }
+        1 => (
+            (src >> (count - 1)) & 1,
+            u32::from(count == 1) & (signed >> 31),
+        ),
+        2 => ((signed >> (count - 1)) & 1, 0),
         3 => (result & 1, top ^ (result & 1)),
-        _ => (top, top ^ ((result >> 30) & 1)),
+        _ => (top, top ^ ((result >> (width - 2)) & 1)),
     };
     let flags = if kind >= 3 {
         incoming & 0xd4
@@ -1701,7 +1746,10 @@ fn xshift(a: u32, count: u32, kind: u32, incoming: u32) -> (u32, u32) {
             | u32::from(result == 0) << 6
             | top << 7
     };
-    (result, flags | cf | of << 11)
+    (
+        (a & !(mask << shift)) | (result << shift),
+        flags | cf | of << 11,
+    )
 }
 
 /// The x86 condition numbering pairs each predicate with its negation. AF has

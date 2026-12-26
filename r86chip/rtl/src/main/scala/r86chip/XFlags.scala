@@ -35,43 +35,41 @@ object XFlags {
     val of = !logic && sign((lhs ^ result) & Mux(subtract, lhs ^ rhs, ~(lhs ^ rhs)))
     val flags = (cf.asUInt | (pf.asUInt << 2) | (af.asUInt << 4) |
       (zf.asUInt << 6) | (sf.asUInt << 7) | (of.asUInt << 11)).pad(32)
-    // XMERGE uses the same source selection and destination merge, without
-    // publishing either flag value. Keep its selection off the flag path.
-    // Each byte range of the destination takes the result or keeps a.
-    val laneResult = Mux(control(6), rhs, raw)
-    val merged = Cat(
-      Mux(lane === 0.U, laneResult(31, 16), a(31, 16)),
-      Mux(lane === 3.U, laneResult(7, 0), Mux(lane === 2.U, a(15, 8), laneResult(15, 8))),
-      Mux(lane === 3.U, a(7, 0), laneResult(7, 0)))
-    (merged, flags)
+    (Mux(control(6), rhs, raw), flags)
   }
 
-  // One funnel shifter for RV SLL/SRL/SRA and the x86 shifts and rotates.
-  // kind: 0 SHL, 1 SHR, 2 SAR, 3 ROL, 4 ROR; count is 0..31. Left forms shift
-  // the bit-reversed value right. Funnel bit 0 is the last bit shifted out.
-  // Status follows the shared interpreter: shifts define CF/PF/ZF/SF/OF and
-  // clear AF; rotates replace CF/OF only. The caller ignores status when the
-  // count is zero.
-  def shift(a: UInt, count: UInt, kind: UInt, incoming: UInt): (UInt, UInt) = {
+  // One lane writeback for XMERGE, XALU and XSH. Ordinary RV shifts
+  // and XALUI always select lane zero.
+  def merge(a: UInt, result: UInt, lane: UInt): UInt =
+    Cat(Mux(lane === 0.U, result(31, 16), a(31, 16)),
+      Mux(lane === 3.U, result(7, 0), Mux(lane === 2.U, a(15, 8), result(15, 8))),
+      Mux(lane === 3.U, a(7, 0), result(7, 0)))
+
+  // One 32-bit funnel for RV and x86. Repeat the selected lane for a
+  // rotate, sign extend it for SAR, zero extend it for SHL and SHR.
+  // A narrow SHL carries into bit 8 or 16 of the unmasked result.
+  def shift(a: UInt, count: UInt, kind: UInt, lane: UInt, incoming: UInt): (UInt, UInt) = {
     val left = kind === 0.U || kind === 3.U
     val rotate = kind === 3.U || kind === 4.U
-    val x = Mux(left, Reverse(a), a)
-    val fill = Mux(rotate, x, Fill(32, kind === 2.U && a(31)))
+    val byte = Mux(lane === 3.U, a(15, 8), a(7, 0))
+    val sign = Mux(lane(1), byte(7), Mux(lane(0), a(15), a(31)))
+    val extend = kind === 2.U && sign
+    val half = Cat(Mux(lane(1), Mux(rotate, byte, Fill(8, extend)), a(15, 8)), byte)
+    val src = Cat(Mux(lane === 0.U, a(31, 16), Mux(rotate, half, Fill(16, extend))), half)
+    val x = Mux(left, Reverse(src), src)
+    val fill = Mux(rotate, x, Fill(32, extend))
     val funnel = (Cat(fill, x, 0.U(1.W)) >> count)(32, 0)
     val result = Mux(left, Reverse(funnel(32, 1)), funnel(32, 1))
-    val last = funnel(0)
-    val cf = MuxLookup(kind, last)(Seq(3.U -> result(0), 4.U -> result(31)))
-    val of = MuxLookup(kind, false.B)(Seq(
-      0.U -> (last ^ result(31)),
-      1.U -> (count === 1.U && a(31)),
-      3.U -> (result(31) ^ result(0)),
-      4.U -> (result(31) ^ result(30))))
+    val cf = Mux(kind === 0.U && lane.orR, Mux(lane(1), result(8), result(16)), funnel(0))
+    val sf = Mux(lane(1), result(7), Mux(lane(0), result(15), result(31)))
+    val of = Mux(left, cf ^ sf, Mux(rotate, result(31) ^ result(30),
+      kind === 1.U && count === 1.U && sign))
     val pf = !result(7, 0).xorR
-    val zf = result === 0.U
-    val shifted = (cf.asUInt | (pf.asUInt << 2) | (zf.asUInt << 6) |
-      (result(31).asUInt << 7) | (of.asUInt << 11)).pad(32)
-    val rotated = (incoming & "h0d4".U(32.W)) | cf.asUInt | (of.asUInt << 11)
-    (result, Mux(rotate, rotated, shifted))
+    val zf = !result(7, 0).orR && (lane(1) || !result(15, 8).orR) &&
+      (lane.orR || !result(31, 16).orR)
+    val status = (pf.asUInt << 2) | (zf.asUInt << 6) | (sf.asUInt << 7)
+    val flags = Mux(rotate, incoming & "h0d4".U, status) | cf.asUInt | (of.asUInt << 11)
+    (result, flags.pad(32))
   }
 
   def condition(cc: UInt, flags: UInt): Bool = {

@@ -2,7 +2,7 @@
 """Exercise same-core JIT validity, fault boundaries and timer interrupts.
 
 Use a --jit build of tinycore.py as --template. The same RV firmware is run with
-JIT disabled/enabled under the selected ISS/RTL engines. These are synthetic protected-mode
+JIT disabled/enabled on the ISS and optionally on the cached RTL. These are synthetic protected-mode
 guests, distinct from the TinyCore boot gate; each guest checks its own results.
 """
 import argparse
@@ -12,6 +12,8 @@ import os
 import shutil
 import struct
 import subprocess
+
+import system_rtl
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "r86chip/experiments/out/jit-checks"
@@ -34,7 +36,7 @@ PAGING = """
     mov cr0, eax
 """
 SMC = """
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call target
     cmp eax, 1
@@ -42,7 +44,7 @@ SMC = """
     dec ecx
     jnz .warm
     mov byte [target + ALIAS + 1], 7
-    mov ecx, 32
+    mov ecx, 96
 .changed:
     call target
     cmp eax, 7
@@ -61,7 +63,7 @@ REMAP = """
     mov byte [0x9000], 0xb8
     mov dword [0x9001], 2
     mov byte [0x9005], 0xc3
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call 0x8000
     cmp eax, 1
@@ -70,7 +72,7 @@ REMAP = """
     jnz .warm
     mov dword [0x4020], 0x9003
     invlpg [0x8000]
-    mov ecx, 32
+    mov ecx, 96
 .new_mapping:
     call 0x8000
     cmp eax, 2
@@ -80,19 +82,19 @@ REMAP = """
     jmp success
 """
 NEGATIVE = """
-    ; MUL stays interpreted; replacing it must retire a negatively cached entry.
-    mov word [0x8000], 0xe0f7
+    ; BSWAP stays interpreted; replacing it must retire a negatively cached entry.
+    mov word [0x8000], 0xc80f
     mov byte [0x8002], 0xc3
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     mov eax, 7
     call 0x8000
-    cmp eax, 49
+    cmp eax, 0x07000000
     jne fail
     dec ecx
     jnz .warm
     mov word [0x8000], 0x9090
-    mov ecx, 32
+    mov ecx, 96
 .changed:
     mov eax, 7
     call 0x8000
@@ -105,7 +107,7 @@ NEGATIVE = """
 
 IMMEDIATE_BORROW = """
     mov eax, 0x1234ffff
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call target
     jc fail
@@ -145,7 +147,7 @@ def interrupt_tables(vector, handler):
 FAULT = """
     mov dword [0x5800], 0xa003
     mov dword [0xa000], 0x11223344
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call target
     cmp ebx, 0x11223344
@@ -198,7 +200,7 @@ FETCH_FAULT = """
     mov word [0x8ffc], 0xba40
     mov dword [0x8ffe], 0x12345678
     mov byte [0x9002], 0xc3
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     mov eax, 0x7fffffff
     call 0x8ffc
@@ -355,26 +357,26 @@ CASES = {
 
 # Cross-page XJT entries must expire on both explicit and physical remapping.
 CASES["cr3-remap"] = PAGING + REMAP.replace("invlpg [0x8000]", "mov eax, cr3\n    mov cr3, eax")
-# Both MUL and operand-size RET are negative entries on this page. Unlike a
+# Both BSWAP and operand-size RET are negative entries on this page. Unlike a
 # native RET, they never install a jump proof there. INVLPG still expires them.
 CASES["negative-invlpg"] = PAGING + """
-    mov word [0x8000], 0xe0f7
+    mov word [0x8000], 0xc80f
     mov word [0x8002], 0xc366
     mov byte [0x9000], 0xb8
     mov dword [0x9001], 2
     mov word [0x9005], 0xc366
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     mov eax, 7
     call 0x8000
     add esp, 2
-    cmp eax, 49
+    cmp eax, 0x07000000
     jne fail
     dec ecx
     jnz .warm
     mov dword [0x4020], 0x9003
     invlpg [0x8000]
-    mov ecx, 32
+    mov ecx, 96
 .remapped:
     call 0x8000
     add esp, 2
@@ -391,7 +393,7 @@ CASES["a20-remap"] = """
     mov byte [0x108000], 0xb8
     mov dword [0x108001], 2
     mov byte [0x108005], 0xc3
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call 0x108000
     cmp eax, 2
@@ -400,7 +402,7 @@ CASES["a20-remap"] = """
     jnz .warm
     xor eax, eax
     out 0x92, al
-    mov ecx, 32
+    mov ecx, 96
 .alias:
     call 0x108000
     cmp eax, 1
@@ -444,7 +446,7 @@ CASES["based-fs-reload"] = """
     mov dword [0x20080], 0x89abcdef
     mov ax, 0x20
     mov fs, ax
-    mov ecx, 32
+    mov ecx, 96
 .first:
     call target
     cmp edx, 0x12345678
@@ -453,7 +455,7 @@ CASES["based-fs-reload"] = """
     jnz .first
     mov dword [0x6024], 0x00409302
     mov fs, ax
-    mov ecx, 32
+    mov ecx, 96
 .second:
     call target
     cmp edx, 0x89abcdef
@@ -471,7 +473,7 @@ CASES["rmw-write-fault"] = interrupt_tables(14, "fault_handler") + PAGING + """
     mov eax, cr0
     or eax, 0x10000
     mov cr0, eax
-    mov ecx, 32
+    mov ecx, 96
 .warm:
     call target
     dec ecx
@@ -481,7 +483,7 @@ CASES["rmw-write-fault"] = interrupt_tables(14, "fault_handler") + PAGING + """
     call target
     cmp dword [0x10000], 1
     jne fail
-    cmp dword [0xa000], 40
+    cmp dword [0xa000], 104
     jne fail
     jmp success
 target:
@@ -498,7 +500,7 @@ fault_handler:
     jne fail
     cmp dword [esp+4], faulting
     jne fail
-    cmp dword [0xa000], 39
+    cmp dword [0xa000], 103
     jne fail
     push eax
     mov eax, [esp+16]
@@ -514,34 +516,529 @@ fault_handler:
 """
 
 
-# Three same-page entry addresses collide in the two-probe EIP index. Each
-# target is warmed before the next displacement; stale direct links must never
-# call freed/reused native storage. Revisit all three after warming.
+# The high dword of a previously hot pair becomes read-only. Its fault
+# must precede the low store, either register update and ZF publication.
+CASES["cmpxchg8b-high-fault"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov dword [0x5800], 0xa003
+    mov dword [0x5804], 0xb003
+    mov dword [0xaffc], 7
+    mov dword [0xb000], 9
+    mov eax, cr0
+    or eax, 0x10000
+    mov cr0, eax
+    mov esi, 96
+    mov ebx, 7
+    mov ecx, 9
+.warm:
+    call target
+    dec esi
+    jnz .warm
+    mov dword [0x5804], 0xb001
+    invlpg [0x601000]
+    mov ebx, 5
+    mov ecx, 6
+    call target
+    jnz fail
+    cmp dword [0x10000], 1
+    jne fail
+    cmp dword [0xaffc], 5
+    jne fail
+    cmp dword [0xb000], 6
+    jne fail
+    jmp success
+target:
+    mov eax, 7
+    mov edx, 9
+    test eax, eax
+faulting:
+    lock cmpxchg8b [0x600ffc]
+    ret
+fault_handler:
+    cmp eax, 7
+    jne fail
+    cmp edx, 9
+    jne fail
+    cmp dword [esp], 3
+    jne fail
+    cmp dword [esp+4], faulting
+    jne fail
+    test dword [esp+12], 64
+    jnz fail
+    cmp dword [0xaffc], 7
+    jne fail
+    cmp dword [0xb000], 9
+    jne fail
+    mov edi, cr2
+    cmp edi, 0x601000
+    jne fail
+    inc dword [0x10000]
+    mov dword [0x5804], 0xb003
+    invlpg [0x601000]
+    add esp, 4
+    iretd
+"""
+
+# Five entries in the same four-way set. An evicted entry can still have
+# live callers until the arena or its backing page is retired.
 CASES["link-collision"] = """
     mov dword [0x2000], 0xc301c083
-    mov dword [0x2444], 0xc302c083
-    mov dword [0x2888], 0xc303c083
+    mov dword [0x6085], 0xc302c083
+    mov dword [0xa10a], 0xc303c083
+    mov dword [0xe18f], 0xc304c083
+    mov dword [0x12214], 0xc305c083
     xor eax, eax
-    mov edx, 8
+    mov edx, 6
 .round:
-    mov ecx, 32
-.first:
-    call 0x2000
+""" + "".join(f"""
+    mov ecx, 96
+.warm{pc}:
+    call {pc}
     dec ecx
-    jnz .first
-    mov ecx, 32
-.second:
-    call 0x2444
-    dec ecx
-    jnz .second
-    mov ecx, 32
-.third:
-    call 0x2888
-    dec ecx
-    jnz .third
+    jnz .warm{pc}
+""" for pc in (0x2000, 0x6085, 0xa10a, 0xe18f, 0x12214)) + """
     dec edx
     jnz .round
-    cmp eax, 1536
+    cmp eax, 8640
+    jne fail
+    jmp success
+"""
+
+
+# Windows 2000 clears A on a dirty page after a read. Its first store
+# needs a write proof, even though the read mapping can stay resident.
+CASES["first-write-after-clear"] = PAGING + """
+    mov dword [0x5800], 0xa063
+    mov ecx, 96
+.read:
+    mov ebx, [0x600000]
+    dec ecx
+    jnz .read
+    and byte [0x5800], 0xdf
+    mov [0x600000], ebx
+    test byte [0x5800], 0x20
+    jz fail
+    jmp success
+"""
+
+# An interpreted XLAT fills a colliding software row. A stale hardware
+# translation would still read the previous mapping through a linked block.
+CASES["data-eviction"] = PAGING + """
+    mov dword [0x300c], 0xc003
+    mov dword [0xc800], 0xd063
+    mov dword [0x5800], 0xa063
+    mov dword [0xa000], 11
+    mov dword [0xb000], 22
+    mov ecx, 96
+.read:
+    call read
+    cmp edx, 11
+    jne fail
+    dec ecx
+    jnz .read
+    mov dword [0x5800], 0xb063
+    mov ebx, 0xe00000
+    xor eax, eax
+    xlatb
+    call read
+    cmp edx, 22
+    jne fail
+    jmp success
+read:
+    mov edx, [0x600000]
+    ret
+"""
+
+# Win98 loads the same 32-bit expand-down descriptor into SS, DS and ES.
+# Exercise a nonzero lower bound and reject equality at the load itself.
+CASES["expand-down"] = interrupt_tables(13, "fault_handler") + """
+    mov dword [0x6020], 0x0000ee60
+    mov dword [0x6024], 0x00409700
+    mov word [0x6200], 39
+    lgdt [0x6200]
+    mov ax, 0x20
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov edi, 0xee61
+    mov ecx, 96
+.loop:
+    mov dword [es:edi], 0x01234567
+    call read
+    cmp edx, 0x01234567
+    jne fail
+    dec ecx
+    jnz .loop
+    dec edi
+    call read
+    cmp dword [0x10000], 1
+    jne fail
+    jmp success
+read:
+    mov edx, [edi]
+    ret
+fault_handler:
+    cmp dword [esp], 0
+    jne fail
+    cmp dword [esp+4], read
+    jne fail
+    inc dword [0x10000]
+    inc edi
+    add esp, 4
+    iretd
+"""
+
+
+# A warm near RET must leave ESP unchanged on a CS limit fault. The
+# descriptor has D=1 and a byte limit, as opposed to a 16-bit code segment.
+CASES["bounded-cs"] = interrupt_tables(13, "fault_handler") + """
+    mov dword [0x6020], 0x00001fff
+    mov dword [0x6024], 0x00409b00
+    mov word [0x6200], 39
+    lgdt [0x6200]
+    jmp 0x20:bounded
+bounded:
+    mov ecx, 96
+.warm:
+    call target
+    dec ecx
+    jnz .warm
+    push dword 0x2000
+    jmp target
+target:
+    inc ebx
+    ret
+fault_handler:
+    cmp dword [esp], 0
+    jne fail
+    cmp dword [esp+4], target+1
+    jne fail
+    cmp dword [esp+16], 0x2000
+    jne fail
+    cmp ebx, 97
+    jne fail
+    jmp success
+"""
+
+CASES["control-flags"] = """
+    mov ecx, 96
+.loop:
+    stc
+    std
+    pushfd
+    cld
+    clc
+    popfd
+    jnc fail
+    pushfd
+    pop eax
+    and eax, 0x601
+    cmp eax, 0x401
+    jne fail
+    cld
+    sti
+    pushfd
+    cli
+    pop eax
+    test eax, 0x200
+    jz fail
+    dec ecx
+    jnz .loop
+    jmp success
+"""
+
+
+# The displacement is a live fetch on the second page. Rewrite it through
+# the data view and then remove that page on an untaken branch.
+CASES["split-branch"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov word [0x8ffe], 0x850f
+    mov dword [0x9000], 0x10
+    mov byte [0x9004], 0xc3
+    mov word [0x9014], 0xc340
+    mov word [0x9024], 0xc343
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, 96
+.loop:
+    test ecx, ecx
+    call 0x8ffe
+    dec ecx
+    jnz .loop
+    cmp eax, 96
+    jne fail
+    mov dword [0x9000], 0x20
+    test eax, eax
+    call 0x8ffe
+    cmp ebx, 1
+    jne fail
+    mov dword [0x4024], 0
+    invlpg [0x9000]
+    xor ecx, ecx
+    call 0x8ffe
+    cmp ebx, 1
+    jne fail
+    cmp dword [0x10000], 1
+    jne fail
+    jmp success
+fault_handler:
+    cmp dword [esp+4], 0x8ffe
+    jne fail
+    mov eax, cr2
+    cmp eax, 0x9000
+    jne fail
+    inc dword [0x10000]
+    mov dword [0x4024], 0x9003
+    invlpg [0x9000]
+    add esp, 4
+    iretd
+"""
+
+# The ModR/M byte comes from the next code page. Remap that page
+# without touching the opcode, then revoke its execute translation.
+CASES["split-modrm"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov byte [0x8fff], 0x33
+    mov word [0x9000], 0xc3c0
+    mov word [0xa000], 0xc3db
+    mov ecx, 96
+.loop:
+    mov eax, 77
+    mov ebx, 11
+    call 0x8fff
+    test eax, eax
+    jnz fail
+    cmp ebx, 11
+    jne fail
+    dec ecx
+    jnz .loop
+    mov dword [0x4024], 0xa003
+    invlpg [0x9000]
+    mov eax, 77
+    call 0x8fff
+    cmp eax, 77
+    jne fail
+    test ebx, ebx
+    jnz fail
+    mov dword [0x4024], 0
+    invlpg [0x9000]
+    call 0x8fff
+    test eax, eax
+    jnz fail
+    cmp dword [0x10000], 1
+    jne fail
+    jmp success
+fault_handler:
+    cmp dword [esp+4], 0x8fff
+    jne fail
+    cmp eax, 77
+    jne fail
+    mov edi, cr2
+    cmp edi, 0x9000
+    jne fail
+    inc dword [0x10000]
+    mov dword [0x4024], 0x9003
+    invlpg [0x9000]
+    add esp, 4
+    iretd
+"""
+
+# Win2000 clears A on a dirty source page. A REP MOVS bulk miss on
+# the destination walks BOTH pages even when the source is cached.
+CASES["rep-paired-walk"] = PAGING + """
+    mov dword [0x5800], 0xa063
+    mov dword [0x5804], 0xb063
+    mov dword [0xa000], 0xcafebabe
+    mov edx, 96
+.warm:
+    call target
+    dec edx
+    jnz .warm
+    and byte [0x5800], 0xdf
+    invlpg [0x601000]
+    call target
+    test byte [0x5800], 0x20
+    jz fail
+    cmp dword [0xb000], 0xcafebabe
+    jne fail
+    jmp success
+target:
+    cld
+    mov esi, 0x600000
+    mov edi, 0x601000
+    mov ecx, 14
+    rep movsd
+    ret
+"""
+
+# A complete copy or fill updates indices once. Physical overlap and
+# backwards copies retain the interpreter's element ordering.
+CASES["rep-ranges"] = PAGING + """
+    mov edx, 96
+.loop:
+    cld
+    mov edi, 0xa000
+    mov eax, 0x12345678
+    mov ecx, 8
+    rep stosd
+    cmp edi, 0xa020
+    jne fail
+    mov edi, 0xb000
+    mov esi, 0xa000
+    mov ecx, 2
+    rep movsd
+    cmp esi, 0xa008
+    jne fail
+    cmp edi, 0xb008
+    jne fail
+    cmp dword [edi-4], 0x12345678
+    jne fail
+    mov esi, 0xb000
+    mov edi, 0xb001
+    mov ecx, 3
+    rep movsb
+    cmp dword [0xb000], 0x78787878
+    jne fail
+    std
+    mov esi, 0xa002
+    mov edi, 0xb002
+    mov ecx, 2
+    rep movsw
+    cld
+    cmp dword [0xb000], 0x12345678
+    jne fail
+    cmp ecx, 0
+    jne fail
+    dec edx
+    jnz .loop
+    jmp success
+"""
+
+# The second dword faults after one committed element. Resumption
+# must keep the first destination and consume just the remaining count.
+CASES["short-rep-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov dword [0x9000], 7
+    mov dword [0x9004], 11
+    mov edx, 96
+.warm:
+    mov ecx, 2
+    call copy
+    dec edx
+    jnz .warm
+    mov dword [0xaffc], 0
+    mov dword [0xb000], 0
+    mov dword [0x402c], 0
+    invlpg [0xb000]
+    mov ecx, 2
+    call copy
+    test ecx, ecx
+    jnz fail
+    cmp dword [0xaffc], 13
+    jne fail
+    cmp dword [0xb000], 11
+    jne fail
+    mov ecx, 20
+    call copy
+    cmp edi, 0xb04c
+    jne fail
+    jmp success
+copy:
+    mov esi, 0x9000
+    mov edi, 0xaffc
+faulting:
+    rep movsd
+    ret
+fault_handler:
+    cmp dword [esp+4], faulting
+    jne fail
+    cmp ecx, 1
+    jne fail
+    cmp esi, 0x9004
+    jne fail
+    cmp edi, 0xb000
+    jne fail
+    cmp dword [0xaffc], 7
+    jne fail
+    mov dword [0xaffc], 13
+    mov dword [0x402c], 0xb003
+    invlpg [0xb000]
+    add esp, 4
+    iretd
+"""
+
+# A data counter shares a page with code. Cross a 64-byte line with the
+# subsequent edit and execute both an unchanged caller and its changed target.
+CASES["mixed-code-data"] = """
+    mov ecx, 128
+.loop:
+    call caller
+    cmp eax, 1
+    jne fail
+    inc dword [0x1f80]
+    dec ecx
+    jnz .loop
+    mov dword [target-1], 0x0007b890
+    call caller
+    cmp eax, 7
+    jne fail
+    cmp dword [0x1f80], 128
+    jne fail
+    jmp success
+caller:
+    jmp target
+    align 64
+target:
+    mov eax, 1
+    ret
+"""
+
+# A disjoint byte/word/dword store may complete in the bank-0 service
+# without granting W to the whole page. Exercise two physical aliases,
+# a store across a coverage boundary and a later write into translated code.
+CASES["watched-store"] = PAGING + """
+    mov ecx, 128
+.loop:
+    call target
+    cmp eax, 1
+    jne fail
+    mov dword [0x401e3e], 0x11223344
+    mov [0x401e40], cx
+    mov [0x1e41], ah
+    cmp word [0x1e3e], 0x3344
+    jne fail
+    cmp word [0x401e40], cx
+    jne fail
+    mov [0x1e00], ecx
+    dec ecx
+    jnz .loop
+    cmp dword [0x401e00], 1
+    jne fail
+    mov byte [target + 0x400000 + 1], 7
+    call target
+    cmp eax, 7
+    jne fail
+    jmp success
+target:
+    mov eax, 1
+    ret
+"""
+
+# Read and latch the PIT at the guest instruction's time. A full register
+# checksum makes a changed sample or an overwritten high byte observable.
+CASES["pit-samples"] = """
+    mov eax, 0xc0ffee00
+    mov ecx, 128
+    xor ebx, ebx
+.loop:
+    xor al, al
+    out 0x43, al
+    in al, 0x40
+    mov ah, al
+    mov dx, 0x40
+    in al, dx
+    xor ebx, eax
+    rol ebx, 3
+    dec ecx
+    jnz .loop
+    shr eax, 16
+    cmp eax, 0xc0ff
     jne fail
     jmp success
 """
@@ -558,13 +1055,16 @@ def main():
     parser.add_argument("--template", type=Path, default=OUT.parent / "tinycore-jit-checks-template")
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--case", action="append", choices=CASES)
-    parser.add_argument("--engine", action="append", choices=("iss", "rtl"), default=None)
+    parser.add_argument("--engine", choices=("iss", "rtl"), default="iss", help="rtl also checks against the ISS")
+    parser.add_argument("--system", type=Path, help="run both engines using this Vr86_system")
     parser.add_argument("--simulator", type=Path, default=ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release/r86chip-sim")
     args = parser.parse_args()
     template = args.template.resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    engines = args.engine or ["iss", "rtl"]
+    system = args.system
+    if args.engine == "rtl" and system is None:
+        system = template / "sys/obj/Vr86_system"
     results = {}
     for name, body in CASES.items():
         if args.case and name not in args.case:
@@ -594,32 +1094,27 @@ def main():
             target.hardlink_to(guest)
             (directory / "config.bin").write_bytes(struct.pack("<8I", 0x5238364d, 1, 0x1000, 0x90000,
                                                                    128 << 20, 50000, 0, 2 if jit else 0))
-            commands = {
-                "iss": [args.simulator.resolve(), "machine", directory / "firmware.elf", directory, 500000000, 60],
-                "rtl": [template / "obj/Vr86_core", directory, 1000000000, 120],
-            }
-            for engine in engines:
-                command = commands[engine]
-                with (directory / f"{engine}-console.log").open("w") as output:
-                    subprocess.run([str(x) for x in command], check=True, stdout=output, stderr=output)
-                report = json.loads((directory / f"{engine}-run.json").read_text())
-                assert report["status"] == 3 and report["marker"], (name, jit, engine, report)
-                if name == "cold":
-                    assert report["jit_native_steps"] == 0, report
-                elif jit:
-                    assert report["jit_native_steps"] > 100 and report["jit_compiled_blocks"] > 0, report
-                    if name in ("smc", "physical-alias", "negative-cache"):
-                        assert report["jit_invalidations"] > 0, report
-                reports[(jit, engine)] = report
-            if "iss" in engines and "rtl" in engines:
-                for field in ("ram_fnv64", "guest_ram_fnv64", "jit_native_steps", "jit_invocations"):
-                    assert reports[(jit, "iss")][field] == reports[(jit, "rtl")][field], (name, jit, field)
-                assert reports[(jit, "iss")]["rv_instructions"] == reports[(jit, "rtl")]["rv_instructions"] + 1
+            command = [args.simulator.resolve(), "machine", directory / "firmware.elf", directory, "500000000", "60"]
+            with (directory / "iss-console.log").open("w") as output:
+                subprocess.run(command, check=True, stdout=output, stderr=output)
+            report = json.loads((directory / "iss-run.json").read_text())
+            assert report["status"] == 3 and report["marker"], (name, jit, report)
+            if name == "cold":
+                assert report["jit_native_steps"] == 0, report
+            elif jit:
+                assert report["jit_native_steps"] > 100 and report["jit_compiled_blocks"] > 0, report
+                if name in ("smc", "physical-alias", "negative-cache"):
+                    assert report["jit_invalidations"] > 0, report
+                if name in ("mixed-code-data", "watched-store"):
+                    assert report["jit_invalidations"] == 1, report
+            reports[(jit, "iss")] = report
+            if system is not None:
+                reports[(jit, "rtl")] = system_rtl.verify(system, directory, cycles=1_000_000_000)
             (directory / "guest.ram").unlink()
         for field in ("guest_ram_fnv64", "x86_steps", "x86_regs", "eflags", "eip", "tsc"):
-            assert len({str(r[field]) for r in reports.values()}) == 1, (name, field, reports)
+            assert reports[(False, "iss")][field] == reports[(True, "iss")][field], (name, field, reports)
         results[name] = {f"{'jit' if j else 'interp'}-{e}": r for (j, e), r in reports.items()}
-        sample = reports[(True, engines[0])]
+        sample = reports[(True, "iss")]
         print(f"PASS {name}: x86={sample['x86_steps']} native={sample['jit_native_steps']}", flush=True)
         guest.unlink()
         (out / "report.json").write_text(json.dumps(results, indent=2) + "\n")

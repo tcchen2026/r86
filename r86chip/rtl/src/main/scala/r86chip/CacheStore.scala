@@ -31,7 +31,10 @@ class CacheStoreIO(shape: CacheShape, lanes: Int) extends Bundle {
   val word = Output(UInt(32.W))
   val words = Output(Vec(2, UInt(32.W)))
   val sweeping = Output(Bool())
-  val flush = Input(Bool())
+  // Committed data store to a native line. Only the instruction side
+  // listens. The data side already writes the byte lanes in place.
+  val snoop = Input(Bool())
+  val snoop_line = Input(UInt(27.W))
   val row_write = Input(Bool())
   val row_index = Input(UInt(shape.setBits.W))
   val row_value = Input(UInt(shape.rowBits.W))
@@ -42,22 +45,53 @@ class CacheStoreIO(shape: CacheShape, lanes: Int) extends Bundle {
   val word_data = Input(UInt(32.W))
 }
 
-// Storage of one cache in block RAM: an epoch-tagged row of tags per set and
-// `lanes` data RAMs per way. A row that is not live reads as two absent ways.
-// Reads colliding with a write on the same edge are the user's business.
+// Tags are ordinary present bits and physical tags. Reset is the only
+// sweep. A second read port on I tags checks committed stores without
+// competing with fetch. On a match we drop the set. Both copies get the
+// same refill, so the probe can only overestimate what is still resident.
 class CacheStore(shape: CacheShape, lanes: Int) extends Module {
   require(lanes == 1 || lanes == 4)
   val io = IO(new CacheStoreIO(shape, lanes))
-  val tags = new EpochTable(clock, shape.setBits, shape.rowBits)
+  val tags = Module(new BlockRam(shape.setBits, shape.rowBits))
   val width = 32 / lanes
-  val read = Reg(UInt(32.W))
-  read := io.read_addr
-  tags.readIndex := shape.index(io.read_addr)
-  tags.flush := io.flush
-  tags.write := io.row_write
-  tags.writeLive := true.B
-  tags.writeIndex := io.row_index
-  tags.writePayload := io.row_value
+  val read = RegNext(io.read_addr)
+  val sweep = RegInit(true.B)
+  val cursor = RegInit(0.U(shape.setBits.W))
+  when(sweep) {
+    cursor := cursor + 1.U
+    when(cursor.andR) { sweep := false.B }
+  }
+
+  val writing = sweep || io.row_write
+  val index = Mux(sweep, cursor, io.row_index)
+  val value = Mux(sweep, 0.U, io.row_value)
+  val kill = WireDefault(false.B)
+  val killIndex = WireDefault(0.U(shape.setBits.W))
+  if (lanes == 1) {
+    val mirror = Module(new BlockRam(shape.setBits, shape.rowBits))
+    mirror.io.clk := clock
+    mirror.io.read_addr := io.snoop_line(shape.setBits - 1, 0)
+    mirror.io.write_enable := writing
+    mirror.io.write_addr := index
+    mirror.io.write_data := value
+    val line = RegNext(io.snoop_line)
+    val probe = RegNext(io.snoop, false.B)
+    val t = line(25, shape.setBits)
+    val row = mirror.io.read_data
+    kill := probe && (shape.holds(row, 0, t) || shape.holds(row, 1, t))
+    killIndex := line(shape.setBits - 1, 0)
+  }
+  // No stores during reset or a refill. The sequencer samples a row only
+  // after two quiet edges, by which time the last snoop has retired.
+  val wr = writing || kill
+  val wa = Mux(kill, killIndex, index)
+  tags.io.clk := clock
+  tags.io.read_addr := shape.index(io.read_addr)
+  tags.io.write_enable := wr
+  tags.io.write_addr := wa
+  tags.io.write_data := Mux(kill, 0.U, value)
+  // Never accept the RAM's unspecified read-during-write result.
+  val collides = RegNext(wr && wa === shape.index(io.read_addr), true.B)
   val words = (0 until 2).map { w =>
     Cat((0 until lanes).reverse.map { n =>
       val ram = Module(new BlockRam(shape.slotBits, width))
@@ -69,14 +103,13 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
       ram.io.read_data
     })
   }
-  val row = Mux(tags.live, tags.payload, 0.U)
-  // Liveness and the tag comparison are decided side by side.
-  val hits = (0 until 2).map(w => tags.live && shape.holds(tags.payload, w, shape.tag(read)))
+  val row = tags.io.read_data
+  val hits = (0 until 2).map(w => !collides && shape.holds(row, w, shape.tag(read)))
   io.addr := read
   io.row := row
   io.hit := hits(0) || hits(1)
   io.way := hits(1)
   io.words := VecInit(words)
   io.word := Mux(hits(1), words(1), words(0))
-  io.sweeping := tags.sweeping
+  io.sweeping := sweep
 }

@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Compare the translator words on the Chisel core with the gold ISS.
 
-Each fixture is a native image run on `r86chip-sim native` and on rtl.py's
-Verilator core_tb under three bus schedules and Icarus under one four-state
-schedule. The RTL must end with the same
-trap, retired count, RAM and every register it wrote. This checks end state,
-not bus order; rtl.py's event oracle does not model these words.
+Run the images through cache_rtl.py or pass the output of rtl.py --banks 2
+to this driver for a selected schedule. Compare the trap, retired count,
+written registers and RAM after write-back with the Rust ISS.
 
 Fixture environment: guest linear page p is backed by native page
 0x10000 + (p % 16) * 4096. A real RV service handler at 0x0c00 fills a missing
@@ -187,6 +185,16 @@ def cases():
         p.li(1, page); p.emit(r(0x2b, 0, 0, rd=8 + n, rs1=1, rs2=2), i(0x07, 2, 14 + n, 1, 0))
     out.append(("l2", p.finish()))
 
+    # An old first-level copy must not revive when the eight-bit epoch
+    # repeats. The service handler supplies a different page on the miss.
+    p = Program(18)
+    p.li(1, 0x3f000)
+    p.li(2, 0x11003)
+    p.emit(r(0x2b, 1, 0, rs1=1, rs2=2), i(0x07, 2, 8, 1, 0))
+    p.emit(*([r(0x2b, 3, 0)] * 255))
+    p.emit(i(0x07, 2, 9, 1, 0), r(0x2b, 0, 0, rd=10, rs1=1, rs2=2))
+    out.append(("l1-epoch-wrap", p.finish()))
+
     # XALUI, XINC, XDEC and XSH against values at the flag boundaries.
     values = [0, 1, 2, 0xf, 0x10, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0x7fffffff, 0x80000000,
               0xfffffffe, 0xffffffff, 0x12345678, 0x87654321]
@@ -207,20 +215,21 @@ def cases():
                     p.emit(i(0x13, 0, 3, 0, carry), XFLOAD(3), i(0x1b, 7, 8, 1, imm), XFGET(9),
                            r(0x33, 4, 0, rd=20, rs1=20, rs2=8), r(0x33, 0, 0, rd=21, rs1=21, rs2=9))
         out.append((f"alui-{half}", p.finish()))
-    for kind in range(5):
-        p = Program(9)
-        for reg in range(20, 24):
-            p.emit(i(0x13, 0, reg, 0, 0))
-        for value in values:
-            p.li(1, value)
-            for count in list(range(0, 32, 3)) + [1, 31]:
-                p.emit(i(0x13, 0, 3, 0, 0x8d5 if count & 1 else 0), XFLOAD(3),
-                       r(0x3b, kind, 1, rd=8, rs1=1, rs2=count), XFGET(9),
-                       i(0x13, 0, 4, 0, count + 32), r(0x3b, kind, 0, rd=10, rs1=1, rs2=4), XFGET(11),
-                       r(0x33, 4, 0, rd=20, rs1=20, rs2=8), r(0x33, 0, 0, rd=21, rs1=21, rs2=9),
-                       r(0x33, 4, 0, rd=22, rs1=22, rs2=10), r(0x33, 0, 0, rd=23, rs1=23, rs2=11),
-                       i(0x13, 1, 21, 21, 1), i(0x13, 1, 23, 23, 1))
-        out.append((f"shift-{kind}", p.finish()))
+    for lane in range(4):
+        for kind in range(5):
+            p = Program(9)
+            for reg in range(20, 24):
+                p.emit(i(0x13, 0, reg, 0, 0))
+            for value in values:
+                p.li(1, value)
+                for count in [0, 1, 2, 4, 7, 8, 9, 15, 16, 17, 24, 30, 31]:
+                    p.emit(i(0x13, 0, 3, 0, 0x8d5 if count & 1 else 0), XFLOAD(3),
+                           r(0x3b, kind, lane * 2 + 1, rd=8, rs1=1, rs2=count), XFGET(9),
+                           i(0x13, 0, 4, 0, count + 32), r(0x3b, kind, lane * 2, rd=10, rs1=1, rs2=4), XFGET(11),
+                           r(0x33, 4, 0, rd=20, rs1=20, rs2=8), r(0x33, 0, 0, rd=21, rs1=21, rs2=9),
+                           r(0x33, 4, 0, rd=22, rs1=22, rs2=10), r(0x33, 0, 0, rd=23, rs1=23, rs2=11),
+                           i(0x13, 1, 21, 21, 1), i(0x13, 1, 23, 23, 1))
+            out.append((f"shift-{kind}-{lane}", p.finish()))
 
     # Jump table: hit, miss, a colliding EIP, invalidation, flush. x8 counts
     # misses and x10 every probe.
@@ -297,7 +306,7 @@ def cases():
 
     # Reserved encodings stop without effects.
     illegal = [s(0x27, 3, 1, 2, 0), s(0x77, 7, 1, 2, 0), i(0x1b, 7, 8, 1, 2), i(0x1b, 7, 8, 1, 0),
-               r(0x3b, 5, 0, rd=8, rs1=1, rs2=2), r(0x3b, 0, 2, rd=8, rs1=1, rs2=2),
+               r(0x3b, 5, 0, rd=8, rs1=1, rs2=2), r(0x3b, 0, 8, rd=8, rs1=1, rs2=2),
                r(0x6b, 0, 0, rd=1, rs1=1), r(0x6b, 0, 1, rs1=1), r(0x6b, 1, 1, rs1=1, rs2=2),
                r(0x6b, 2, 0, rd=1, rs1=1), r(0x6b, 3, 0, rs1=1), r(0x6b, 5, 0, rd=1, rs1=1),
                r(0x6b, 6, 0, rd=1, rs1=1), r(0x6b, 7, 0), i(0x6b, 4, 0, 0, 0)]
@@ -434,81 +443,22 @@ def benchmarks():
     return out
 
 
-def fnv(data):
-    digest = 0xcbf29ce484222325
-    for byte in data:
-        digest = ((digest ^ byte) * 0x100000001b3) & ((1 << 64) - 1)
-    return digest
-
-
-def run_rtl(executable, path, ram, seed, latency, log_path):
-    log = subprocess.run([*map(str, executable), f"+IMAGE={path.with_suffix('.hex')}", f"+SEED={seed}",
-                          f"+LATENCY={latency}", "+FAULT_PC=ffffffff", f"+RAM_BYTES={len(ram)}"],
-                         text=True, capture_output=True)
-    log_path.write_text(log.stdout + log.stderr)
-    if log.returncode:
-        raise RuntimeError(log.stdout[-3000:] + log.stderr[-2000:])
-    memory = bytearray(ram)
-    registers = [[None] * 32 for _ in range(2)]
-    retired = 0
-    trap = cycles = None
-    for line in log.stdout.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        if parts[0] == "R":
-            retired += 1
-            if int(parts[4], 16):
-                rd = int(parts[5], 16)
-                registers[rd // 32][rd % 32] = int(parts[6], 16)
-        elif parts[0] == "S":
-            address, strobes, data = (int(x, 16) for x in parts[1:4])
-            for n in range(4):
-                if strobes >> n & 1:
-                    memory[address + n] = data >> (8 * n) & 255
-        elif parts[0] == "T":
-            trap = tuple(int(x, 16) for x in parts[1:4])
-        elif parts[0] == "C":
-            cycles = int(parts[1])
-    return registers, memory, retired, trap, cycles
-
-
 def check(name, ram, out, executables, simulator, rows, engine):
-    """Compare every selected schedule, retaining failures without skipping later fixtures."""
+    from cache_rtl import run
+
     path = out / name
     path.with_suffix(".bin").write_bytes(ram)
-    path.with_suffix(".hex").write_text("\n".join(f"{x:02x}" for x in ram) + "\n")
-    gold = json.loads(subprocess.run([str(simulator), "native", str(path.with_suffix(".bin"))],
-                                     text=True, capture_output=True, check=True).stdout)
+    path.with_suffix(".hex").write_text("".join(f"{x:02x}\n" for x in ram))
+    gold = json.loads(subprocess.check_output([simulator, "native", path.with_suffix(".bin")]))
     summary = None
-    schedules = (("verilator", 1, 0), ("verilator", 2, 7),
-                 ("verilator", 0x8632, 7), ("iverilog", 0x8632, 7))
-    for simulator_name, seed, latency in schedules:
-        if engine not in ("all", simulator_name):
+    for key, seed, latency in (("verilator", 1, 0), ("verilator", 2, 7), ("iverilog", 0x8632, 7)):
+        if engine not in ("all", key):
             continue
-        label = f"{name} {simulator_name} seed={seed} latency={latency}"
-        log_path = out / f"{name}-{simulator_name}-s{seed}.log"
-        row = dict(fixture=name, engine=simulator_name, seed=seed, latency=latency, log=str(log_path))
-        try:
-            registers, memory, retired, trap, cycles = run_rtl(
-                executables[simulator_name], path, ram, seed, latency, log_path)
-            assert trap == (gold["pc"], gold["cause"], gold["value"]), (
-                "trap", trap, (gold["pc"], gold["cause"], gold["value"]))
-            assert retired == gold["retired_native"], ("retired", retired, gold["retired_native"])
-            for bank in range(2):
-                for reg, value in enumerate(registers[bank]):
-                    if value is not None:
-                        assert value == gold["registers"][bank][reg], (
-                            "register", bank, reg, hex(value), hex(gold["registers"][bank][reg]))
-            assert f"{fnv(memory):016x}" == gold["ram_fnv64"], (
-                "memory", f"{fnv(memory):016x}", gold["ram_fnv64"])
-            row.update(passed=True, retired=retired, cycles=cycles)
-            if latency == 0:
-                summary = (retired, cycles)
-        except (RuntimeError, AssertionError, ValueError) as error:
-            row.update(passed=False, error=str(error))
-            print(f"FAIL {label}: {error}", flush=True)
-        rows.append(row)
+        cycles, retired, requests = run(executables[key], path, gold, ram, latency, int(latency != 0), seed)
+        rows.append(dict(fixture=name, engine=key, seed=seed, latency=latency, retired=retired,
+                         cycles=cycles, requests=requests))
+        if latency == 0:
+            summary = (retired, cycles)
     return gold, *(summary or (None, None))
 
 
@@ -516,23 +466,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rtl", type=Path, required=True)
     parser.add_argument("--simulator", type=Path, required=True)
-    parser.add_argument("--banks", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--banks", type=int, choices=(2,), default=2)
     parser.add_argument("--only")
-    parser.add_argument("--engine", choices=("all", "verilator", "iverilog"), default="all")
+    parser.add_argument("--engine", choices=("all", "verilator", "iverilog"), default="verilator")
     parser.add_argument("--bench", action="store_true", help="only the hand-translated loops")
     args = parser.parse_args()
     out = args.rtl / "xlate"
     out.mkdir(exist_ok=True)
-    executables = {"verilator": [args.rtl / f"b{args.banks}/obj/Vcore_tb"],
-                   "iverilog": ["vvp", args.rtl / f"b{args.banks}/core.vvp"]}
+    executables = {"verilator": args.rtl / "b2/obj/Vsystem_tb", "iverilog": args.rtl / "b2/system.vvp"}
     rows = []
     for name, ram in ([] if args.bench else cases()):
         if args.only and args.only not in name:
             continue
         start = len(rows)
         gold, retired, cycles = check(name, ram, out, executables, args.simulator, rows, args.engine)
-        passed = sum(row["passed"] for row in rows[start:])
-        print(f"{name}: {passed}/{len(rows) - start} schedules pass, ISS retired {gold['retired_native']}, "
+        passed = len(rows) - start
+        print(f"{name}: {passed} schedules pass, ISS retired {gold['retired_native']}, "
               f"services {gold['registers'][0][26]}, stop pc={gold['pc']:x} cause={gold['cause']}", flush=True)
     # Cost of generated code alone: the difference between two iteration
     # counts removes setup, the reset sweep and the exit.
@@ -549,13 +498,12 @@ def main():
         if len(points) != 2:
             continue
         x86, words, clocks = (points[1][n] - points[0][n] for n in range(3))
-        print(f"bench {name}: {words / x86:.2f} native words and {clocks / x86:.2f} zero-wait clocks "
+        print(f"bench {name}: {words / x86:.2f} native words and {clocks / x86:.2f} cached clocks "
               f"per x86 instruction ({x86} x86, {words} words, {clocks} clocks)\n  {source}")
     (out / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
-    failures = sum(not row["passed"] for row in rows)
-    print(f"{'FAIL' if failures else 'PASS'}: {len(rows) - failures}/{len(rows)} RTL runs")
-    if failures:
-        raise SystemExit(1)
+    if not rows:
+        parser.error("no matching fixtures")
+    print(f"PASS {len(rows)} RTL runs")
 
 
 if __name__ == "__main__":

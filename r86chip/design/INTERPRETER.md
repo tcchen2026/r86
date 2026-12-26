@@ -5,14 +5,9 @@ execution; no decoded-instruction cache**. The current objective is an average
 of **at most 20 retired native instructions per completed interpreted x86
 instruction**, for representative 32-bit protected-mode OS work. Follow
 [different instructions, different views](ADDRESS_SPACE.md#different-instructions-different-views).
-The existing JIT remains a separate execution
-tier. Retain the approximately 10K-LUT4 budget including core, small guest TLB
-and cache controllers; prioritize useful acceleration over expensive throughput
-features. This document is an assessment; implemented slices are identified
-explicitly. The [TLB/window probe](TLB.md) and dedicated
-[guest memory/context/service operations](GUEST_MEMORY.md) exist in ISS and
-Chisel. The complete accelerated interpreter is still unfinished. The
-[ISS](../sim/rv32.rs) defines current instructions.
+Measure JIT execution separately. Keep the core and caches inside the
+[project budget](../README.md). The [ISS](../sim/rv32.rs) defines the
+native leaves and the [guest-memory interface](GUEST_MEMORY.md).
 
 ## Performance objective and acceptance
 
@@ -54,9 +49,7 @@ total retired native instructions / total completed interpreted x86 instructions
   Hardware coverage is optional for rare modes; their software cost still counts
   when they occur in a measured workload.
 - Report RTL clocks, service frequency, coverage and synthesis resources as
-  well as native word counts. Keep the approximately 10K-LUT scope for core,
-  small TLB and cache controllers. Instruction-count success alone proves neither
-  timing closure nor 100 x86 MIPS; do not conceal unbounded work inside an opcode.
+  well as native word counts. Report the complete latency of each operation.
 - Use **256 KiB** as an initial linked native interpreter size target, including
   cold paths. The subsequent user direction is to select code
   growth by demonstrated benefit, rather than enforce this cap through slower
@@ -151,14 +144,9 @@ same address helper with its original EIP. Address-size 16 and POP-memory's
 explicit updated-ESP calculation retain their software implementation. The
 [ISS contract and tests](../sim/ea_tests.rs) define the supported scope; a retired custom word is not a single clock.
 
-[Current software evidence](../experiments/INTERPRETER.md) records paired builds,
-ISS/one-bank RTL checks and costs. The retired two-loop experiment
-measured 473.22 versus 168.07 native words/completed x86 on the same early
-TinyCore prefix. The replacement removes that handoff. Subsequent measurements
-track loop restructuring and XLD integration against separately preserved,
-matched controls. They have not delivered the 20-word target. The early TinyCore
-prefix is a startup diagnostic, not the fixed acceptance corpus. Optimize the one
-interpreter using workload and linked-code evidence before extending the ISA.
+[interpreter_checks.py](../experiments/interpreter_checks.py) pairs the
+software and native builds. The startup measurements in [JIT_COST.md](../experiments/JIT_COST.md)
+cover a bounded prefix. The complete interpreter goal remains open.
 
 The new chip firmware has a completion count distinct from `Machine::step_count()`
 or `BatchResult::ran`. The existing shared loop charges attempts, including
@@ -203,65 +191,18 @@ RV32 build to avoid
 its measured call spills; its existing operation and fault/flag commit order
 remain shared.
 
-## What the current interpreter costs
+## Measuring the interpreter
 
-[interpreter_cost.py](../experiments/interpreter_cost.py) runs actual RV firmware
-with JIT disabled. Each flat protected-mode guest enables paging, then loops over
-32 selected instructions and one jump. Subtracting 10,000-step from 43,000-step
-native counts cancels common setup and covers exactly 1,000 loop iterations.
-Software fetching/decoding, dispatch, semantics and runtime work remain counted.
+[interpreter_cost.py](../experiments/interpreter_cost.py) subtracts matched
+paging-enabled guest loop endpoints with translation disabled. Include
+all helper work. A fast arithmetic body alone cannot establish the cost of
+fresh decode, operand access, dispatch or exception handling.
 
-Current headline numbers are in the [r86chip README](../README.md); this
-section does not duplicate them. These are synthetic diagnoses, not an OS-weighted
-average: paging is on, code/data fit the caches, IF is clear, and no translated
-block runs. Both builds include completion counters. Measure a supplied binary
-without a runtime engine switch:
-
-```sh
-python3 r86chip/experiments/interpreter_cost.py --firmware r86chip/experiments/out/interpreter/native/firmware.elf
-```
-
-Even NOP is expensive, so flag arithmetic or data TLB acceleration alone cannot
-deliver the target. Keep one owner for guest state and explicitly budget
-fetching, decoding, operand access, dispatch and boundary
-accounting. Improve that one loop; do not add a second interpreter to bypass its costs.
-
-## Software-filled guest TLB — required in the intended accelerated path
-
-Start with a small hardware lookup and software refill, not a general hardware
-x86 page-table walker. It caches guest linear-page to eligible native-RAM-page
-access, qualified for the current guest context. This is x86 translation metadata,
-not a RISC-V Sv32 MMU and not cached decoded code.
-
-- Software uses the shared x86 paging/segment semantics to qualify fills,
-  including privilege/WP permissions, required A/D effects and RAM classification.
-  A hit checks its tag/context, access rights, range and code-watch state before
-  performing the data access. Segment checks cannot disappear merely because
-  the accelerated workload uses 32-bit code segments.
-- Misses, unresolved permissions/A-D work, MMIO, unsupported splits and watched
-  writes return to software before irreversible effects. A miss is not itself
-  an x86 page fault. Software produces the correct fault/CR2/error code or fills
-  an eligible mapping. MMIO must execute exactly once.
-- CR3/control/privilege changes, INVLPG and mapping reuse need explicit invalidation
-  or context qualification. Code watches use guest physical identity so aliases,
-  interpreter writes and other physical writers cannot bypass SMC invalidation.
-- For RMW, qualify write intent before reading eligible RAM. Preserve old GPRs
-  and flags until the final possible guest fault has passed. The current pending
-  status mechanism is useful but does not implement a checked store or general
-  guest commit. Follow [RUNTIME.md](RUNTIME.md) and [CODE_CACHE.md](CODE_CACHE.md).
-
-The initial probe uses
-16 direct-mapped entries and an explicit service result, with a native backing
-window checked at fill time. The subsequent
-[guest-memory extension](GUEST_MEMORY.md) adds access-context and segment proofs,
-checked memory operations and same-bank service. The current implementation
-retains the data capacity and adds a small separate fetch table; the
-[ISS](../sim/rv32.rs) defines its geometry and all-view invalidation. See
-[ADDRESS_SPACE.md](ADDRESS_SPACE.md) for native versus guest addresses, the
-state-qualified XLD/XSW path and the single-bank interpreter direction.
-Compare working-set conflicts before selecting the final table geometry;
-a large fully associative table is not assumed.
-Cache arrays remain BSRAM, and DDR/peripherals remain outside the budget.
+[Guest memory](GUEST_MEMORY.md) describes data, fetch and permission
+lifetimes. The [cached pipeline](RTL.md) has a small distributed data
+replica backed by block RAM. Keep invalidation, RMW qualification, precise
+faults and write tracking in every comparison. Check whole-machine costs
+against [the acceptance corpus](../experiments/workloads/interpreter-corpus.json).
 
 ## Budget fresh-byte decoding before adding hardware
 
@@ -296,9 +237,7 @@ belong in the average: 90% at 10 words plus 10% at 100 averages
 19; 85% at 10 plus 15% at 100 averages 23.5. Measure workload frequencies and
 complete service costs, rather than selecting only cheap instructions.
 
-At an assumed 300 MHz, 100 million x86 instructions/s allows only 3 clocks per
-x86 instruction for all work. Twenty native words at the measured 1.34
-clocks/word (zero-wait RAM) already take about 27 clocks. The instruction
-budget and throughput target therefore cannot be treated as interchangeable.
-No routed 300 MHz result exists. Keep both metrics and resource measurements
-visible; do not inflate an opcode's hidden work merely to reduce the word count.
+At 300 MHz a target of 100 million x86 instructions per second would
+allow three clocks per instruction. On a single-issue core twenty retired
+words alone require at least twenty clocks. Keep the throughput, frequency
+and interpreter instruction-count goals separate.

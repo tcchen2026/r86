@@ -19,9 +19,8 @@ pub struct TlbStats {
     // collision respectively. Equal mappings can still revoke permissions.
     pub(super) same_mapping_rights: [[u64; 8]; 8],
     pub(super) collision_rights: [[u64; 8]; 8],
-    // Each row is a histogram of valid entries removed (0..=20). Counting the
-    // zero column matters: a flush instruction need not evict anything.
-    pub(super) invalidation: [[u64; 21]; 4],
+    // Include empty flushes and simultaneous eviction of both full tables.
+    pub(super) invalidation: [Vec<u64>; 4],
 }
 
 impl TlbStats {
@@ -75,6 +74,9 @@ impl TlbStats {
     }
 
     pub(super) fn invalidate(&mut self, kind: usize, removed: usize) {
+        if self.invalidation[kind].is_empty() {
+            self.invalidation[kind].resize(super::DATA_ROWS + super::FETCH_ROWS + 1, 0);
+        }
         self.invalidation[kind][removed] += 1;
     }
 

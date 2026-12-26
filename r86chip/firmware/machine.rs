@@ -7,6 +7,8 @@ mod abi;
 
 #[cfg(target_arch = "riscv32")]
 mod machine_runtime;
+#[cfg(all(target_arch = "riscv32", feature = "mcu", feature = "r86chip"))]
+mod pc;
 
 #[cfg(all(not(target_arch = "riscv32"), not(feature = "host")))]
 fn main() {
@@ -25,11 +27,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 4 {
         return Err(
-            "usage: r86chip-machine TINYCORE.iso OUTPUT_DIRECTORY X86_STEP_LIMIT [--reference] [--lua-tree DIR] [--jit] [--boundaries]"
+            "usage: r86chip-machine TINYCORE.iso OUTPUT_DIRECTORY X86_STEP_LIMIT [--reference] [--prefix] [--lua-tree DIR] [--jit] [--boundaries]"
                 .into(),
         );
     }
     let mut reference = false;
+    let mut prefix = false;
     let mut jit = false;
     let mut boundaries = false;
     let mut lua_tree = None;
@@ -37,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(option) = options.next() {
         match option.as_str() {
             "--reference" => reference = true,
+            "--prefix" => prefix = true,
             "--jit" => jit = true,
             "--boundaries" => boundaries = true,
             "--lua-tree" => lua_tree = Some(options.next().ok_or("--lua-tree requires a path")?),
@@ -178,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         fs::write(out.join("host-run.json"), &result)?;
         print!("{result}");
-        if !passed {
+        if !passed && !(prefix && machine.step_count() == limit) {
             return Err("host reference did not reach boot marker".into());
         }
     }

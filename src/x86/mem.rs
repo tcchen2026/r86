@@ -668,7 +668,7 @@ pub trait Bus {
     }
 
     /// A64 and RV32 reverse-alias bookkeeping at a write grant, never on a cache hit.
-    #[cfg(any(a64_jit, rv32_jit))]
+    #[cfg(any(a64_jit, rv32_jit, chip_jit))]
     fn cached_write_translation_granted(&self, _linear: LinearAddr, _backing: BackingToken) {}
 
     /// Cache notification after a successful walk. As with native-read hooks,

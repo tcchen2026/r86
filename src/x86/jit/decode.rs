@@ -648,7 +648,7 @@ impl Reader<'_> {
         ))
     }
 
-    fn instruction<const ARM11: bool>(&mut self, eip: u32) -> Option<Instruction> {
+    fn instruction<const ARM11: bool, const CHIP: bool>(&mut self, eip: u32) -> Option<Instruction> {
         let start = self.at;
         let mut bits = if self.code16 { 16 } else { 32 };
         self.address16 = self.code16;
@@ -663,7 +663,7 @@ impl Reader<'_> {
             }
             match self.byte()? {
                 0x66 if self.code16 || bits == 32 => bits = if self.code16 { 32 } else { 16 },
-                0x67 if self.code16 => self.address16 = false,
+                0x67 if self.code16 || CHIP => self.address16 = !self.code16,
                 0x26 => segment = Some(SegmentReg::Es),
                 0x2e => segment = Some(SegmentReg::Cs),
                 0x36 => segment = Some(SegmentReg::Ss),
@@ -683,9 +683,9 @@ impl Reader<'_> {
         }
         // ARM11 and RV32 lower single LODS/STOS with SI/DI. Their other
         // strings, including address-size overrides, use the interpreter.
-        if self.code16
+        if (self.code16 || CHIP && self.address16)
             && matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf)
-            && !((ARM11 || cfg!(rv32_jit))
+            && !(!CHIP && (ARM11 || cfg!(rv32_jit))
                 && self.address16
                 && !repeat
                 && matches!(opcode, 0xaa..=0xad))
@@ -1379,31 +1379,71 @@ impl Reader<'_> {
     }
 }
 
+/// Chip firmware can service these unprefixed PM32 boundaries with resident
+/// registers. Leave all other forms, including LOCK, to ordinary decoding.
+#[cfg(feature = "r86chip")]
+pub(crate) enum ChipService {
+    Invlpg(Address),
+    Rdtsc,
+    In(Option<u8>),
+    Out(u8),
+}
+
+#[cfg(feature = "r86chip")]
+pub(crate) fn chip_service(bytes: &[u8]) -> Option<(ChipService, usize)> {
+    match bytes {
+        [0xec, ..] => Some((ChipService::In(None), 1)),
+        [0xe4, port, ..] => Some((ChipService::In(Some(*port)), 2)),
+        [0xe6, port @ (0x20 | 0x21 | 0x43 | 0xa0 | 0xa1), ..] => Some((ChipService::Out(*port), 2)),
+        [0x0f, 0x31, ..] => Some((ChipService::Rdtsc, 2)),
+        [0x0f, 0x01, ..] => {
+            let mut reader = Reader {
+                bytes,
+                at: 2,
+                extended: false,
+                code16: false,
+                address16: false,
+            };
+            let (Value::Memory { address, .. }, _, 7) = reader.read_modrm(32, None)? else {
+                return None;
+            };
+            Some((ChipService::Invlpg(address), reader.at))
+        }
+        _ => None,
+    }
+}
+
 pub fn block(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block::<false>(bytes, eip, limit, false, false)
+    read_block::<false, false>(bytes, eip, limit, false, false)
 }
 
 /// As `block`, plus the operations lowered by AArch64 and Thumb-2.
 pub fn block_extended(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block::<false>(bytes, eip, limit, true, false)
+    read_block::<false, false>(bytes, eip, limit, true, false)
+}
+
+/// Chip PM32 also lowers 67h memory operands with a wrapped offset.
+#[cfg(feature = "r86chip")]
+pub(crate) fn block_chip(bytes: &[u8], eip: u32, limit: usize) -> Block {
+    read_block::<false, true>(bytes, eip, limit, true, false)
 }
 
 /// Protected-mode 16-bit defaults with string operations left to the interpreter.
 pub fn block_code16(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block::<false>(bytes, eip, limit, true, true)
+    read_block::<false, false>(bytes, eip, limit, true, true)
 }
 
 #[cfg(all(target_arch = "arm", not(feature = "jit-t32")))]
 pub(super) fn block_arm(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block::<true>(bytes, eip, limit, false, false)
+    read_block::<true, false>(bytes, eip, limit, false, false)
 }
 
 #[cfg(all(target_arch = "arm", not(feature = "jit-t32")))]
 pub(super) fn block_arm_code16(bytes: &[u8], eip: u32, limit: usize) -> Block {
-    read_block::<true>(bytes, eip, limit, true, true)
+    read_block::<true, false>(bytes, eip, limit, true, true)
 }
 
-fn read_block<const ARM11: bool>(
+fn read_block<const ARM11: bool, const CHIP: bool>(
     bytes: &[u8],
     eip: u32,
     limit: usize,
@@ -1423,7 +1463,7 @@ fn read_block<const ARM11: bool>(
     };
     let mut pc = eip;
     for _ in 0..limit {
-        let Some(instruction) = reader.instruction::<ARM11>(pc) else {
+        let Some(instruction) = reader.instruction::<ARM11, CHIP>(pc) else {
             break;
         };
         if result.instructions.is_empty() {

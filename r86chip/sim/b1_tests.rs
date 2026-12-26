@@ -3,6 +3,7 @@ use super::{
     rv32::{Cause, Core},
 };
 use r86::chipjit::compile;
+use r86::x86::jit::rv32::store;
 #[path = "../jit/cache.rs"]
 mod cache;
 use r86::x86::{Bus, Cpu, Interpreter, MemError, PhysAddr};
@@ -107,6 +108,10 @@ fn native_fixture(
         );
     }
     word(&mut core, &mut memory, i(0x7b, 7, 16, 1, 0), 0x1000, 0);
+    let step = if flags & 0x400 != 0 { u32::MAX } else { 1 };
+    word(&mut core, &mut memory, i(0x7b, 7, 17, 1, 0), step, 0);
+    word(&mut core, &mut memory, i(0x7b, 7, 18, 1, 0), flags, 0);
+    word(&mut core, &mut memory, i(0x7b, 7, 19, 1, 0), 0x257fd5, 0);
     word(&mut core, &mut memory, i(0x0b, 4, 0, 1, 0), flags, 0);
     word(&mut core, &mut memory, i(0x6b, 5, 0, 1, 0), ticks, 0);
     words(&mut memory, 0x1000, &[i(0x7b, 4, 0, 10, 0), 0x00100073]);
@@ -125,7 +130,8 @@ fn differential_memory(
     data: &[(usize, u32)],
     bases: [u32; 6],
 ) {
-    let block = compile::block(bytes, 0x1000, bases[1], limit).expect("nonempty native block");
+    let block =
+        compile::block(bytes, 0x1000, bases[1], u32::MAX, limit).expect("nonempty native block");
     let mut oracle = Cpu::new();
     oracle.enter_protected_flat(0x1000, 0);
     oracle.regs = regs;
@@ -175,7 +181,7 @@ fn differential_memory(
         &mut native,
         &mut memory,
         i(0x0b, 5, 3, 1, 0),
-        initial_flags,
+        banks[1][18],
         0,
     );
     assert_eq!(
@@ -358,26 +364,26 @@ fn b1_sign_extended_immediates_use_guest_width_for_carry_and_borrow() {
 #[test]
 fn b1_native_stops_before_unsupported_and_instruction_limits() {
     for bytes in [
-        &[0xf7, 0xe0][..], // MUL remains interpreted.
-        &[0xf7, 0xf0],     // DIV remains interpreted.
+        &[0x66, 0xf7, 0xe0][..], // Word MUL and DIV remain interpreted.
+        &[0x66, 0xf7, 0xf0],
         &[0xcd, 0x80],
-        &[0xfb],
+        &[0x0f, 0x20, 0xc0],
         &[0xf4],
-        &[0xd0, 0xe0],
+        &[0xd0, 0xd0], // RCL AL, 1.
     ] {
         assert!(
-            compile::block(bytes, 0x1000, 0, 16).is_none(),
+            compile::block(bytes, 0x1000, 0, u32::MAX, 16).is_none(),
             "{bytes:02x?}"
         );
         let mut prefix = vec![0x40];
         prefix.extend_from_slice(bytes);
-        let block = compile::block(&prefix, 0x1000, 0, 16).unwrap();
+        let block = compile::block(&prefix, 0x1000, 0, u32::MAX, 16).unwrap();
         assert_eq!((block.instructions, block.source_bytes), (1, 1));
         differential(&prefix, [0; 8], 0x202, 16);
     }
-    assert!(compile::block(&[0x90], 0x1000, 0, 0).is_none());
+    assert!(compile::block(&[0x90], 0x1000, 0, u32::MAX, 0).is_none());
     assert_eq!(
-        compile::block(&[0x40; 32], 0x1000, 0, 100)
+        compile::block(&[0x40; 32], 0x1000, 0, u32::MAX, 100)
             .unwrap()
             .instructions,
         32
@@ -528,6 +534,35 @@ fn b1_memory_mov_extend_alu_and_stack_match_interpreter() {
 }
 
 #[test]
+fn b1_shifts_preserve_neighbour_bytes_and_read_zero_count_memory() {
+    for count in [0, 1, 4, 8, 16, 17, 31, 32, 255] {
+        let regs = [
+            0x4080,
+            0xa53c8100 | u32::from(count),
+            0xabcd0180,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for bytes in [
+            &[0xd0, 0xe9][..],
+            &[0xc0, 0xea, count],
+            &[0xd2, 0xfd],
+            &[0xd2, 0xc1],
+            &[0x66, 0xd3, 0xca],
+            &[0x66, 0xc1, 0xe2, count],
+            &[0xc0, 0x38, count],
+            &[0x66, 0xc1, 0x20, count],
+            &[0xc1, 0x28, count],
+        ] {
+            differential_memory(bytes, regs, 0xad7, 16, &[(0x4080, 0xdead81ff)], [0; 6]);
+        }
+    }
+}
+
+#[test]
 fn b1_dword_shifts_rotates_and_setcc_match_interpreter() {
     for group in [0, 1, 4, 5, 7] {
         for count in [0, 1, 2, 7, 16, 31, 32, 33, 255] {
@@ -579,9 +614,9 @@ fn b1_call_jump_return_and_stack_aliases_match_interpreter() {
     // The hardware return stack returns into the caller's adjacent stable stub,
     // which dispatches the return block without copying any guest registers.
     let code = [0xe8, 4, 0, 0, 0, 0x83, 0xc0, 2, 0xf4, 0x83, 0xc0, 3, 0xc3];
-    let entry = compile::block(&code, 0x1000, 0, 16).unwrap();
-    let target = compile::block(&code[9..], 0x1009, 0, 16).unwrap();
-    let ret = compile::block(&code[5..9], 0x1005, 0, 16).unwrap();
+    let entry = compile::block(&code, 0x1000, 0, u32::MAX, 16).unwrap();
+    let target = compile::block(&code[9..], 0x1009, 0, u32::MAX, 16).unwrap();
+    let ret = compile::block(&code[5..9], 0x1005, 0, u32::MAX, 16).unwrap();
     let regs = [7, 0, 0, 0, 0x4800, 0, 0, 0];
     let mut ram = vec![0; 65536];
     ram[0x1000..0x1000 + code.len()].copy_from_slice(&code);
@@ -630,7 +665,7 @@ fn b1_direct_miss_footer_qualifies_based_cs_and_names_patch() {
     // A based CS puts the source and target on different linear pages even
     // though their EIPs share a page. The runtime must not make a direct link.
     let code = [0xe9, 0xfb, 0x00, 0, 0]; // 1000 -> 1100
-    let block = compile::block(&code, 0x1000, 0xff0, 16).unwrap();
+    let block = compile::block(&code, 0x1000, 0xff0, u32::MAX, 16).unwrap();
     let footer = *block.words.last().unwrap();
     assert_eq!(footer & !4095, 0x1000);
     assert_eq!(0x1100u32.wrapping_add(0xff0) & !4095, 0x2000);
@@ -639,14 +674,14 @@ fn b1_direct_miss_footer_qualifies_based_cs_and_names_patch() {
         block.links[0].start
     );
     // An indirect exit has no patch address, but keeps the source page tag.
-    let indirect = compile::block(&[0xff, 0xe0], 0x1000, 0xff0, 16).unwrap();
+    let indirect = compile::block(&[0xff, 0xe0], 0x1000, 0xff0, u32::MAX, 16).unwrap();
     assert_eq!(*indirect.words.last().unwrap(), 0x1000);
 }
 
 #[test]
 fn b1_tick_and_service_keep_precise_instruction_boundaries() {
     let code = [0x40, 0x01, 0x0b, 0x42]; // INC; ADD [EBX],ECX; INC
-    let block = compile::block(&code, 0x1000, 0, 16).unwrap();
+    let block = compile::block(&code, 0x1000, 0, u32::MAX, 16).unwrap();
     let regs = [0x7fffffff, 1, 7, 0x4080, 0x4800, 0, 0, 0];
     for ticks in [0, 2] {
         let (mut core, mut memory) =
@@ -687,4 +722,337 @@ fn b1_tick_and_service_keep_precise_instruction_boundaries() {
     assert_eq!((site.eip, site.index), (0x1001, 1));
     word(&mut core, &mut memory, i(0x0b, 5, 3, 1, 0), 0x203, 0);
     assert_eq!(core.x[3] & 0x8d5, 0x895);
+}
+
+#[test]
+fn b1_rv32_integer_forms_preserve_aliases_and_status() {
+    let mut seed = 0x12345678;
+    for x in [0, 1, 2, u32::MAX, 0x80000000, 0x7fffffff, 0xfedcba98] {
+        let mut regs = core::array::from_fn(|_| random(&mut seed));
+        regs[0] = x;
+        regs[1] = x;
+        regs[3] = 0x4000;
+        regs[4] = 0x4800;
+        regs[5] = 0x4900;
+        for flags in [2, 0x8d7] {
+            for bytes in [
+                &[0x6b, 0xc0, 0xff][..],
+                &[0x69, 0xd0, 0x78, 0x56, 0x34, 0x12],
+                &[0x0f, 0xaf, 0xc0],
+                &[0x0f, 0xaf, 0x03],
+                &[0x6b, 0x1b, 0x7f],
+                &[0x0f, 0x44, 0x03],
+                &[0x66, 0x0f, 0x45, 0xc2],
+                &[0x99],
+                &[0x66, 0x99],
+                &[0xc9],
+                &[0x66, 0x54],
+                &[0x66, 0x5c],
+                &[0x86, 0xc4],
+                &[0x86, 0x23],
+                &[0x87, 0x1b],
+                &[0x91],
+                &[0xf5],
+                &[0xf8],
+                &[0xf9],
+                &[0xe0, 0x22],
+                &[0xe1, 0x22],
+                &[0xe2, 0x22],
+                &[0xe3, 0x22],
+            ] {
+                differential_memory(
+                    bytes,
+                    regs,
+                    flags,
+                    1,
+                    &[(0x4000, x), (0x4800, x), (0x4900, x)],
+                    [0; 6],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_scalar_strings_use_live_direction_and_source_segment() {
+    let regs = [0x87654321, 3, 0, 0, 0x4800, 0, 0x4000, 0x5000];
+    let bases = [0x1000, 0, 0, 0x2000, 0x3000, 0];
+    for bytes in [
+        &[0xa4][..],
+        &[0x64, 0x66, 0xa5],
+        &[0xfd, 0xa5],
+        &[0xfc, 0xa5],
+        &[0xaa],
+        &[0x66, 0xab],
+        &[0xfd, 0xab],
+        &[0x64, 0xac],
+        &[0xad],
+        &[0xa6],
+        &[0x64, 0xa6],
+        &[0xae],
+        &[0xaf],
+    ] {
+        for flags in [2, 0xcd7] {
+            differential_memory(
+                bytes,
+                regs,
+                flags,
+                4,
+                &[(0x6000, 0x8011fefd), (0x7000, 0x12345678)],
+                bases,
+            );
+        }
+    }
+    // Zero count must also skip the firmware service, even with DF set.
+    let mut empty = regs;
+    empty[1] = 0;
+    empty[6] = !0;
+    empty[7] = !0;
+    for bytes in [&[0xf3, 0xa5][..], &[0x64, 0xf3, 0xa4], &[0x66, 0xf3, 0xab]] {
+        differential_memory(bytes, empty, 0xcd7, 1, &[], bases);
+    }
+}
+
+#[test]
+fn b1_system_boundaries_require_complete_valid_operands() {
+    for bytes in [
+        &[0x0f, 1, 0xf8][..],
+        &[0x0f, 1, 0x3c],
+        &[0x0f, 1, 0x3d, 0, 0, 0],
+        &[0xf0, 0x0f, 1, 0x38],
+        &[0xf0, 0x0f, 0x31],
+        &[0x0f, 1, 0x10],
+    ] {
+        assert!(compile::block(bytes, 0x1000, 0, u32::MAX, 16).is_none());
+    }
+    for bytes in [
+        &[0x0f, 1, 0x38][..],
+        &[0x0f, 1, 0x7c, 0x8d, 4],
+        &[0x0f, 0x31],
+    ] {
+        let block = compile::block(bytes, 0x1000, 0, u32::MAX, 16).unwrap();
+        assert_eq!(block.source_bytes, bytes.len());
+        assert_eq!(block.instructions, 1);
+    }
+}
+
+#[test]
+fn b1_bounded_cs_checks_fetch_and_branches_before_commit() {
+    assert!(compile::block(&[0xeb, 1], 0x1000, 0, 0x1002, 2).is_none());
+    assert!(compile::block(&[0xeb, 1], 0x1000, 0, 0x1003, 2).is_some());
+    assert!(compile::block(&[0x0f, 0x31], 0x1000, 0, 0x1000, 2).is_none());
+    for target in [0x1fffu32, 0x2000] {
+        for (bytes, delta) in [
+            (&[0xff, 0xd0][..], -4),
+            (&[0xff, 0xe0][..], 0),
+            (&[0xc3][..], 4),
+        ] {
+            let mut ram = vec![0; 65536];
+            ram[0x4800..0x4804].copy_from_slice(&target.to_le_bytes());
+            let block = compile::block(bytes, 0x1000, 0, 0x1fff, 2).unwrap();
+            let regs = [target, 0, 0, 0, 0x4800, 0, 0, 0];
+            let (mut core, mut memory) = native_fixture(&block, regs, 0x202, &ram, [0; 6], 1);
+            assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
+            let bank = core.register_banks()[1];
+            word(&mut core, &mut memory, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+            if target <= 0x1fff {
+                assert_eq!((core.x[3], bank[16]), (compile::MISS, target));
+                assert_eq!(bank[12], 0x4800u32.wrapping_add_signed(delta));
+            } else {
+                assert_eq!((core.x[3], bank[12]), (compile::RETRY, 0x4800));
+                assert_eq!(&memory.ram[BACKING..BACKING + 65536], &ram);
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_control_flags_and_unavailable_interrupt_window() {
+    let regs = [0x200, 0, 0, 0, 0x4800, 0, 0, 0];
+    differential(
+        &[0xfd, 0x9c, 0xfa, 0xfc, 0x9d, 0x9c, 0x58],
+        regs,
+        0x103ad7,
+        16,
+    );
+    differential(&[0x66, 0x9c, 0x66, 0x58], regs, 0x246, 16);
+    differential(&[0xfa, 0x9c, 0x58], regs, 0x202, 16);
+    for (bytes, mask, ticks) in [
+        (&[0x40, 0xfa, 0x41][..], 0x257dd5, 3),
+        (&[0x40, 0xfb][..], 0x257fd5, 2),
+        (&[0x40, 0xfb][..], 0, 3),
+        (&[0x40, 0x9d, 0x41][..], 0x257fd5, 3),
+    ] {
+        let block = compile::block(bytes, 0x1000, 0, u32::MAX, 3).unwrap();
+        let mut ram = vec![0; 65536];
+        ram[0x4801] = 1; // TF cannot be installed by a native POPFD.
+        let (mut core, mut memory) = native_fixture(&block, regs, 0x202, &ram, [0; 6], ticks);
+        word(&mut core, &mut memory, i(0x7b, 7, 19, 1, 0), mask, 0);
+        core.pc = 0x1000;
+        assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
+        let bank = core.register_banks()[1];
+        assert_eq!(
+            (bank[8], bank[9], bank[12], bank[18]),
+            (0x201, 0, 0x4800, 0x202)
+        );
+        word(&mut core, &mut memory, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+        assert_eq!(core.x[3], compile::RETRY);
+        word(&mut core, &mut memory, r(0x7b, 6, 1, 3, 1, 0), 0, 0);
+        let site = block.site(core.x[3] - 4 - 0x2000);
+        assert_eq!((site.eip, site.index), (0x1001, 1));
+    }
+}
+
+#[test]
+fn b1_mul_and_div_preserve_aliases_and_refund_unsafe_dividends() {
+    for eax in [0, 1, 0x80000000, 0x7fffffff, 0xffffffff] {
+        for edx in [0, 1, u32::MAX] {
+            let regs = [eax, 3, edx, 0x4080, 0, 0, 0, 0];
+            for op in [0xe0, 0xe2, 0xe8, 0xea, 0x23, 0x2b] {
+                differential_memory(
+                    &[0xf7, op],
+                    regs,
+                    0xad7,
+                    16,
+                    &[(0x4080, 0x80000001)],
+                    [0; 6],
+                );
+            }
+            for (op, divisor, signed) in [
+                (0xf0, eax, false),
+                (0xf1, 3, false),
+                (0xfa, edx, true),
+                (0xf9, 3, true),
+            ] {
+                let code = [0xf7, op];
+                let narrow = if signed {
+                    edx == ((eax as i32) >> 31) as u32
+                        && !(eax == 0x80000000 && divisor == u32::MAX)
+                } else {
+                    edx == 0
+                };
+                if narrow && divisor != 0 {
+                    differential(&code, regs, 0xad7, 16);
+                } else {
+                    let block = compile::block(&code, 0x1000, 0, u32::MAX, 1).unwrap();
+                    let (mut c, mut m) =
+                        native_fixture(&block, regs, 0xad7, &[0; 65536], [0; 6], 1);
+                    assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+                    assert_eq!(&c.register_banks()[1][8..16], &regs);
+                    word(&mut c, &mut m, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+                    assert_eq!(c.x[3], compile::RETRY);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_split_branch_fetches_live_displacement_even_when_untaken() {
+    for (origin, bytes, displacement, next) in [
+        (0x1fff, &[0x75][..], 0xf0u32, 0x2001u32),
+        (0x1ffe, &[0x0f, 0x85][..], 0xfffffff0, 0x2004),
+    ] {
+        let b = compile::block(bytes, origin, 0, u32::MAX, 1).unwrap();
+        assert_eq!(b.source_bytes, bytes.len());
+        for zf in [0, 64] {
+            for allowed in [false, true] {
+                let (mut c, mut m) = native_fixture(&b, [0; 8], 0x202 | zf, &[0; 65536], [0; 6], 1);
+                word(&mut c, &mut m, r(0x2b, 6, 4, 1, 1, 2), 0, u32::MAX);
+                if allowed {
+                    word(&mut c, &mut m, r(0x2b, 1, 1, 0, 1, 2), 0x2000, 0x12004);
+                }
+                words(&mut m, 0x12000, &[displacement]);
+                words(&mut m, 0x9000, &[i(0x7b, 5, 0, 0, compile::SERVICE)]);
+                word(&mut c, &mut m, r(0x2b, 7, 0, 0, 1, 0), 0x9000, 0);
+                c.pc = 0x1000;
+                assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+                word(&mut c, &mut m, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+                if allowed {
+                    assert_eq!(c.x[3], compile::MISS);
+                    assert_eq!(
+                        c.register_banks()[1][16],
+                        if zf == 0 { next - 16 } else { next }
+                    );
+                } else {
+                    assert_eq!(c.x[3], compile::SERVICE);
+                    word(&mut c, &mut m, r(0x2b, 7, 1, 3, 0, 0), 0, 0);
+                    assert_eq!(b.site(c.x[3] - 0x2000).eip, origin);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_exchange_aliases_and_bit_flags_match_interpreter() {
+    let mut seed = 0x18678abc;
+    for register in 0..8 {
+        let mut regs = core::array::from_fn(|_| random(&mut seed));
+        for other in [0, register, register ^ 4] {
+            let pair = 0xc0 | (register << 3) | other;
+            for op in [0xb0, 0xb1, 0xc0, 0xc1, 0xa3, 0xab, 0xb3, 0xbb] {
+                differential(&[0x0f, op, pair], regs, 0x8d7, 1);
+                if op & 1 != 0 {
+                    differential(&[0x66, 0x0f, op, pair], regs, 0x202, 1);
+                }
+            }
+            differential(&[0x86, pair], regs, 0x8d7, 1);
+        }
+        regs[6] = 0x3200;
+        for initial in [regs[0], !regs[0]] {
+            let data = [(0x3200, initial), (0x3204, regs[2])];
+            for code in [
+                &[0xf0, 0x0f, 0xc1, register << 3 | 6][..],
+                &[0xf0, 0x0f, 0xb0, register << 3 | 6],
+                &[0x66, 0x0f, 0xb1, register << 3 | 6],
+                &[0x0f, 0xb1, register << 3 | 6],
+                &[0x0f, 0xc7, 0x0e],
+                &[0xf0, 0x0f, 0xba, 0x2e, 63],
+                &[0x66, 0x0f, 0xba, 0x36, 32],
+            ] {
+                differential_memory(code, regs, 0x8d7, 1, &data, [0; 6]);
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_wrapped_offsets_and_cross_page_compare_exchange() {
+    let regs = [1, 2, 3, 0xdeadfff0, 0, 0x1122fff0, 0x67890030, 0x4ffc];
+    let data = [(0x3020, 7), (0x4020, 11), (0x4ffc, 1), (0x5000, 3)];
+    for code in [
+        &[0x67, 0x8b, 0x00][..],         // [BX+SI] via DS
+        &[0x67, 0x66, 0x83, 0x02, 0xff], // [BP+SI] via SS
+        &[0x67, 0x8d, 0x50, 0xcf],
+        &[0xf0, 0x0f, 0xc7, 0x0f], // DS:[EDI] on two pages
+    ] {
+        differential_memory(code, regs, 0x897, 1, &data, [0, 0, 0x4000, 0x3000, 0, 0]);
+    }
+    differential_memory(&[0xf0, 0x0f, 0xc7, 0x0f], regs, 0x897, 1, &data, [0; 6]);
+    for code in [&[0x67, 0xa4][..], &[0xf0, 0x0f, 0xb1, 0xc8]] {
+        assert!(compile::block(code, 0x1000, 0, u32::MAX, 1).is_none());
+    }
+}
+
+#[test]
+fn b1_guarded_continuation_precedes_effects() {
+    // MOV EAX, imm32 with three remaining bytes, including a one-byte
+    // change in the last guard. A mismatch must refund the entire MOV.
+    let b = compile::split_block(&[0xb8, 0x12], &[0x34, 0x56, 0x78], 0x1ffe, 0, u32::MAX).unwrap();
+    assert_eq!(b.source_bytes, 2);
+    for (tail, expected, leave) in [
+        (0x785634, 0x78563412, compile::MISS),
+        (0x795634, 7, compile::RETRY),
+    ] {
+        let (mut c, mut m) = native_fixture(&b, [7; 8], 0x202, &[0; 65536], [0; 6], 1);
+        word(&mut c, &mut m, r(0x2b, 6, 4, 1, 1, 2), 0, u32::MAX);
+        word(&mut c, &mut m, r(0x2b, 1, 1, 0, 1, 2), 0x2000, 0x12004);
+        words(&mut m, 0x12000, &[tail]);
+        c.pc = 0x1000;
+        assert_eq!(c.run(&mut m, 100).unwrap().cause, Cause::Breakpoint);
+        assert_eq!(c.register_banks()[1][8], expected);
+        word(&mut c, &mut m, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+        assert_eq!(c.x[3], leave);
+    }
 }

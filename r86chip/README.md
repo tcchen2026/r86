@@ -1,106 +1,60 @@
 # r86chip
 
-An RV32 core with private x86 extensions, built to run 32-bit x86 guests as
-**translated code**, for the **Sipeed Tang Retro Console 138K** (Gowin GW5A).
-The shared Rust x86 interpreter and PC devices compile to its firmware; a
-translator emits native words for hot 32-bit code and the interpreter runs
-everything else (real mode, 16-bit code, cold and rare instructions).
+One in-order RV32IM core runs the shared Rust PC, x86 interpreter and
+translator. One execution thread owns the machine. The current FPGA
+target is the Sipeed Tang Retro Console 138K. Budget the **core, tables,
+prediction and cache controllers together** at 15,000 LUT4 sites, with
+10,000 preferred. Count block RAM and the board interfaces separately.
 
-Budget: **15,000 LUT4s** for the core, its tables and cache controllers.
-Memory arrays use block RAM. RAM back ends, display and peripherals are
-outside that budget.
+## Current system
 
-Authority, in order: the Rust ISS [`sim/rv32.rs`](sim/rv32.rs) defines every
-instruction (`Core::step`); firmware and generated code follow it; Chisel
-implements it. Change the ISS and its tests first. See the Guide below and
-[design/ISA.md](design/ISA.md).
-
-## Status (2026-11-11, ISA identity `0x4231000a`)
-
-| Item | State |
-| --- | --- |
-| ISA | RV32IM, Zifencei, Zba, plus x86 status arithmetic, guest memory with segment and page proofs, software-filled mapping and jump tables, guest return stack, instruction budget, two register banks |
-| Core | Six stages (fetch, decode, address, memory, execute, write): memory before the full ALU, a small ALU in the address stage, one commit point, replay instead of stall, 1024-row branch prediction table. The caches are stages of the pipeline |
-| Caches | Instruction and data, two-way, 64 KiB each in block RAM, write-back, one burst `RamPort` to the RAM back end. Core (two banks) plus caches: 9,463 logic LUTs (Yosys GW5A mapping) |
-| Logic depth | 17 LUT levels by mapping. **Nothing is placed or routed; there is no clock figure.** |
-| Interpreter firmware on RTL | TinyCore, 2,000,000 x86 steps through the caches with a 24-clock RAM, equal to the ISS. Second million steps: 77.5 native words and 90.2 clocks per x86 instruction |
-| Translated code on RTL | The translator firmware below, 4,000,000 TinyCore steps, equal to the ISS at each million (RAM, guest RAM, retired count). Clocks per x86 instruction with 64 KiB + 64 KiB caches and a 24-clock RAM: 7.4 in steps 1M-2M, 6.0 in 2M-3M, 30.2 in 3M-4M, where half the clocks are data cache line fills in the runtime's tables. Hand-translated loops: 1.75 to 2.40 |
-| Translator firmware | Rewritten for the translator words: resident guest registers, whole basic blocks, block links, XJT, indexed link lookup; equal to the host interpreter over 20,000,000 TinyCore steps on the ISS. Native words per x86 instruction: 4.66 in steps 1M-2M, 11.78 in 3M-4M, 38.3 in 4M-10M; see [JIT_COST.md](experiments/JIT_COST.md). Work in progress: [TODO.md](TODO.md) |
-| RAM back ends, board top level, devices | Not started |
-
-Open work, ideas and who does what: [`PROFESSOR_JOB_LIST.md`](../PROFESSOR_JOB_LIST.md)
-(repository root, local file).
-
-## How it runs x86
-
-- **Two banks.** Bank 0 runs firmware: interpreter, translator, devices.
-  Bank 1 runs generated code with EAX..EDI resident in x8..x15. XENTER and
-  XLEAVE switch; nothing is copied.
-- **Different instructions, different views.** RV loads and stores use native
-  addresses. Guest words (XLD/XSW, XLDD/XSWD) take an x86 segment offset and
-  check software-published segment and page proofs. A miss enters a software
-  service at a precise point; hardware never walks page tables or fabricates
-  an x86 fault. See [design/ADDRESS_SPACE.md](design/ADDRESS_SPACE.md).
-- **One-word forms for common x86.** Load/store with displacement, PUSH,
-  flag-setting ALU with immediate, INC/DEC, shifts and rotates, conditional
-  branch on x86 status, indirect branch through a table keyed by guest EIP,
-  CALL/RET pairing through a return stack, per-block time accounting.
-- **Mappings.** 1024 data rows in block RAM with a 64-row first level read in
-  the execute stage; a first-level miss is refilled by hardware in about six
-  clocks. Four fetch rows serve the interpreter.
-- **Memory map.** Native addresses with bit 31 clear are cached RAM; with bit
-  31 set they are devices (single beat, never cached, never fetched). The
-  firmware's simulation areas at `0x00800000` and `0x00900000` predate this
-  and still sit in the RAM half.
-
-## Layout
-
-| Path | Contents |
-| --- | --- |
-| `sim/` | ISS (`rv32.rs`), flat-RAM fixture runner (`native.rs`), firmware harness (`machine.rs`), behavior tests |
-| `rtl/src/main/scala/r86chip/` | `Core.scala` (address, memory, execute, write stages), `Front.scala` (fetch and prediction), `Fields.scala` (word classification), `Cache.scala`, `CacheStore.scala`, `CacheSequencer.scala`, `WordAccess.scala` (device and spanning accesses), `System.scala` (core plus caches), `XFlags.scala` (x86 status ALU and shifter), `Ea32.scala`, `MulDiv.scala`, `Tables.scala`, `Ram.scala` (`RamPort`) |
-| `rtl/*.v`, `rtl/tests/` | RAM technology boundaries; `system_tb.sv` (fixtures on core, caches, slow RAM), `system_machine_tb.cpp` (firmware on the same). `core_tb.sv`, `machine_tb.cpp`, `r86_regfile.v` belong to the earlier core and are not used by it |
-| `firmware/`, `interp/`, `jit/` | RV32IM firmware entry, the interpreter's chip primitives, the older translator |
-| `experiments/` | Suites and measurements listed below; outputs under ignored `experiments/out/` |
-| `design/` | Contracts and rationale. `TRANSLATOR.md` and `ISA.md` are current. `RTL.md`, `INTERPRETER.md`, `GUEST_MEMORY.md`, `TLB.md` and `experiments/RTL_NATIVE.md` describe the earlier single-stage core and 16-row table and need updating |
+- The [Rust ISS](sim/rv32.rs) defines the private ISA. Follow the
+  [Guide](#guide) before changing it. Use [ISA.md](design/ISA.md) to
+  find tests and consumers.
+- [Bank 0](design/TRANSLATOR.md) runs firmware. The second register bank
+  keeps guest registers live across native blocks. Both share the
+  [same RV32 memory view](design/ADDRESS_SPACE.md). Guest loads and stores
+  use explicit [segment and page proofs](design/GUEST_MEMORY.md).
+- The translator shares the RV32 admission policy, decoder, physical
+  write tracking and block index. It links hot CS32 code on the same
+  source page. [Invalidation](design/CODE_CACHE.md) retires unchecked
+  links. The [runtime](design/RUNTIME.md) handles cold code, events, I/O
+  and exceptions through the existing PC. Real mode, VM86 and CS16 stay
+  in the shared interpreter.
+- [System.scala](rtl/src/main/scala/r86chip/System.scala) connects the
+  [six-stage pipeline and caches](design/RTL.md) to a single burst
+  RAM port and an uncached word port. The default system has two banks,
+  256 KiB I and 64 KiB D.
+- [Windows validation](experiments/B1_JIT.md) distinguishes uninterrupted
+  firmware execution on the ISS from individual RTL windows.
+  [Cost and fit](experiments/JIT_COST.md) covers routed occupancy and
+  TinyCore comparisons. [Open work](TODO.md) includes real external RAM,
+  display and interactive measurements. There is no board boot result.
 
 ## Checks
 
-From the repository root. `SIM` is the built `r86chip-sim`; `OUT` is any
-scratch directory.
+Choose the checks that exercise the change. Run from the repository root.
 
 ```sh
-cargo test  --release --no-default-features --features r86chip --bin r86chip-sim
-cargo build --release --no-default-features --features r86chip --bin r86chip-sim
-python3 r86chip/experiments/rtl.py --gowin --out OUT --simulator SIM
-python3 r86chip/experiments/xlate_rtl.py --rtl OUT --simulator SIM
-python3 r86chip/experiments/xlate_rtl.py --rtl OUT --simulator SIM --bench
-python3 r86chip/experiments/cache_rtl.py --out OUT/cache --simulator SIM
+export CARGO_TARGET_DIR=tmp/target-intern
+SIM=$PWD/$CARGO_TARGET_DIR/release/r86chip-sim
+OUT=$PWD/tmp/r86chip/check
+cargo test --locked --release --no-default-features --features r86chip --bin r86chip-sim -- --test-threads 1
+cargo build --locked --release --no-default-features --features r86chip --bin r86chip-sim
+python3 -B r86chip/experiments/rtl.py --out "$OUT/rtl" --simulator "$SIM"
+python3 -B r86chip/experiments/xlate_rtl.py --rtl "$OUT/rtl" --simulator "$SIM"
+python3 -B r86chip/experiments/cache_rtl.py --out "$OUT/cache" --simulator "$SIM"
+python3 -B r86chip/experiments/system_rtl.py --out "$OUT/system" --gowin
 ```
 
-| Check | What it establishes |
-| --- | --- |
-| ISS tests (64) | Word semantics, including 169,696 comparisons of the translator words with `Interpreter::step` (`sim/xlate_tests.rs`) |
-| `rtl.py` | Program generators and an independent Python oracle. Its RTL runner builds the earlier core alone and **does not run with the current one**; its programs run through `cache_rtl.py` |
-| `xlate_rtl.py` | Fixtures and hand-translated benchmarks for the translator words. Same limit: its own RTL runner is for the earlier core; the fixtures run through `cache_rtl.py` |
-| `cache_rtl.py` | The RTL check: core, caches and a slow burst RAM against the ISS, including RAM content after write-back: 236 images, 708 runs |
-| [tinycore.py](experiments/tinycore.py) | Firmware on the ISS; see [TINYCORE.md](experiments/TINYCORE.md). Its `--engine rtl` builds the earlier core. Firmware on the current RTL runs with `rtl/tests/system_machine_tb.cpp` on `r86_system` (no wrapper script yet) |
-
-Tools: sbt with Chisel 7.12.0, Verilator, Icarus Verilog, Yosys with
-`synth_gowin -family gw5a`, the `riscv32im-unknown-none-elf` Rust target.
-
-## Limits
-
-- No routed timing, no board run, no RAM back end.
-- No translated x86 code has run on this core; the measured loops were
-  translated by hand.
-- Cache behaviour is measured on TinyCore early boot only, where guest RAM
-  is barely touched. `rtl/tests/system_machine_tb.cpp` runs the firmware on
-  core, caches and a slow RAM; no script wraps it yet.
-- Synthesis counts are Yosys mapping results for the listed modules, not
-  routed occupancy.
-- 16-bit code is interpreter-only by project rule; at about 110 clocks per
-  x86 instruction that is 286-class speed on this chip.
+[rtl.py](experiments/rtl.py) checks retirement, trap and RAM against a
+sequential oracle. Add `--four-state` to check unknowns with Icarus.
+[xlate_rtl.py](experiments/xlate_rtl.py) checks translator words.
+[cache_rtl.py](experiments/cache_rtl.py) varies capacity and burst stalls.
+[system_rtl.py](experiments/system_rtl.py) runs firmware and optionally
+routes the timing probe. Use the pinned Chisel build under `rtl/`,
+Verilator, Icarus, GW5A-capable Yosys and the Rust
+`riscv32im-unknown-none-elf` target.
 
 # Guide
 
@@ -154,9 +108,9 @@ Tools: sbt with Chisel 7.12.0, Verilator, Icarus Verilog, Yosys with
   must match the current x86 access context; changes invalidate stale TLB proofs.
   Keep firmware/r86 runtime addresses separate from guest linear/physical
   addresses. A miss must reach software at a precise boundary, never silently
-  use a guest address as a native pointer. The new interpreter defaults to one
-  RF bank; banking is only a possible measured context-save optimization, not
-  address-space selection, x86 mode, privilege or rollback. See the
+  use a guest address as a native pointer. Standalone interpreter firmware can use one RF bank.
+  The translator uses two. Banking saves context and never selects the
+  address space, x86 mode, privilege or rollback. See the
   [design principle and its limits](design/ADDRESS_SPACE.md#different-instructions-different-views).
   XLD/XSW, published guest-context/segment proofs and a same-bank software
   service have tested ISS/Chisel implementations. The current single Rust
@@ -191,7 +145,7 @@ Tools: sbt with Chisel 7.12.0, Verilator, Icarus Verilog, Yosys with
   context, permission revocation and invalidation lifetimes. Do not flush/rebuild
   them after each software operation. The first integration leases both tables
   for a batch and flushes at entry; all additional work remains measured. See
-  [implementation and measurements](experiments/INTERPRETER.md).
+  [interpreter policy](design/INTERPRETER.md).
 - Keep the r86chip interpreter compact. Use **256 KiB** as an initial size
   target, not a hard cap that justifies a measured execution regression.
   Select code growth by benefit: retain specialization/inlining only when

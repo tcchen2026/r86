@@ -10,6 +10,8 @@ use --extensions for the native build, and --engine rtl for its one-bank runner.
 import argparse
 import hashlib
 import json
+import os
+import system_rtl
 from pathlib import Path
 import shutil
 import struct
@@ -625,10 +627,6 @@ CASES.update({
 
 GUEST_FIELDS = ("guest_ram_fnv64", "x86_steps", "x86_regs", "eflags", "eip", "tsc",
                 "x86_completed", "x86_fault_attempts", "x86_repeat_chunks", "x86_halted_polls")
-NATIVE_FIELDS = ("ram_fnv64", "retired_native", "chip_extensions",
-                 "xalu_ops", "tlb_lookups", "tlb_hits", "tlb_fills", "xld_ops", "xld_hits",
-                 "xea_ops", "xea_hits")
-
 # Warm a flat proof, change DS to a based segment, cross a firmware batch
 # boundary, then revoke DS entirely. Independent values and the #GP frame check
 # detect stale segment proofs even when the page mapping itself remains valid.
@@ -748,17 +746,21 @@ def main():
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=ROOT / "r86chip/experiments/out/interpreter/checks")
     parser.add_argument("--case", action="append", choices=CASES)
-    parser.add_argument("--engine", choices=("iss", "rtl", "both"), default="both")
-    parser.add_argument("--simulator", type=Path, default=ROOT / "target/release/r86chip-sim",
+    parser.add_argument("--engine", choices=("iss", "rtl", "both"), default="iss")
+    parser.add_argument("--simulator", type=Path, default=ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release/r86chip-sim",
                         help="gold ISS executable, pinned in the report")
+    parser.add_argument("--system", type=Path, help="also compare this cached system against the ISS")
     args = parser.parse_args()
     templates = {"software": args.software.resolve(), "native": args.native.resolve()}
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    engines = ("iss", "rtl") if args.engine == "both" else (args.engine,)
+    system = args.system
+    if system is None and args.engine != "iss":
+        system = templates["native"] / "sys/obj/Vr86_system"
     inputs = [t / name for t in templates.values() for name in ("firmware.elf", "firmware.bin")]
-    inputs += [args.simulator.resolve()] if "iss" in engines else []
-    inputs += [templates["native"] / "obj/Vr86_core"] if "rtl" in engines else []
+    inputs.append(args.simulator.resolve())
+    if system:
+        inputs.append(system)
     results = {"scope": __doc__, "hashes": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
                "cases": {}}
     for name, body in CASES.items():
@@ -786,68 +788,62 @@ def main():
                 memory.write(code)
             (directory / "config.bin").write_bytes(struct.pack("<8I", 0x5238364d, 1, 0x1000, 0x90000,
                                                                128 << 20, 50000, 0, 0))
-            commands = {
-                "iss": [args.simulator.resolve(), "machine", directory / "firmware.elf", directory, 500000000, 60],
-                "rtl": [templates["native"] / "obj/Vr86_core", directory, 2000000000, 120],
-            }
-            for engine in engines:
-                with (directory / f"{engine}-console.log").open("w") as output:
-                    subprocess.run([str(x) for x in commands[engine]], check=True, stdout=output, stderr=output)
-                report = json.loads((directory / f"{engine}-run.json").read_text())
-                assert report["status"] == 3 and report["marker"], (name, mode, engine, report)
-                assert report["jit_native_steps"] == 0, report
-                if engine == "iss":
-                    assert report["bank_enters"] == 0, report
-                assert report["chip_extensions"] == int(mode == "native"), report
+            command = [args.simulator.resolve(), "machine", directory / "firmware.elf", directory, "500000000", "60"]
+            with (directory / "iss-console.log").open("w") as output:
+                subprocess.run(command, check=True, stdout=output, stderr=output)
+            report = json.loads((directory / "iss-run.json").read_text())
+            assert report["status"] == 3 and report["marker"], (name, mode, report)
+            assert report["jit_native_steps"] == 0, report
+            assert report["bank_enters"] == 0, report
+            assert report["chip_extensions"] == int(mode == "native"), report
+            if mode == "native":
+                if name not in ("cold", "all-conditions"):
+                    assert report["xalu_ops"] > 0, report
+                # These guests repeat a cached data access. Other guests may
+                # legitimately exercise only cold accesses or fetches.
+                if name not in ("cold", "store-smc", "rep-completion", "guest-fetch-wide-lanes"):
+                    assert report["tlb_hits"] > 0 and report["tlb_fills"] > 0, report
+                if name == "guest-fetch-wide-lanes":
+                    # Warm reads use XLD directly, so XTLOOK need not hit.
+                    assert report["xld_hits"] >= 16 * 12, report
+                if name == "ea-fresh-sib-pop-esp":
+                    assert report["xea_hits"] >= 64, report
+                if name == "ea-cross-page-restart":
+                    assert report["xea_ops"] > report["xea_hits"], report
+            else:
+                assert report["xalu_ops"] == report["tlb_lookups"] == 0, report
+                assert report["xld_ops"] == report["xld_hits"] == 0, report
+                assert report["xea_ops"] == report["xea_hits"] == 0, report
+            if name == "guest-load-segment-change":
+                assert report["x86_fault_attempts"] == 1, report
                 if mode == "native":
-                    if name not in ("cold", "all-conditions"):
-                        assert report["xalu_ops"] > 0, report
-                    # These guests repeat a cached data access. Other guests may
-                    # legitimately exercise only cold accesses or fetches.
-                    if name not in ("cold", "store-smc", "rep-completion", "guest-fetch-wide-lanes"):
-                        assert report["tlb_hits"] > 0 and report["tlb_fills"] > 0, report
-                    if name == "guest-fetch-wide-lanes":
-                        # Warm reads use XLD directly, so XTLOOK need not hit.
-                        assert report["xld_hits"] >= 16 * 12, report
-                    if name == "ea-fresh-sib-pop-esp":
-                        assert report["xea_hits"] >= 64, report
-                    if name == "ea-cross-page-restart":
-                        assert report["xea_ops"] > report["xea_hits"], report
-                else:
-                    assert report["xalu_ops"] == report["tlb_lookups"] == 0, report
-                    assert report["xld_ops"] == report["xld_hits"] == 0, report
-                    assert report["xea_ops"] == report["xea_hits"] == 0, report
-                if name == "guest-load-segment-change":
-                    assert report["x86_fault_attempts"] == 1, report
-                    if mode == "native":
-                        assert report["xld_hits"] >= 32, report
-                if name in ("guest-fetch-nonflat-limit", "guest-fetch-wide-page-fault", "ea-cross-page-restart"):
-                    assert report["x86_fault_attempts"] == 1, report
-                if name == "rep-completion":
-                    assert report["x86_repeat_chunks"] == 2, report
-                    assert report["x86_steps"] == report["x86_completed"] + 2, report
-                if name == "tsc-observation-order":
-                    assert report["x86_fault_attempts"] == 1, report
-                    assert report["x86_repeat_chunks"] == 2, report
-                    assert report["x86_steps"] == report["x86_completed"] + 3, report
-                if name == "task-trap-completion":
-                    assert report["x86_fault_attempts"] == 0, report
-                    assert report["x86_steps"] == report["x86_completed"], report
-                if name in ("precise-page-fault", "cross-page-fetch", "rmw-write-fault", "cr0-wp-change", "cpl-supervisor-proof"):
-                    assert report["x86_fault_attempts"] == 1, report
-                if name == "immediate-fetch-before-rmw":
-                    assert report["x86_fault_attempts"] == 2, report
-                reports[f"{mode}-{engine}"] = report
-                serial_outputs.append((directory / f"{engine}-serial.log").read_bytes())
-            if len(engines) == 2:
-                for field in NATIVE_FIELDS:
-                    assert reports[f"{mode}-iss"][field] == reports[f"{mode}-rtl"][field], (name, mode, field)
+                    assert report["xld_hits"] >= 32, report
+            if name in ("guest-fetch-nonflat-limit", "guest-fetch-wide-page-fault", "ea-cross-page-restart"):
+                assert report["x86_fault_attempts"] == 1, report
+            if name == "rep-completion":
+                assert report["x86_repeat_chunks"] == 2, report
+                assert report["x86_steps"] == report["x86_completed"] + 2, report
+            if name == "tsc-observation-order":
+                assert report["x86_fault_attempts"] == 1, report
+                assert report["x86_repeat_chunks"] == 2, report
+                assert report["x86_steps"] == report["x86_completed"] + 3, report
+            if name == "task-trap-completion":
+                assert report["x86_fault_attempts"] == 0, report
+                assert report["x86_steps"] == report["x86_completed"], report
+            if name in ("precise-page-fault", "cross-page-fetch", "rmw-write-fault", "cr0-wp-change", "cpl-supervisor-proof"):
+                assert report["x86_fault_attempts"] == 1, report
+            if name == "immediate-fetch-before-rmw":
+                assert report["x86_fault_attempts"] == 2, report
+            reports[f"{mode}-iss"] = report
+            serial_outputs.append((directory / "iss-serial.log").read_bytes())
+            if system:
+                reports[f"{mode}-rtl"] = system_rtl.verify(system, directory, cycles=2_000_000_000)
         for field in GUEST_FIELDS:
-            assert len({str(r[field]) for r in reports.values()}) == 1, (name, field, reports)
+            assert reports["native-iss"][field] == reports["software-iss"][field], (name, field, reports)
         assert len(set(serial_outputs)) == 1, (name, "serial")
         results["cases"][name] = reports
         (out / "report.json").write_text(json.dumps(results, indent=2) + "\n")
-        sample = reports[f"native-{engines[-1]}"]
+        sample = reports["native-iss"]
         print(f"PASS {name}: completed={sample['x86_completed']} xalu={sample['xalu_ops']} tlb_hits={sample['tlb_hits']}", flush=True)
 
 

@@ -7,13 +7,13 @@ import chisel3.util._
 // XEA32's bounded sequence is SIB, displacement (one/two beats), base, index.
 // RF operands and published proofs are held by the one execute slot throughout.
 case class Ea32Signals(request: Bool, address: UInt, done: Bool, hit: Bool,
-  fault: Bool, badAddress: UInt, offset: UInt, info: UInt)
+  fault: Bool, badAddress: UInt, offset: UInt, info: UInt, fetchIndex: UInt)
 
 object Ea32 {
   def apply(active: Bool, finish: Bool, modrm: UInt, start: UInt,
     configured: Bool, registers: UInt, contextOk: Bool,
     csBase: UInt, csLimit: UInt, csExecute: Bool,
-    table: Vec[UInt], valid: UInt,
+    slot: UInt, valid: UInt,
     ready: Bool, data: UInt, error: Bool): Ea32Signals = {
 
     val initial = 0.U(3.W)
@@ -43,24 +43,25 @@ object Ea32 {
     val needIndex = phase === readIndex
     val codeRead = needSib || needDisp
 
-    val codeOffset = start + Mux(needSib, 0.U(32.W), hasSib.asUInt)
-    val codeBytes = Mux(needSib, 1.U(3.W), dispBytes)
-    val linear = csBase + codeOffset
-    val firstLinear = csBase + start
-    val lastOffset = codeOffset +& (codeBytes - 1.U)
-    val slot = table(linear(13, 12))
-    val codeOk = csExecute && codeOffset >= start && lastOffset <= csLimit &&
-      linear(31, 12) === firstLinear(31, 12) &&
-      (linear(11, 0) +& codeBytes) <= 4096.U &&
-      valid(linear(13, 12)) && slot(38, 21) === linear(31, 14) && slot(0)
-    val codeNative = Cat(slot(20, 1), linear(11, 0))
+    // SIB and displacement must share the first byte's page. Compute its
+    // address and the remaining CS span once, before selecting a fetch row.
+    // Check the SIB first: even a rejected displacement must not mask its fault.
+    val prepared = RegNext(active && !finish, false.B)
+    val first = RegEnable(csBase + start, active && !prepared)
+    val span = RegEnable(csLimit -& start, active && !prepared)
+    val extra = Mux(needSib, 0.U, dispBytes - 1.U + hasSib.asUInt)
+    val codeOk = csExecute && !span(32) && span(31, 0) >= extra &&
+      !(first(11, 0) +& extra)(12) && valid(first(13, 12)) &&
+      slot(38, 21) === first(31, 14) && slot(0)
+    val codeNative = Cat(slot(20, 1), first(11, 0) + (hasSib && !needSib))
     val gprNative = registers + Cat(Mux(needIndex, index, base), 0.U(2.W))
     val address = Mux(codeRead,
       Cat(codeNative(31, 12), Mux(phase === dispSecond,
         codeNative(11, 2) + 1.U, codeNative(11, 2)), 0.U(2.W)), gprNative)
     val allowed = configured && contextOk
     val rejected = !allowed || (codeRead && !codeOk)
-    val request = active && !rejected && (codeRead || needBase || needIndex)
+    val running = active && (!codeRead || prepared)
+    val request = running && !rejected && (codeRead || needBase || needIndex)
     val transfer = request && ready
     val fault = transfer && error
     val succeed = transfer && !error
@@ -77,7 +78,7 @@ object Ea32 {
     val finalRead = (dispComplete && !hasBase && !hasIndex) ||
       (needBase && !hasIndex) || needIndex
     val hit = succeed && finalRead
-    val done = active && (rejected || fault || hit)
+    val done = running && (rejected || fault || hit)
     val baseSum = data + Mux(dispBytes === 0.U, 0.U, displacement)
     val indexSum = accumulator + (data << scale)(31, 0)
     val offset = Mux(needIndex, indexSum, Mux(needBase, baseSum, dispValue))
@@ -106,6 +107,6 @@ object Ea32 {
     // Clear on the retiring/faulting edge, including when another XEA32 is
     // issued immediately. Merely waiting for inactive would reuse old state.
     when(finish || !active) { phase := initial }
-    Ea32Signals(request, address, done, hit, fault, badAddress, offset, info)
+    Ea32Signals(request, address, done, hit, fault, badAddress, offset, info, first(13, 12))
   }
 }

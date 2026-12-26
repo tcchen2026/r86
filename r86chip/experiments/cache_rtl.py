@@ -2,12 +2,11 @@
 """Run native fixtures on core + caches + a slow burst RAM; compare with the ISS.
 
 Builds `r86_system` (Cache.scala) with rtl/tests/system_tb.sv and runs the
-xlate_rtl.py fixtures and benchmarks plus rtl.py's programs (those whose RAM
-is a whole number of cache lines and that need no injected fetch error). Each
+xlate_rtl.py fixtures and benchmarks plus rtl.py's programs. Each
 run must end with the ISS's trap, retired count, written registers and RAM;
 the RAM is the back-end model's content after the cache wrote its dirty lines
 back. Three set bits (16 lines of 32 bytes per cache, two ways) force
-evictions and write-backs in these small programs; ten is 64 KiB per cache.
+evictions and write-backs in these small programs; the full system has 256 KiB I and 64 KiB D.
 
 Usage: cache_rtl.py --out DIR --simulator r86chip-sim
 """
@@ -17,26 +16,22 @@ from pathlib import Path
 import subprocess
 
 import rtl
+import system_rtl
 import xlate_rtl
 
 HERE = Path(__file__).resolve().parent
 RTL = HERE.parent / "rtl"
 
 
-def build(out, set_bits):
-    directory = out / f"sys{set_bits}"
-    subprocess.run(["sbt", "-batch", f"runMain r86chip.GenerateSystem 2 {set_bits} {set_bits} {directory}"],
-                   cwd=RTL, check=True, capture_output=True)
-    sources = sorted(directory.glob("*.sv"))
-    subprocess.run(["verilator", "--binary", "--timing", "--top-module", "system_tb", "-Wno-TIMESCALEMOD",
-                    "-Wno-WIDTH", "-j", "2", "--Mdir", directory / "obj", *sources,
-                    RTL / "r86_ram.v", RTL / "tests/system_tb.sv"],
-                   check=True, capture_output=True)
-    return directory / "obj/Vsystem_tb"
+def build(out, small):
+    directory = out / ("small" if small else "full")
+    sources = system_rtl.generate(directory, bits=3, data_bits=3) if small else system_rtl.generate(directory)
+    return system_rtl.testbench(directory, sources)
 
 
 def run(executable, path, gold, ram, latency, gaps, seed):
-    log = subprocess.run([str(executable), f"+IMAGE={path.with_suffix('.hex')}", f"+SEED={seed}",
+    command = ["vvp", executable] if executable.suffix == ".vvp" else [executable]
+    log = subprocess.run([*command, f"+IMAGE={path.with_suffix('.hex')}", f"+SEED={seed}",
                           f"+LATENCY={latency}", f"+GAPS={gaps}", f"+RAM_BYTES={len(ram)}"],
                          text=True, capture_output=True)
     label = f"{path.name} latency={latency} gaps={gaps}"
@@ -65,7 +60,51 @@ def run(executable, path, gold, ram, latency, gaps, seed):
             if value is not None:
                 assert value == gold["registers"][bank][reg], (label, bank, reg, hex(value))
     assert memory == gold["ram_fnv64"], (label, "RAM after sync")
+    assert count and count[1] == retired, (label, "missing simulation counters")
     return count
+
+
+def publication_cases():
+    """Published code must see dirty D lines and preserve later write-back."""
+    from xlate_rtl import Program, i, jal, s
+
+    # These addresses alias in both I cache sizes. Warm both ways, edit two
+    # lines back-to-back, then immediately return to the same instruction.
+    p = Program()
+    a, b = 0x1200, 0x9200
+    p.li(21, 0)
+    for target in (a, b):
+        p.at(target, i(0x13, 0, 21, 21, 1), i(0x67, 0, 0, 1, 0))
+        p.emit(jal(1, target - p.pc))
+    p.li(3, a)
+    p.li(4, b)
+    p.li(5, i(0x13, 0, 21, 21, 5))
+    p.li(6, i(0x13, 0, 21, 21, 9))
+    # Get both data lines first so the stores hit.
+    p.emit(i(3, 2, 0, 3, 0), i(3, 2, 0, 4, 0),
+           s(0x23, 2, 3, 5, 0), s(0x23, 2, 4, 6, 0), 0x100f)
+    for target in (b, a):
+        p.emit(jal(1, target - p.pc))
+    p.li(5, 0x51)
+    p.emit(s(0x23, 0, 4, 5, 2), 0x100f)
+    p.emit(jal(1, b - p.pc))
+    yield "publish-colliding-lines", p.finish()
+
+    # A spanning guest store uses the independent WordAccess write port.
+    # It changes the high byte of an ADDI at the end of one native line and
+    # the low byte of the next. RAM must still receive the full dirty data.
+    p = Program()
+    target = 0x1301c
+    p.li(19, 0)
+    p.li(20, 0)
+    p.at(target, i(0x13, 0, 20, 20, 1), i(0x13, 0, 19, 19, 2), i(0x67, 0, 0, 1, 0))
+    p.fill(0x3000)
+    p.emit(jal(1, target - p.pc))
+    p.li(3, 0x301f)
+    p.li(4, 0x9301)
+    p.emit(s(0x27, 1, 3, 4, 0), 0x100f)
+    p.emit(jal(1, target - p.pc))
+    yield "publish-spanning-guest-store", p.finish()
 
 
 def main():
@@ -77,9 +116,10 @@ def main():
     out = args.out.resolve()
     images = out / "images"
     images.mkdir(parents=True, exist_ok=True)
-    fixtures = list(xlate_rtl.cases())
-    fixtures += [(name, image) for name, image, fault_pc, _ in rtl.cases()
-                 if fault_pc < 0 and len(image) % 32 == 0]
+    fixtures = list(xlate_rtl.cases()) + list(publication_cases())
+    for name, image, fault_pc, _ in rtl.cases():
+        assert fault_pc < 0 and len(image) % 32 == 0, name
+        fixtures.append((name, image))
     benches = [(f"bench-{name}-{n}", build_image(n)) for name, _, build_image in xlate_rtl.benchmarks()
                for n in (100, 300)]
     golds = {}
@@ -91,7 +131,7 @@ def main():
             [str(args.simulator), "native", str(path.with_suffix(".bin"))],
             text=True, capture_output=True, check=True).stdout)
     runs = 0
-    small, full = build(out, 3), build(out, 10)
+    small, full = build(out, True), build(out, False)
     for name, ram in fixtures + benches:
         if args.only and args.only not in name:
             continue
