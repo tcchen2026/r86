@@ -116,9 +116,13 @@ def main():
         parser.error("negative RAM latency")
     args.out.mkdir(parents=True, exist_ok=True)
     features = "machine,r86chip" + (",r86chip-native" if args.extensions else "")
+    firmware_env = os.environ.copy()
+    firmware_env.setdefault("CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS",
+                            "-C target-feature=+zba,+relax")
     command(["cargo", "rustc", "--locked", "--release", "--no-default-features", "--features", features,
              "--bin", "r86chip-machine", "--target", "riscv32im-unknown-none-elf", "--", "-C",
-             f"link-arg=-T{FIRMWARE / 'machine.ld'}", "-C", "link-arg=--no-relax", "-C", "relocation-model=static"])
+             f"link-arg=-T{FIRMWARE / 'machine.ld'}", "-C", "link-arg=--relax", "-C", "relocation-model=static"],
+            env=firmware_env)
     elf = TARGET / "riscv32im-unknown-none-elf/release/r86chip-machine"
     # Keep an immutable copy of the executable associated with these boot inputs.
     (args.out / "firmware.elf").write_bytes(elf.read_bytes())

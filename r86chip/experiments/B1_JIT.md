@@ -18,7 +18,10 @@ Use an idle read-only seed with no writable opener. The Win2000 seed is
 3eb4e7a3eeb13dd21a304ec9f6a90c6c647fc2b7a11164d48ea463a5dd197921
 ```
 
-Run from the repository root with fresh output directories.
+Run from the repository root with fresh output directories. Use the core's
+Zba instructions and relax in-range calls to JAL. Rust 1.95 accepts
+`+relax` with an unstable feature warning. The [entry code](../firmware/machine_entry.S)
+keeps relaxation disabled while initializing gp.
 
 ```sh
 export CARGO_TARGET_DIR=tmp/target-intern
@@ -26,10 +29,11 @@ D=$PWD/tmp/r86chip/pc
 mkdir -p "$D"
 cargo build --locked --release --no-default-features \
   --features host,mcu,clock-rate,r86chip --bin r86-run
+CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS="-C target-feature=+zba,+relax" \
 CARGO_PROFILE_RELEASE_DEBUG=2 cargo rustc --locked --release --no-default-features \
   --features machine,r86chip,clock-rate,mcu --bin r86chip-machine \
   --target riscv32im-unknown-none-elf -- -C link-arg=-Tr86chip/firmware/machine.ld \
-  -C link-arg=--no-relax -C relocation-model=static
+  -C link-arg=--relax -C relocation-model=static
 FW=$CARGO_TARGET_DIR/riscv32im-unknown-none-elf/release/r86chip-machine
 RUN=$CARGO_TARGET_DIR/release/r86-run
 W=r86chip/experiments/workloads
