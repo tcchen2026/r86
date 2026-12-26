@@ -222,9 +222,33 @@ impl Counter {
         self.gate || matches!(self.mode(), 1 | 5)
     }
 
+    // At most one phase (65,536 clocks). A gated mode 4 strobe still
+    // consumes its last clock without decrementing CE.
+    fn elapse(&mut self, clocks: u32) {
+        if self.counting_enabled() {
+            let decrement = if self.mode() == 3 { clocks * 2 } else { clocks };
+            self.decrement(u64::from(decrement));
+        }
+        self.remaining -= clocks;
+    }
+
     /// Advance CE and OUT, returning the number of low-to-high transitions.
     /// Multiple edges may coalesce in the PIC; the refresh flip-flop needs parity.
-    fn advance(&mut self, mut clocks: u64) -> u64 {
+    fn advance(&mut self, clocks: u64) -> u64 {
+        // Latch/read sequences usually stay within one counting phase.
+        if self.phase == Phase::Counting
+            && self.gate
+            && !self.load_pending
+            && clocks < u64::from(self.remaining)
+        {
+            self.elapse(clocks as u32);
+            return 0;
+        }
+        self.advance_edges(clocks)
+    }
+
+    #[inline(never)]
+    fn advance_edges(&mut self, mut clocks: u64) -> u64 {
         let mut rises = 0;
         while clocks != 0 {
             let old_out = self.out;
@@ -259,10 +283,7 @@ impl Counter {
                     }
                 }
                 let elapsed = clocks.min(u64::from(self.remaining));
-                if self.counting_enabled() {
-                    self.decrement(elapsed * if self.mode() == 3 { 2 } else { 1 });
-                }
-                self.remaining -= elapsed as u32;
+                self.elapse(elapsed as u32);
                 clocks -= elapsed;
                 if self.remaining == 0 {
                     match self.mode() {
