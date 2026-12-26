@@ -65,7 +65,7 @@ def run(executable, path, gold, ram, latency, gaps, seed):
 
 def publication_cases():
     """Published code must see dirty D lines and preserve later write-back."""
-    from xlate_rtl import Program, b as branch, i, jal, s
+    from xlate_rtl import EBREAK, Program, b as branch, i, jal, s
 
     # These addresses alias in the small I and D caches. Warm
     # both lines, edit them back-to-back and immediately execute them.
@@ -129,6 +129,12 @@ def publication_cases():
     for target in (0x2300, 0x2200):
         p.li(5, target)
         p.emit(jal(1, a - p.pc))
+    # Train the same RET from several callers. A write immediately before
+    # RET skips the trap at each original return address. A stale prediction
+    # must lose to the actual JALR operand even with backpressure.
+    p.at(0x2400, i(0x13, 0, 1, 1, 4), ret)
+    for _ in range(4):
+        p.emit(jal(1, 0x2400 - p.pc), EBREAK)
     yield "publish-changing-branches", p.finish()
 
     # Fill all four I ways of a small set. Rewrite the fourth target while

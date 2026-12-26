@@ -1054,7 +1054,11 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.train := RegNext(effect && (trainBranch || trainJalr || trainJal || stray), false.B)
   front.io.train_pc := RegNext(xPC)
   front.io.train_live := RegNext(!stray)
-  front.io.train_row := RegNext(Cat(xTarget(31, 2),
+  // A firmware RET often has many callers. The last committed bank-0 ra
+  // can be stale after a recent restore. X still checks the actual JALR.
+  val nativeRet = !xBank && xWord === "h00008067".U
+  front.io.native_ra := RegEnable(wValue(31, 2), 0.U(30.W), wWrite && wRD === 1.U)
+  front.io.train_row := RegNext(Cat(nativeRet, xTarget(31, 2),
     Mux(conditional, Mux(xHit, counted, 2.U(2.W)), 3.U(2.W))))
   // The return stack is synchronous. A waits behind an older push/pop,
   // but speculative decode can arrive one cycle before the new top.

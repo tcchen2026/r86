@@ -18,9 +18,12 @@ guide](../rtl/README.md) specifies the measured configuration.
 
 [Front.scala](../rtl/src/main/scala/r86chip/Front.scala) holds a decode-time
 JAL or guest return prediction once across stalls. Bits 13:2 of the native PC
-index a 51-bit row with one valid bit, an 18-bit tag, a 30-bit word target
-and a two-bit direction counter. Jumps train the counter to three. A matching
-row predicts taken when the high counter bit is set. Reset sweeps the table.
+index a 52-bit row with a valid bit, an 18-bit tag, a return bit, a
+30-bit word target and a two-bit direction counter. A bank-0
+`jalr x0,0(x1)` sets the return bit. Such a row predicts from the last
+bank-0 x1 write, which can lag a nearby restore. Jumps train the counter
+to three. A matching row predicts taken when the high counter bit is set.
+Reset sweeps the table.
 Training collisions suppress prediction. A can correct direction early and
 X checks the actual target even when the direction was correct. A failed
 fetch queues an error with zero instruction bits. A squashed fault has no

@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,062 LUT1–4, 1,238 ALU, 2,795 FF, 304 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,079 LUT1–4, 1,233 ALU, 2,826 FF, 304 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -30,6 +30,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Four instruction ways, 64 KiB D | 87 | 9,856 | 3,153 | 202 | 75.06 |
 | Four instruction ways, 256 KiB D | 86 | 9,974 | 3,151 | 304 | 79.42 |
 | Four instruction ways, 256 KiB D | 87 | 9,951 | 3,151 | 304 | 83.23 |
+| 256 KiB D and firmware return prediction | 86 | 9,928 | 3,182 | 304 | 76.65 |
+| 256 KiB D and firmware return prediction | 87 | 9,934 | 3,182 | 304 | 86.94 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -188,6 +190,19 @@ smaller D cache when budgeting board peripherals.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Windows 98 | 230,253,374 | 211,219,035 | −8.27% | 545,773 | 391,134 |
 | Windows 2000 | 210,787,305 | 188,545,779 | −10.55% | 706,377 | 525,536 |
+
+### Firmware return prediction
+
+With 256 KiB per cache, predict a firmware RET from the last write
+to x1. A stale guess follows normal JALR recovery. Use the same five
+Windows 98 images and the 3,800M, 4,520M and 6,260M Windows 2000
+images with the same memory model. The JALR columns count redirects
+at X, including non-return indirect jumps.
+
+| Workload | Last target, JALR | x1, JALR | Last target, clocks | x1, clocks | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 998,794 | 652,661 | 211,219,035 | 209,846,922 | −0.65% |
+| Windows 2000 | 276,218 | 181,004 | 126,472,637 | 126,019,666 | −0.36% |
 
 ### 128 MiB guest reference
 

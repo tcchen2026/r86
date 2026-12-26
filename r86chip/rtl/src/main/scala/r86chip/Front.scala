@@ -34,7 +34,8 @@ class FrontIO extends Bundle {
   val train = Input(Bool())
   val train_pc = Input(UInt(32.W))
   val train_live = Input(Bool())
-  val train_row = Input(UInt(32.W))
+  val train_row = Input(UInt(33.W))
+  val native_ra = Input(UInt(30.W))
   // Top of the guest return stack, for XJT.R.
   val ras_valid = Input(Bool())
   val ras_native = Input(UInt(30.W))
@@ -48,7 +49,7 @@ class FrontIO extends Bundle {
 // missed address until the cache holds it. Words queue in a four-entry
 // buffer whose head is the decode stage.
 //
-// Read 4096 rows of valid, tag18, target30, counter2 in block RAM alongside
+// Read 4096 rows of valid, tag18, return, target30, counter2 in block RAM alongside
 // instruction fetch. A match with the high counter bit set sends the next
 // fetch to its target at no cost. Rows for JAL are
 // written when decode first sees one (two clocks, as is XJT.R predicted by
@@ -67,7 +68,7 @@ class Front extends Module {
   val count = RegInit(0.U(3.W))
   private val indexBits = 12
   private val tagLow = indexBits + 2
-  val table = new EpochTable(clock, indexBits, 32 - tagLow + 32, epochBits = 1)
+  val table = new EpochTable(clock, indexBits, 32 - tagLow + io.train_row.getWidth, epochBits = 1)
 
   // Decode-time prediction on the head word.
   slots.io.clk := clock
@@ -93,8 +94,8 @@ class Front extends Module {
   // Ignore reads that coincide with training or the last reset write.
   // A block RAM has no portable same-address collision value.
   val collision = RegNext(table.sweeping || (table.write && table.readIndex === table.writeIndex), true.B)
-  val rowHit = !collision && table.live && !table.sweeping && (row >> 32) === pc(31, tagLow)
-  val rowTarget = row(31, 2)
+  val rowHit = !collision && table.live && !table.sweeping && (row >> io.train_row.getWidth) === pc(31, tagLow)
+  val rowTarget = Mux(row(32), io.native_ra, row(31, 2))
   val known = good && rowHit && row(1)
   val arrive = good && (io.i_hit || io.i_error)
   val missed = good && !io.i_hit && !io.i_error
@@ -164,5 +165,5 @@ class Front extends Module {
   table.writeLive := !io.train || io.train_live
   table.writeIndex := Mux(io.train, io.train_pc(tagLow - 1, 2), head.pc(tagLow - 1, 2))
   table.writePayload := Mux(io.train, Cat(io.train_pc(31, tagLow), io.train_row),
-    Cat(head.pc(31, tagLow), direct(31, 2), 3.U(2.W)))
+    Cat(head.pc(31, tagLow), false.B, direct(31, 2), 3.U(2.W)))
 }
