@@ -30,23 +30,16 @@ class FrontIO extends Bundle {
   val head = Output(new FrontWord)
   val take = Input(Bool())
   // Training from the commit stage: write (or, with train_live low, remove)
-  // the row of train_pc. Row: target30, kind2, counter2.
+  // the row of train_pc. A jump always writes counter 3.
   val train = Input(Bool())
   val train_pc = Input(UInt(32.W))
   val train_live = Input(Bool())
-  val train_row = Input(UInt(34.W))
+  val train_row = Input(UInt(32.W))
   // Top of the guest return stack, for XJT.R.
   val ras_valid = Input(Bool())
   val ras_native = Input(UInt(30.W))
   // Event pulses for the testbench counters: decode-time prediction, rewind.
   val events = Output(UInt(2.W))
-}
-
-object Front {
-  // Row kinds of the target table.
-  val conditional = 0
-  val direct = 1
-  val indirect = 2
 }
 
 // Fetch and prediction. One address is presented to the instruction cache
@@ -55,9 +48,9 @@ object Front {
 // missed address until the cache holds it. Words queue in a four-entry
 // buffer whose head is the decode stage.
 //
-// Prediction is one table of 1024 rows in block RAM (tag20, target30, kind2,
-// counter2), read with the instruction: a row whose branch is expected to be
-// taken sends the next fetch to its target, at no cost. Rows for JAL are
+// Read 4096 rows of valid, tag18, target30, counter2 in block RAM alongside
+// instruction fetch. A match with the high counter bit set sends the next
+// fetch to its target at no cost. Rows for JAL are
 // written when decode first sees one (two clocks, as is XJT.R predicted by
 // the top of the guest return stack); rows for conditional branches and JALR
 // are written by the back end. Every prediction is only a hint that the back
@@ -72,7 +65,9 @@ class Front extends Module {
   val slots = Module(new LutRam(2, (new FrontWord).getWidth))
   val first = RegInit(0.U(2.W))
   val count = RegInit(0.U(3.W))
-  val table = new EpochTable(clock, 10, 54)
+  private val indexBits = 12
+  private val tagLow = indexBits + 2
+  val table = new EpochTable(clock, indexBits, 32 - tagLow + 32, epochBits = 1)
 
   // Decode-time prediction on the head word.
   slots.io.clk := clock
@@ -98,9 +93,9 @@ class Front extends Module {
   // Ignore reads that coincide with training or the last reset write.
   // A block RAM has no portable same-address collision value.
   val collision = RegNext(table.sweeping || (table.write && table.readIndex === table.writeIndex), true.B)
-  val rowHit = !collision && table.live && !table.sweeping && row(53, 34) === pc(31, 12)
-  val rowTarget = row(33, 4)
-  val known = good && rowHit && (row(3, 2) =/= Front.conditional.U || row(1))
+  val rowHit = !collision && table.live && !table.sweeping && (row >> 32) === pc(31, tagLow)
+  val rowTarget = row(31, 2)
+  val known = good && rowHit && row(1)
   val arrive = good && (io.i_hit || io.i_error)
   val missed = good && !io.i_hit && !io.i_error
   io.i_check := good
@@ -111,7 +106,7 @@ class Front extends Module {
   val address = Mux(io.flush, io.flush_target, Mux(predict, predictTarget,
     Mux(rewind, rewindPC, Mux(known, Cat(rowTarget, 0.U(2.W)), npc))))
   io.i_addr := address
-  table.readIndex := address(11, 2)
+  table.readIndex := address(tagLow - 1, 2)
   f1Valid := launch
   when(launch) {
     pc := address
@@ -167,7 +162,7 @@ class Front extends Module {
   val learn = predict && !ret
   table.write := (io.train || learn) && !table.sweeping
   table.writeLive := !io.train || io.train_live
-  table.writeIndex := Mux(io.train, io.train_pc(11, 2), head.pc(11, 2))
-  table.writePayload := Mux(io.train, Cat(io.train_pc(31, 12), io.train_row),
-    Cat(head.pc(31, 12), direct(31, 2), Front.direct.U(2.W), 3.U(2.W)))
+  table.writeIndex := Mux(io.train, io.train_pc(tagLow - 1, 2), head.pc(tagLow - 1, 2))
+  table.writePayload := Mux(io.train, Cat(io.train_pc(31, tagLow), io.train_row),
+    Cat(head.pc(31, tagLow), direct(31, 2), 3.U(2.W)))
 }

@@ -9,7 +9,7 @@ guide](../rtl/README.md) specifies the measured configuration.
 
 | Stage | Work |
 | --- | --- |
-| F | Read the instruction cache and a 1,024-row branch target table together. Rewind on a miss. |
+| F | Read the instruction cache and a 4,096-row branch target table together. Rewind on a cache miss. |
 | D | Issue the oldest of four words from a distributed RAM queue. Read both banked operands and the selected segment. |
 | A | Forward operands, perform simple arithmetic, calculate the guest offset and linear address, read the small translation table and address the data cache. |
 | M | Select the cache way, check the full segment span, page and rights, and read the backing translation and jump tables. |
@@ -17,11 +17,14 @@ guide](../rtl/README.md) specifies the measured configuration.
 | W | Carry committed register and store writes to RAM and train the front end. |
 
 [Front.scala](../rtl/src/main/scala/r86chip/Front.scala) holds a decode-time
-JAL or return prediction once across stalls. The table carries a native tag,
-target, branch kind and direction counter. Training collisions suppress
-prediction. A can correct direction early and X checks the actual target even
-when the direction was correct. A failed fetch queues an error with zero
-instruction bits. A squashed fault has no effect.
+JAL or guest return prediction once across stalls. Bits 13:2 of the native PC
+index a 51-bit row with one valid bit, an 18-bit tag, a 30-bit word target
+and a two-bit direction counter. Jumps train the counter to three. A matching
+row predicts taken when the high counter bit is set. Reset sweeps the table.
+Training collisions suppress prediction. A can correct direction early and
+X checks the actual target even when the direction was correct. A failed
+fetch queues an error with zero instruction bits. A squashed fault has no
+effect.
 
 [Core.scala](../rtl/src/main/scala/r86chip/Core.scala) tracks producers
 through A, M, X and W. Two identical synchronous memories provide the register

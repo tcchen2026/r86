@@ -66,7 +66,7 @@ def run(executable, path, gold, ram, latency, gaps, seed):
 
 def publication_cases():
     """Published code must see dirty D lines and preserve later write-back."""
-    from xlate_rtl import Program, i, jal, s
+    from xlate_rtl import Program, b as branch, i, jal, s
 
     # These addresses alias in the small I cache and both D caches. Warm
     # both lines, edit them back-to-back and immediately execute them.
@@ -105,6 +105,32 @@ def publication_cases():
     p.emit(s(0x27, 1, 3, 4, 0), 0x100f)
     p.emit(jal(1, target - p.pc))
     yield "publish-spanning-guest-store", p.finish()
+
+    # Run past the prediction table reset sweep even on the small caches.
+    # Two jumps share an index. Replace a learned jump with a fall-through
+    # instruction, then an indirect jump whose destination changes.
+    p = Program()
+    p.li(11, 2100)
+    p.emit(i(0x13, 0, 11, 11, -1), branch(1, 11, 0, -4))
+    p.li(17, 0)
+    a, b = 0x3ffc, 0x7ffc
+    ret = i(0x67, 0, 0, 1, 0)
+    p.at(a, jal(0, 0x2200 - a), i(0x13, 0, 17, 17, 8), ret)
+    p.at(b, jal(0, 0x2300 - b))
+    p.at(0x2200, i(0x13, 0, 17, 17, 1), ret)
+    p.at(0x2300, i(0x13, 0, 17, 17, 2), ret)
+    for target in (a, a, b, a):
+        p.emit(jal(1, target - p.pc))
+    p.li(3, a)
+    p.li(4, i(0x13, 0, 17, 17, 4))
+    p.emit(s(0x23, 2, 3, 4, 0), 0x100f)
+    p.emit(jal(1, a - p.pc))
+    p.li(4, i(0x67, 0, 0, 5, 0))
+    p.emit(s(0x23, 2, 3, 4, 0), 0x100f)
+    for target in (0x2300, 0x2200):
+        p.li(5, target)
+        p.emit(jal(1, a - p.pc))
+    yield "publish-changing-branches", p.finish()
 
     # Dirty both ways of one D set. Reload the first line before bringing
     # in a third tag. Check the evicted word and a later byte write on sync.

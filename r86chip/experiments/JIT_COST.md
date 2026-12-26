@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,003 LUT1–4, 1,235 ALU, 2,826 FF, 196 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,064 LUT1–4, 1,237 ALU, 2,827 FF, 204 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -24,6 +24,8 @@ core, caches, prediction, all guest tables and the native ports.
 | GLD and GLINK | 87 | 9,776 | 3,183 | 194 | 80.41 |
 | GLD, GLINK and per-set LRU | 86 | 9,865 | 3,182 | 196 | 80.73 |
 | GLD, GLINK and per-set LRU | 87 | 9,877 | 3,182 | 196 | 75.69 |
+| LRU and 4,096 prediction rows | 86 | 9,978 | 3,183 | 204 | 77.53 |
+| LRU and 4,096 prediction rows | 87 | 9,987 | 3,183 | 204 | 75.26 |
 
 Use the routed LUT4 occupancy for the 10K and 15K comparisons. Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -128,14 +130,29 @@ from clocks.
 | 1,140 | 239,551 | 0 | 59,439,065 | 50,072,679 | 47,760,646 |
 | 1,180 | 524,275 | 0 | 35,340,409 | 31,281,704 | 29,884,953 |
 
-The Windows 2000 boot samples use the same memory layout, burst costs
-and cache sizes. Each matches its baseline guest RAM digest, instruction
-count and disk transcript.
+The Windows 2000 boot and input samples use the same memory layout, burst
+costs and cache sizes. Each matches its baseline guest RAM digest,
+instruction count and disk transcript.
 
 | Windows 2000 start (M steps) | Completed | Disk words | `de98ef5` clocks | `49483c9` clocks | LRU clocks |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 950 | 524,287 | 0 | 46,518,827 | 42,791,893 | 39,668,913 |
 | 1,360 | 524,267 | 28,896 | 162,111,070 | 110,161,723 | 104,201,176 |
+| 3,800 | 527,655 | 111,843 | 80,731,978 | 69,867,202 | 67,597,215 |
+| 4,520 | 524,285 | 8,901 | 23,896,578 | 20,782,548 | 19,874,142 |
+
+### Branch target table
+
+Both systems use per-set LRU. Replay the same RAM image and I/O stream
+for each table size. Windows 98 uses firmware `cba8991`.
+Windows 2000 uses `49483c9`. These are sums of the five
+and four windows above, respectively. All nine windows take fewer clocks
+with the larger table at the cost of eight more BSRAMs.
+
+| Workload | Completed x86 | 1,024 rows, clocks | 4,096 rows, clocks | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Windows 98 | 2,336,622 | 253,416,445 | 248,043,950 | −2.12% |
+| Windows 2000 | 2,100,494 | 231,341,446 | 226,575,633 | −2.06% |
 
 ### 128 MiB guest reference
 

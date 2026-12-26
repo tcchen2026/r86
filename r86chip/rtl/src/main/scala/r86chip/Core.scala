@@ -1054,9 +1054,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.train := RegNext(effect && (trainBranch || trainJalr || trainJal || stray), false.B)
   front.io.train_pc := RegNext(xPC)
   front.io.train_live := RegNext(!stray)
-  front.io.train_row := RegNext(Mux(conditional,
-    Cat(xTarget(31, 2), Front.conditional.U(2.W), Mux(xHit, counted, 2.U(2.W))),
-    Cat(xTarget(31, 2), Mux(isJalr, Front.indirect.U(2.W), Front.direct.U(2.W)), 3.U(2.W))))
+  front.io.train_row := RegNext(Cat(xTarget(31, 2),
+    Mux(conditional, Mux(xHit, counted, 2.U(2.W)), 3.U(2.W))))
   // The return stack is synchronous. A waits behind an older push/pop,
   // but speculative decode can arrive one cycle before the new top.
   val rasMoving = RegNext(effect && (X.pushRet || xjtReturn), false.B)

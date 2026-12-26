@@ -27,16 +27,16 @@ class LutRam(addr: Int, width: Int) extends ExtModule(Map(
   val io = FlatIO(new RamIO(addr, width))
 }
 
-// Software-filled direct-mapped table in block RAM; state inside Core, not a
-// module. `live` and `payload` describe the row whose index was presented on
+// Direct-mapped table in block RAM. A table that only sweeps at reset
+// needs just one epoch bit. `live` and `payload` describe the row presented on
 // the previous clock edge. A row is live when its stored epoch equals the
 // current one. Flush advances the epoch. Every row is zeroed after reset and
 // whenever the epoch wraps, and the current epoch is never zero, so a dead or
 // swept row cannot match. Users must not read, write or flush while `sweeping`.
-class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int) {
-  private val ram = Module(new BlockRam(indexBits, 8 + payloadBits))
+class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int, epochBits: Int = 8) {
+  private val ram = Module(new BlockRam(indexBits, epochBits + payloadBits))
   // A smaller replica can use the same epoch and reset/wrap sweep.
-  val epoch = RegInit(1.U(8.W))
+  val epoch = RegInit(1.U(epochBits.W))
   val row = RegInit(0.U(indexBits.W))
   val sweeping = RegInit(true.B)
   val readIndex = Wire(UInt(indexBits.W))
@@ -50,14 +50,14 @@ class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int) {
   ram.io.write_enable := sweeping || write
   ram.io.write_addr := Mux(sweeping, row, writeIndex)
   ram.io.write_data := Mux(sweeping || !writeLive, 0.U, Cat(epoch, writePayload))
-  val live = ram.io.read_data(payloadBits + 7, payloadBits) === epoch
+  val live = ram.io.read_data(payloadBits + epochBits - 1, payloadBits) === epoch
   val payload = ram.io.read_data(payloadBits - 1, 0)
   when(sweeping) {
     row := row + 1.U
     when(row.andR) { sweeping := false.B }
   }
   when(flush) {
-    when(epoch === 255.U) {
+    when(epoch.andR) {
       epoch := 1.U
       sweeping := true.B
     }.otherwise { epoch := epoch + 1.U }
