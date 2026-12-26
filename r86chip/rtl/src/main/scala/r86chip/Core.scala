@@ -356,18 +356,18 @@ class Core(banks: Int, d: CacheShape) extends Module {
     aBaseOk := true.B
   }
 
-  // Correct direction early. A taken prediction with the wrong target is
-  // caught by the existing full target check in M/X.
+  // Correct branch direction and register jumps here. JR after a table
+  // load often has a stale target. JALR with a displacement uses M's adder.
   val aTaken = MuxLookup(A.f3, false.B)(Seq(
     0.U -> (opA === opB), 1.U -> (opA =/= opB),
     4.U -> (opA.asSInt < opB.asSInt), 5.U -> (opA.asSInt >= opB.asSInt),
     6.U -> (opA < opB), 7.U -> (opA >= opB)))
-  val aJalr = A.is(0x67) && okA
+  val aJalr = A.is(0x67) && okA && A.immI === 0.U
   val aBranch = A.is(0x63) && okA && okB
   val aJump = aJalr || (aBranch && aTaken)
-  val aNext = Mux(aJalr, (opA + A.immI) & "hfffffffe".U, Mux(aTaken, aPC + A.immB, aPC + 4.U))
+  val aNext = Mux(aJalr, Cat(opA(31, 1), 0.U(1.W)), Mux(aTaken, aPC + A.immB, aPC + 4.U))
   val aWrong = (aJalr || aBranch) && !aError && aNext(1, 0) === 0.U &&
-    (aPred =/= aJump)
+    (aPred =/= aJump || (aJalr && aPredT =/= opA(31, 2)))
   redo := aGo && aWrong && !xRedirect
   redoTarget := aNext
 

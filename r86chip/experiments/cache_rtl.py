@@ -141,6 +141,19 @@ def publication_cases():
     p.at(0x2400, i(0x13, 0, 1, 1, 4), ret)
     for _ in range(4):
         p.emit(jal(1, 0x2400 - p.pc), EBREAK)
+    # LW followed by JR dispatches a jump table. The second target has
+    # bit zero set. Also check a displaced JALR writing its link to x1.
+    p.li(18, 0)
+    p.at(0x2500, i(0x03, 2, 6, 5, 0), i(0x67, 0, 0, 6, 0), EBREAK)
+    p.at(0x2600, 0x2700, 0x2801)
+    p.at(0x2700, i(0x13, 0, 18, 18, 1), ret)
+    p.at(0x2800, i(0x13, 0, 18, 18, 2), ret)
+    p.at(0x2900, i(0x13, 0, 18, 18, 4), ret)
+    for entry in (0x2600, 0x2604):
+        p.li(5, entry)
+        p.emit(jal(1, 0x2500 - p.pc))
+    p.li(5, 0x2905)
+    p.emit(i(0x67, 0, 1, 5, -4))
     yield "publish-changing-branches", p.finish()
 
     # Fill all four I ways of a small set. Rewrite the fourth target while

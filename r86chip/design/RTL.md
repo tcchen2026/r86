@@ -26,8 +26,9 @@ the last write to this set. A bank-0
 bank-0 x1 write, which can lag a nearby restore. Jumps train the counter
 to three. A matching row predicts taken when the high counter bit is set.
 Reset sweeps the table. In F1 compare the registered training set with the
-fetch PC to suppress collisions. A can correct direction early and
-X checks the actual target even when the direction was correct. Fetch
+fetch PC to suppress collisions. A corrects branch direction and checks
+the full word target of a zero-displacement JALR against its operand.
+Displaced JALR uses the adder in M. X checks the resolved target. Fetch
 rewinds on a miss. Request the line only when the queue and A, M and X
 are empty, so an older redirect can discard the miss before it reaches
 external RAM. Hits and errors still enter the queue immediately.
