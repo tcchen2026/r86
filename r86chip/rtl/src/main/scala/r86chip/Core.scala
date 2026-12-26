@@ -74,10 +74,12 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val guestFlags = RegInit(0.U(32.W))
   val pendingFlags = RegInit(0.U(32.W))
   // Guest data mappings: l2 is the architectural table, 1024 rows (CPL2,
-  // tag10, page20, R/W2) in block RAM. l1 is a 16-row replica (CPL2,
-  // tag16, page20, R/W2) read inside A. The copies share an epoch. A refilled
+  // tag10, page20, R/W2) in block RAM. l1 is a 128-row replica (CPL2,
+  // tag13, page20, R/W2) read inside A. The copies share an epoch. A refilled
   // l1 row is live only until l2 replaces it or either table is flushed.
-  val l1 = Module(new LutRam(4, 48))
+  private val l1Bits = 7
+  private val l1TagBits = 2 + 20 - l1Bits
+  val l1 = Module(new LutRam(l1Bits, 8 + l1TagBits + 22))
   val l2 = new EpochTable(clock, 10, 34)
   // Only the most recent data fill can add a 64-byte write proof
   // to a read-only row. Both translation tables keep page rights.
@@ -316,7 +318,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val offset = addressBase + A.displacement
   val linear = addressBase + aBase
   l1.io.clk := clock
-  l1.io.read_addr := linear(15, 12)
+  l1.io.read_addr := linear(11 + l1Bits, 12)
   val l1Slot = l1.io.read_data
   // XEA32 holds A until its last beat. Its fetch lookup can borrow the
   // same read port as the address stage.
@@ -413,7 +415,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   jt.readIndex := Mux(hold, mA(10, 0), opA(10, 0))
 
   // First-level row and fetch-row answer, compared in M.
-  val mL1Tag = Reg(UInt(18.W))
+  val mL1Tag = Reg(UInt(l1TagBits.W))
   val mL1Rights = Reg(UInt(2.W))
   val mL1Epoch = Reg(UInt(8.W))
   val mFetchPresent = Reg(Bool())
@@ -442,9 +444,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
     mRD := aDest
     mAddr := address
     mLinear := linear
-    mL1Tag := l1Slot(39, 22)
+    mL1Tag := l1Slot(21 + l1TagBits, 22)
     mL1Rights := l1Slot(1, 0)
-    mL1Epoch := l1Slot(47, 40)
+    mL1Epoch := l1Slot.head(8)
     mFetchPresent := fetchPresent
     mFetchRight := itlbSlot(0)
     mLimit := aLimit
@@ -455,7 +457,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
 
   // ---- M: cache answer and guest qualification ----
   val contextOk = guestContextValid && guestControl(0) && !guestControl(3)
-  val l1Present = mL1Epoch === l2.epoch && mL1Tag === Cat(guestCpl, mLinear(31, 16))
+  val l1Present = mL1Epoch === l2.epoch && mL1Tag === Cat(guestCpl, mLinear(31, 12 + l1Bits))
   def within(bits: Int): Bool = M.probeWidth === 0.U ||
     (M.probeWidth === 1.U && !mLinear(bits - 1, 0).andR) ||
     (M.probeWidth === 2.U && mLinear(bits - 1, 0) <= ((1 << bits) - 4).U)
@@ -1069,7 +1071,11 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.i_word := io.i_word
   front.io.i_error := io.i_error
   io.i_addr := front.io.i_addr
-  io.i_check := front.io.i_check
+  // A miss rewinds fetch. Drain older words first so a redirect can
+  // discard the miss before it takes the shared RAM port. Hits and
+  // fetch errors still enter the queue without waiting for retirement.
+  val oldestFetch = !front.io.valid && !aValid && !mValid && !xValid && live
+  io.i_check := front.io.i_check && (io.i_hit || io.i_error || oldestFetch)
   // Training of the target table. A conditional branch keeps a two-bit
   // counter in its row, created when it is first taken; JALR keeps its last
   // target; a row found on a word that is not a branch is removed.
@@ -1102,7 +1108,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   io.quiet := ((!aValid && !mValid && !xValid) || access.io.active) && !sValid
 
   // Table write ports, driven from X's operands.
-  val l1Index = a(15, 12)
+  val l1Index = a(11 + l1Bits, 12)
   val itlbIndex = a(13, 12)
   val itlbMask = UIntToOH(itlbIndex, 4)
   guestITlb.io.write_enable := effect && tlbFill && f7(0)
@@ -1115,8 +1121,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // during that same interval, including before epoch one is reused.
   val l1Epoch = WireDefault(0.U(8.W))
   l1.io.write_enable := l2.sweeping
-  l1.io.write_addr := Mux(l2.sweeping, l2.row(3, 0), l1Index)
-  l1.io.write_data := Cat(l1Epoch, guestCpl, a(31, 16), b(31, 12), b(1, 0))
+  l1.io.write_addr := Mux(l2.sweeping, l2.row(l1Bits - 1, 0), l1Index)
+  l1.io.write_data := Cat(l1Epoch, guestCpl, a(31, 12 + l1Bits), b(31, 12), b(1, 0))
   l2.writeIndex := a(21, 12)
   l2.writePayload := Cat(guestCpl, a(31, 22), b(31, 12), b(1, 0))
   jt.writeIndex := a(10, 0)
@@ -1141,8 +1147,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   }
   when(xLeaves && doRefill) {
     l1.io.write_enable := true.B
-    l1.io.write_addr := xLinearPage(3, 0)
-    l1.io.write_data := Cat(l2.epoch, guestCpl, xLinearPage(19, 4), xRow)
+    l1.io.write_addr := xLinearPage(l1Bits - 1, 0)
+    l1.io.write_data := Cat(l2.epoch, guestCpl, xLinearPage(19, l1Bits), xRow)
   }
   when(commit && serviceEnter) {
     serviceRecord(0) := xPC

@@ -298,10 +298,10 @@ def cases():
     p.li(5, 9); p.emit(r(0x2b, 5, 0, rs1=5, rs2=5), i(0x07, 2, 21, 1, 4))        # VM set: reason 1
     out.append(("service", p.finish()))
 
-    # Second-level table: pages that share an l1 row alternate, so every access
-    # refills l1 from l2 and replays. Then invalidation, collision and flush.
+    # Alternate pages that share a replica row but have distinct backing
+    # rows. Check refill, invalidation, backing collision and flush.
     p = Program(7)
-    pages = [0x1000, 0x41000, 0x81000, 0xc1000, 0x2000, 0x42000]
+    pages = [0x1000, 0x101000, 0x201000, 0x301000, 0x2000, 0x102000]
     for page in pages:
         p.fill(page)
     p.li(2, 0x01020304)
@@ -310,11 +310,11 @@ def cases():
             p.li(1, page + 0x10 * round)
             p.emit(i(0x07, 2, 8 + n, 1, 3), s(0x27, 2, 1, 2, 5), i(0x13, 0, 2, 2, 0x111),
                    r(0x2b, 0, 0, rd=14 + n, rs1=1, rs2=2 + 4))                   # XTLOOK write dword
-    p.li(1, 0x41000); p.emit(r(0x2b, 2, 0, rs1=1))                               # XTINVAL
+    p.li(1, pages[1]); p.emit(r(0x2b, 2, 0, rs1=1))                              # XTINVAL
     for n, page in enumerate(pages):
         p.li(1, page); p.emit(r(0x2b, 0, 0, rd=8 + n, rs1=1, rs2=2), i(0x07, 4, 14 + n, 1, 0))
     p.fill(0x401000)                                                             # l2 collision with 0x1000
-    for n, page in enumerate((0x1000, 0x401000, 0x81000)):
+    for n, page in enumerate((pages[0], 0x401000, pages[2])):
         p.li(1, page); p.emit(r(0x2b, 0, 0, rd=20 + n, rs1=1, rs2=2), i(0x07, 2, 8 + n, 1, 0))
     p.emit(r(0x2b, 3, 0))                                                        # XTFLUSH
     for n, page in enumerate(pages):
@@ -324,7 +324,7 @@ def cases():
     # An old first-level copy must not revive when the eight-bit epoch
     # repeats. The service handler supplies a different page on the miss.
     p = Program(18)
-    p.li(1, 0x3f000)
+    p.li(1, 0xff000)
     p.li(2, 0x11003)
     p.emit(r(0x2b, 1, 0, rs1=1, rs2=2), i(0x07, 2, 8, 1, 0))
     p.emit(*([r(0x2b, 3, 0)] * 255))

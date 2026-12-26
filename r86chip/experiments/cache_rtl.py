@@ -60,6 +60,10 @@ def run(executable, path, gold, ram, latency, gaps, seed):
                 assert value == gold["registers"][bank][reg], (label, bank, reg, hex(value))
     assert memory == gold["ram_fnv64"], (label, "RAM after sync")
     assert count and count[1] == retired, (label, "missing simulation counters")
+    if path.name in ("wrong_path_fetch_fault", "cold_return_at_limit"):
+        # Just the caller's line and the last line of RAM. A discarded
+        # fallthrough must not start an external read beyond that line.
+        assert count[2] == 2, (label, "unexpected RAM requests", count)
     return count
 
 

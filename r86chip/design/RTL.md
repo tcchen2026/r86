@@ -27,9 +27,11 @@ bank-0 x1 write, which can lag a nearby restore. Jumps train the counter
 to three. A matching row predicts taken when the high counter bit is set.
 Reset sweeps the table. In F1 compare the registered training set with the
 fetch PC to suppress collisions. A can correct direction early and
-X checks the actual target even when the direction was correct. A failed
-fetch queues an error with zero instruction bits. A squashed fault has no
-effect.
+X checks the actual target even when the direction was correct. Fetch
+rewinds on a miss. Request the line only when the queue and A, M and X
+are empty, so an older redirect can discard the miss before it reaches
+external RAM. Hits and errors still enter the queue immediately.
+A failed fetch has zero instruction bits. A squashed fault has no effect.
 
 [Core.scala](../rtl/src/main/scala/r86chip/Core.scala) tracks producers
 through A, M, X and W. Two identical synchronous memories provide the register
@@ -63,7 +65,7 @@ register-selected segments on a held A cycle. The four-entry fetch table
 also serves [Ea32.scala](../rtl/src/main/scala/r86chip/Ea32.scala) while X
 holds the younger word. XEA uses the inclusive CS span for the SIB and
 displacement, preserving the first failing read. The data table has a
-16-entry distributed replica. Its epoch comes from the 1,024-entry backing
+128-entry distributed replica. Its epoch comes from the 1,024-entry backing
 table. Both tags include the two CPL bits. A replica miss can refill and
 replay without entering firmware only on a matching backing tag. A
 matching row with insufficient rights is final. A separate valid bit and

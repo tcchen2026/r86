@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,232 LUT1–4, 1,311 ALU, 2,971 FF, 325 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,606 LUT1–4, 1,311 ALU, 2,968 FF, 325 BSRAM, 147 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -50,9 +50,11 @@ core, caches, prediction, all guest tables and the native ports.
 | CPL-tagged jump table and local I refill rows | 87 | 11,151 | 3,314 | 325 | 71.01 |
 | GCMP and registered predictor collision check | 86 | 11,274 | 3,327 | 325 | 68.57 |
 | GCMP and registered predictor collision check | 87 | 11,246 | 3,327 | 325 | 65.82 |
+| Demand instruction fills and 128 data translation rows in A | 86 | 11,857 | 3,324 | 325 | 62.75 |
+| Demand instruction fills and 128 data translation rows in A | 87 | 11,870 | 3,324 | 325 | 64.99 |
 
-The larger GCMP result uses 75.16% of the [core budget](../README.md),
-leaving 3,726 routed sites. The 325 BSRAMs leave 15 on this device.
+The larger result uses 79.13% of the [core budget](../README.md),
+leaving 3,130 routed sites. The 325 BSRAMs leave 15 on this device.
 Mapped primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
 calibration, storage, display, I/O bridges and board startup. All builds
@@ -384,6 +386,21 @@ in its two windows. Linked interpreter text falls from 344,468 to
 334,016 bytes. Including CPU and leaf helpers, the body occupies
 341,016 bytes, above the [256 KiB objective](../design/INTERPRETER.md).
 The firmware has 838,816 bytes of text and 352,444 of read-only data.
+
+### Instruction fills and translation retries
+
+Replay identical window images on both systems with 48+8 RAM. The two
+OS builds use the same `7b2b404` firmware text. Their flat images differ
+only in three source line numbers for CPU diagnostics.
+Defer instruction misses until older words have drained. Keep 128 data translations in
+the A stage, still backed by the same 1,024 entries. A replica refill
+retries the native word and issues no external transaction by itself.
+Count fills plus dirty evictions separately from these retries.
+
+| PC and start (M steps) | Refills before → after | Bursts before → after | Prior clocks | New clocks | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98, 620 and 710 | 13,552 → 605 | 13,810 → 13,421 | 4,342,486 | 4,227,399 | −2.65% |
+| Windows 2000, 950 | 42,731 → 19,935 | 78,831 → 69,320 | 21,919,888 | 20,735,045 | −5.41% |
 
 ### 128 MiB guest reference
 
