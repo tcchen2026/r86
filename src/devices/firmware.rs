@@ -87,6 +87,16 @@ impl FirmwareShadow {
 
     /// Only low shadow reads can supply ordinary RAM fetch/code-watch tokens.
     pub(crate) fn shadow_reads(&self, addr: u64, len: usize) -> bool {
+        self.shadow_enabled(addr, len, 1)
+    }
+
+    /// One CPU bulk store can target write-only shadow RAM. A persistent
+    /// writable translation would incorrectly use these bytes for reads.
+    pub(crate) fn shadow_writes(&self, addr: u64, len: usize) -> bool {
+        self.shadow_enabled(addr, len, 2)
+    }
+
+    fn shadow_enabled(&self, addr: u64, len: usize, bit: u8) -> bool {
         if self.rom.is_empty()
             || addr < LOW as u64
             || addr >= END as u64
@@ -98,7 +108,7 @@ impl FirmwareShadow {
         let end = addr as usize + len;
         let mut at = addr as usize;
         while at < end {
-            if self.attributes(at) & 1 == 0 {
+            if self.attributes(at) & bit == 0 {
                 return false;
             }
             at = ((at >> 14) + 1) << 14;

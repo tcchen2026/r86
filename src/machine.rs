@@ -3349,12 +3349,9 @@ impl HostBus {
         u32::from(width).checked_mul(units)
     }
 
-    // Physical bulk operations are already bounded by the caller's guest
-    // pages. Device grants must also fit a complete reported physical page;
-    // ordinary RAM retains its existing larger-range operations.
-    // Bulk destination probes exclude Rom. For the remaining RAM and VGA
-    // ranges, reads and writes have identical admission. The mapping stays
-    // fixed between the probe and the commit.
+    // The caller keeps the mapping fixed for one physical copy or fill.
+    // Probe the actual direction. With PAM=2 a ROM read and a shadow RAM
+    // write at the same address use different backing.
     fn direct_range(&mut self, addr: PhysAddr, len: usize, write: bool) -> Option<*mut u8> {
         let addr = self.cpu_phys_range(addr, u32::try_from(len).ok()?)?;
         if len == 0 {
@@ -3366,20 +3363,24 @@ impl HostBus {
             }
         }
         let kind = self.classify_phys_kind(addr, len as u32);
-        if !write && kind == PhysRegionKind::Rom {
+        if kind == PhysRegionKind::Rom {
+            if write {
+                if !self.pci.firmware.shadow_writes(addr.0, len) {
+                    return None;
+                }
+                let at = addr.0 as usize;
+                return Some(self.ram.get_mut(at..at + len)?.as_mut_ptr());
+            }
             return self
                 .pci
                 .firmware
                 .read_range(&self.ram, addr.0, len)
                 .map(|ptr| ptr as *mut u8);
         }
-        let index = if write && kind == PhysRegionKind::Ram {
-            self.fast_ram_index_for_len(addr, len)?
-        } else if !write && matches!(kind, PhysRegionKind::Ram | PhysRegionKind::Rom) {
-            self.fast_ram_index_for_len(addr, len)?
-        } else {
+        if kind != PhysRegionKind::Ram {
             return None;
-        };
+        }
+        let index = self.fast_ram_index_for_len(addr, len)?;
         Some(unsafe { self.ram.as_mut_ptr().add(index) })
     }
 
@@ -4458,8 +4459,7 @@ impl Bus for HostBus {
         let Some(addr) = self.cpu_phys_range(addr, len) else {
             return false;
         };
-        self.direct_range(addr, len as usize, false).is_some()
-            && (self.classify_phys_kind(addr, len) != PhysRegionKind::Rom)
+        self.direct_range(addr, len as usize, true).is_some()
             || self.vga.contains_memory(addr.0, len)
     }
 
@@ -4503,14 +4503,12 @@ impl Bus for HostBus {
             return false;
         };
         let from = self.direct_range(src, len as usize, false);
-        let to = self.direct_range(dst, len as usize, false);
-        let writable = self.classify_phys_kind(dst, len) != PhysRegionKind::Rom;
+        let to = self.direct_range(dst, len as usize, true);
         if let (Some(from), Some(to)) = (from, to) {
-            return writable
-                && !Self::phys_ranges_overlap(PhysAddr(from as u64), PhysAddr(to as u64), len);
+            return !Self::phys_ranges_overlap(PhysAddr(from as u64), PhysAddr(to as u64), len);
         }
         (from.is_some() || self.vga.contains_memory(src.0, len))
-            && ((to.is_some() && writable) || self.vga.contains_memory(dst.0, len))
+            && (to.is_some() || self.vga.contains_memory(dst.0, len))
             && !Self::phys_ranges_overlap(src, dst, len)
     }
 
@@ -13563,6 +13561,35 @@ mod host_bus_tests {
         bus.reset(0);
         assert_eq!(bus.read_phys_u8(PhysAddr(0xfffff)).unwrap(), 0x5a);
         assert_eq!(bus.read_phys_u8(PhysAddr(0xffffffff)).unwrap(), 0x5a);
+    }
+
+    #[test]
+    fn firmware_pam_bulk_writes_obey_the_whole_shadow_range() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        bus.load_bios_rom(&vec![0x5a; 0x40000]).unwrap();
+        let src = PhysAddr(0xfffe9000);
+        let dst = PhysAddr(0xe9000);
+        bus.io_write_u32(0xcf8, 0x8000005c).unwrap();
+        for mode in [0, 1, 2, 3] {
+            bus.io_write_u8(0xcff, mode).unwrap();
+            bus.ram[0xe9000..0xea000].fill(0xa5);
+            let writable = mode & 2 != 0;
+            assert_eq!(bus.phys_ram_copy_supported(src, dst, 4096), writable);
+            assert_eq!(bus.phys_ram_repeat_write_supported(dst, 4), writable);
+            assert!(!bus.phys_ram_copy_supported(dst, src, 4096));
+            // The next PAM nibble is disabled.
+            assert!(!bus.phys_ram_repeat_write_supported(PhysAddr(0xebfff), 2));
+            if writable {
+                bus.copy_phys_to_ram(src, dst, 4096, 1).unwrap();
+                assert_eq!(&bus.ram[0xe9000..0xea000], &[0x5a; 4096]);
+                bus.write_phys_ram_repeat(dst, 2, 0x4321, 2).unwrap();
+                assert_eq!(&bus.ram[0xe9000..0xe9004], &[0x21, 0x43, 0x21, 0x43]);
+                assert_eq!(bus.read_phys_u32(src).unwrap(), 0x5a5a5a5a);
+                let expected = if mode == 2 { 0x5a5a5a5a } else { 0x43214321 };
+                assert_eq!(bus.read_phys_u32(dst).unwrap(), expected);
+                assert_eq!(bus.ioram_page(dst, true).is_some(), mode == 3);
+            }
+        }
     }
 
     #[test]
