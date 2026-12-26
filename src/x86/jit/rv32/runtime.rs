@@ -382,8 +382,9 @@ impl Engine {
         (self.plane + lower::table_slot(name), name)
     }
 
-    fn insert(&mut self, record: Record) {
-        if self.store.insert(record) {
+    fn insert(&mut self, eip: u32, record: Record) {
+        let (_, evicted) = self.store.insert(eip, record);
+        if evicted {
             self.stats.store_evictions += 1;
         }
     }
@@ -464,7 +465,6 @@ impl Engine {
             decode::block_extended(bytes, cpu.eip, BLOCK_INSTRUCTIONS)
         };
         let mut record = Record {
-            eip: cpu.eip,
             facts,
             backing: backing.0,
             version,
@@ -476,7 +476,7 @@ impl Engine {
         };
         let Some(compiled) = lower::block(&decoded, facts) else {
             self.stats.unsupported_entries += 1;
-            self.insert(record);
+            self.insert(cpu.eip, record);
             return Ok(Lookup::Interpret);
         };
         if compiled.arena_bytes() > self.arena.remaining_bytes() {
@@ -495,7 +495,7 @@ impl Engine {
         record.instructions = compiled.instructions;
         record.source = source;
         record.source_len = compiled.bytes as u32;
-        self.insert(record);
+        self.insert(cpu.eip, record);
         Ok(Lookup::Native(Native {
             address,
             instructions: compiled.instructions,

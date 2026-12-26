@@ -95,11 +95,8 @@ impl Cache {
         record.source_len = block.source_bytes as u32;
         record.instructions = block.instructions;
         record.address = pc;
-        self.index.insert(record);
-        let slot = self
-            .index
-            .find(record.eip, record.facts, record.backing)
-            .unwrap();
+        // The entry header holds the source EIP even for split blocks.
+        let (slot, _) = self.index.insert(block.words[0], record);
         let undo = &mut self.undo[slot];
         *undo = [Patch::default(); 2];
         assert!(block.links.len() <= undo.len());
@@ -174,7 +171,6 @@ mod tests {
 
     fn key(eip: u32) -> Record {
         Record {
-            eip,
             facts: 0,
             backing: u64::from(eip),
             version: VERSION,
@@ -232,10 +228,13 @@ mod tests {
         let block = compile::block(&bytes, 0x2000, 0, u32::MAX, 32).unwrap();
         let pc = c.install(key(0x2000), &block, &bytes);
         for facts in 1..=8 {
-            c.index.insert(Record {
-                facts,
-                ..key(0x2000)
-            });
+            c.index.insert(
+                0x2000,
+                Record {
+                    facts,
+                    ..key(0x2000)
+                },
+            );
         }
         assert!(c.index.find(0x2000, 0, 0x2000).is_none());
         for (word, &instruction) in block.words.iter().enumerate() {

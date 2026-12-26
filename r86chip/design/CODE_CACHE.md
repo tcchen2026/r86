@@ -12,6 +12,12 @@ includes EIP, CS base, CS limit and the actual RAM byte backing the entry.
 The block checks dynamic segment and access rights at execution. A page
 version cannot qualify a different backing after a remap.
 
+Each index set groups four EIPs in 16 bytes. A matching EIP selects a
+record for the remaining key checks. A null version pointer invalidates
+that record even if the EIP matches, so removal and reset can leave
+old EIPs in place. EIP zero is a valid key. The installed slot also
+selects the two saved link patches for that block.
+
 A direct-mapped heat table counts eligible visits. The sixteenth visit
 can promote a root. A block consisting of a single CALL, RET or indirect
 jump can start a group only on an already watched page. This preserves

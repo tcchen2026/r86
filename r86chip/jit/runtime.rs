@@ -389,7 +389,6 @@ impl Engine {
             }
             built += 1;
             let record = Record {
-                eip: target,
                 facts: cs,
                 backing: byte,
                 version,
@@ -402,7 +401,7 @@ impl Engine {
             let Some(block) = block else {
                 self.stats.unsupported_entries += 1;
                 bus.chip_cover_code(start, window.min(15) as usize);
-                self.cache.index.insert(record);
+                self.cache.index.insert(target, record);
                 if built == 1 {
                     self.unsupported_backing(byte as u32);
                     break;
