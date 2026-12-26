@@ -57,8 +57,10 @@ holds the younger word. XEA uses the inclusive CS span for the SIB and
 displacement, preserving the first failing read. The data table has a
 16-entry distributed replica. Its epoch comes from the 1,024-entry backing
 table. A replica miss can refill and replay without entering firmware. A
-matching row with insufficient rights is final. Reset and epoch wrap sweep
-both memories before issue resumes.
+matching row with insufficient rights is final. A separate valid bit and
+26-bit tag qualify the latest fill's [limited write permission](GUEST_MEMORY.md)
+in M. Check both the linear address and the access width. Reset and epoch
+wrap sweep both memories before issue resumes.
 
 The jump table and guest return stack are separate from prediction. Check
 the full guest return EIP before using a popped address. A push or pop

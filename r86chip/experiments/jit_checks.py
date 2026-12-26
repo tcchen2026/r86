@@ -1296,9 +1296,37 @@ target:
     ret
 """
 
-# A disjoint byte/word/dword store may complete in the bank-0 service
-# without granting W to the whole page. Exercise two physical aliases,
-# a store across a coverage boundary and a later write into translated code.
+# Compile new code through an alias of a writable 64-byte range. The
+# subsequent edit must retire its translation before the next call.
+CASES["write-line"] = PAGING + """
+    mov edi, 0x1e00
+    mov dword [0x401e00], 0x000001b8
+    mov word [0x401e04], 0xc300
+    mov ecx, 96
+.write:
+    mov eax, [0x401e00]
+    mov [0x401e00], eax
+    inc dword [0x401e20]
+    dec ecx
+    jnz .write
+    mov ecx, 96
+.warm:
+    call edi
+    cmp eax, 1
+    jne fail
+    dec ecx
+    jnz .warm
+    cmp dword [0x401e20], 96
+    jne fail
+    mov byte [0x401e01], 7
+    call edi
+    cmp eax, 7
+    jne fail
+    jmp success
+"""
+
+# Exercise two physical aliases, a store across a coverage boundary
+# and a later write into translated code.
 CASES["watched-store"] = PAGING + """
     mov ecx, 128
 .loop:
@@ -1424,7 +1452,7 @@ def main():
                 assert report["jit_native_steps"] > 100 and report["jit_compiled_blocks"] > 0, report
                 if name in ("smc", "physical-alias", "negative-cache"):
                     assert report["jit_invalidations"] > 0, report
-                if name in ("mixed-code-data", "watched-store", "return-stub"):
+                if name in ("mixed-code-data", "watched-store", "write-line", "return-stub"):
                     assert report["jit_invalidations"] == 1, report
             reports[(jit, "iss")] = report
             if system is not None:

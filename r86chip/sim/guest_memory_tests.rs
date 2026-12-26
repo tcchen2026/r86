@@ -548,6 +548,40 @@ fn native_service_fills_and_retries_on_the_same_register_bank() {
 }
 
 #[test]
+fn write_line_checks_the_full_store_and_rmw_before_access() {
+    for (width, offset, allowed) in [
+        (0, 63, true),
+        (1, 62, true),
+        (1, 63, false),
+        (2, 57, true),
+        (2, 60, true),
+        (2, 61, false),
+        (2, 64, false),
+    ] {
+        for store in [true, false] {
+            let (mut c, mut m) = setup();
+            configure(&mut c, &mut m, 1, 0, 0x4001, 0x10009, 0);
+            service_vector(&mut c, &mut m);
+            c.x[3] = 0x4000 + offset;
+            c.x[5] = u32::MAX;
+            let word = if store {
+                r(0x27, width, 0, 3, 4, 0)
+            } else {
+                r(0x07, [6, 7, 3][width as usize], 5, 3, 0, 0)
+            };
+            let pc = c.pc;
+            execute(&mut c, &mut m, word);
+            assert_eq!(c.pc, if allowed { pc + 4 } else { 0x8000 });
+            assert_eq!(c.guest_service[3], if allowed { 0 } else { 4 });
+            assert_eq!(c.x[5], if !store && allowed { 0 } else { u32::MAX });
+            let mask = u32::MAX >> (32 - (8 << width));
+            let value = if store && allowed { c.x[4] & mask } else { 0 };
+            assert_eq!(m.read(0x10000 + offset, 32), value);
+        }
+    }
+}
+
+#[test]
 fn store_commit_waits_for_service_retry_and_native_bus_success() {
     let (mut c, mut m) = setup();
     service_vector(&mut c, &mut m);

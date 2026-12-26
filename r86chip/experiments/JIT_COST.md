@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,802 LUT1–4, 1,290 ALU, 2,843 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,871 LUT1–4, 1,291 ALU, 2,870 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -36,6 +36,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Four-round multiply | 87 | 10,575 | 3,182 | 304 | 74.52 |
 | Two prediction ways | 86 | 10,701 | 3,199 | 317 | 71.21 |
 | Two prediction ways | 87 | 10,697 | 3,199 | 317 | 78.80 |
+| Limited write permission | 86 | 10,859 | 3,226 | 317 | 77.98 |
+| Limited write permission | 87 | 10,811 | 3,226 | 317 | 76.13 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -232,6 +234,22 @@ with a second prediction way. The registered system uses 13 more BSRAMs.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Windows 98 | 187,817,175 | 185,393,360 | −1.29% | 314,143 | 306,500 |
 | Windows 2000 | 106,214,367 | 103,540,836 | −2.52% | 345,361 | 330,836 |
+
+### Writes near translated code
+
+Use the two prediction ways and the 48+8 RAM model. Compare `c07e87f`
+with [limited writes](../design/GUEST_MEMORY.md). The Windows 98 run from
+reset through the drag retired 48,313,764,254 versus 45,575,697,499 RV32
+words. Both matched 300,133 CPU observations, RAM and the final frame.
+The 130M sample repeatedly stores within one 64-byte range on a watched
+page. The four separate RTL samples save 4.15% of aggregate clocks.
+
+| Start (M steps) | Page grants only, clocks | Limited writes, clocks | Change |
+| ---: | ---: | ---: | ---: |
+| 130 | 23,527,362 | 16,714,454 | −28.96% |
+| 960 | 129,060,295 | 128,856,056 | −0.16% |
+| 1,140 | 30,977,986 | 29,857,016 | −3.62% |
+| 1,180 | 20,675,700 | 20,347,420 | −1.59% |
 
 ### 128 MiB guest reference
 

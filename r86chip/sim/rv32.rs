@@ -152,15 +152,23 @@
 //!
 //! XTLOOK mode bits 1:0 select size: 0=byte, 1=word, 2=dword; 3 is illegal.
 //! Bits 3:2 select intent: 0=read, 1=write, 2=instruction fetch, 3=read-modify-write.
-//! All upper mode bits must be zero. Both XTFILL forms take any guest address in rs1
-//! (its low 12 bits are ignored). rs2 bits 31:12 hold the NATIVE RAM page base;
-//! data fills accept only bits 0/1 for read/write, and fetch fills accept only
-//! bit 2 for execute. Every other low bit is reserved zero (including X in a
-//! data fill and R/W in a fetch fill). Invalid metadata or funct7 > 1 traps
+//! All upper mode bits must be zero. Both XTFILL forms take a guest address in rs1.
+//! rs2 bits 31:12 hold the native RAM page base. Normal data fills use bits
+//! 0/1 for read/write. Fetch fills use bit 2 for execute. Other low bits
+//! must be zero, with one exception for a data fill described below.
+//! Invalid metadata or funct7 > 1 traps
 //! without changing EITHER table. Zero
 //! rights are legal and can never hit. Rights are software proofs, not raw x86
 //! PTE bits: e.g. RMW requires BOTH read and write, fetch requires the fetch bit.
 //! Publication replaces rights; it never merges them with an older proof.
+//!
+//! XTFILL.D with low twelve bits 9 grants page reads and writes confined
+//! to the single 64-byte range containing rs1. Both ends of a write or RMW
+//! must fit that range. The additional write proof belongs to the latest
+//! data fill only. Any legal data fill, XTINVAL or table flush revokes it.
+//! A fetch fill leaves it intact. Software must revoke the proof before
+//! publishing code that depends on any byte of the range, including aliases.
+//!
 //! To establish data and execute proofs for the same page, issue both forms.
 //! They have independent lifetimes: a data fill cannot grant/revoke execute,
 //! nor can an execute fill grant/revoke data access. Software invalidation must
@@ -685,6 +693,8 @@ pub struct Core {
     /// Software-filled data table; ordinary RV fetches/loads/stores never use
     /// either guest table. Native bank switches preserve both tables.
     guest_dtlb: Box<[Option<GuestMapping>; DATA_ROWS]>,
+    /// Guest linear bits 31:6 for the last data fill's limited write proof.
+    guest_write_line: Option<u32>,
     /// Execute-only translation capacity, not cached x86 bytes or decoded code.
     guest_itlb: [Option<GuestMapping>; FETCH_ROWS],
     /// Native [base,limit) aperture for table fills, page aligned and nonwrapping.
@@ -742,6 +752,7 @@ impl Core {
             flags: 0,
             pending_flags: 0,
             guest_dtlb: Box::new([None; DATA_ROWS]),
+            guest_write_line: None,
             guest_itlb: [None; FETCH_ROWS],
             guest_region: (0, 0),
             guest_context: None,
@@ -764,15 +775,19 @@ impl Core {
             value,
         }
     }
-    /// Probe capacity only; context/segment/rights qualification stays at the
-    /// operation below. There is no fallback between these independent views.
-    fn guest_mapping(&self, linear: u32, fetch: bool) -> Option<GuestMapping> {
+    /// Return the indexed row with its rights for this span. The caller
+    /// still checks tag, alignment and required rights.
+    fn guest_mapping(&self, linear: u32, fetch: bool, bytes: u32) -> Option<GuestMapping> {
         let table: &[_] = if fetch {
             &self.guest_itlb
         } else {
             &self.guest_dtlb[..]
         };
-        table[(linear >> 12) as usize & (table.len() - 1)]
+        let mut entry = table[(linear >> 12) as usize & (table.len() - 1)]?;
+        if !fetch && self.guest_write_line == Some(linear >> 6) && (linear & 63) + bytes <= 64 {
+            entry.rights |= 2;
+        }
+        Some(entry)
     }
 
     fn flush_guest_mappings(&mut self, diagnostic_kind: usize) {
@@ -787,6 +802,7 @@ impl Core {
             );
         }
         self.guest_dtlb.fill(None);
+        self.guest_write_line = None;
         self.guest_itlb.fill(None);
     }
     /// Qualify one guest access: the native byte address, or the service reason.
@@ -802,7 +818,7 @@ impl Core {
         };
         let seg = self.guest_segments[g.segment];
         let linear = seg.base.wrapping_add(g.offset);
-        let entry = self.guest_mapping(linear, g.fetch);
+        let entry = self.guest_mapping(linear, g.fetch, g.bytes);
         let bad_span = if g.span {
             (linear & 0xfff) + g.bytes > 4096
         } else {
@@ -937,7 +953,7 @@ impl Core {
             return Ok(None);
         }
         let Some(entry) = self
-            .guest_mapping(linear, true)
+            .guest_mapping(linear, true, bytes)
             .filter(|e| e.linear_page == linear & !4095 && e.rights & 4 != 0)
         else {
             return Ok(None);
@@ -1314,7 +1330,7 @@ impl Core {
                         let mode = word >> 20;
                         let align_mask = (1 << (mode & 3)) - 1;
                         let required = [1, 2, 4, 3][(mode >> 2) as usize];
-                        let entry = self.guest_mapping(a, mode >> 2 == 2);
+                        let entry = self.guest_mapping(a, mode >> 2 == 2, align_mask + 1);
                         if let Some(stats) = &mut self.tlb_stats {
                             stats.probe(
                                 false,
@@ -1337,7 +1353,13 @@ impl Core {
                             _ => u32::MAX,
                         });
                     }
-                    1 if d == 0 && k <= 1 && b & (if k == 0 { 0xffc } else { 0xffb }) == 0 => {
+                    1 if d == 0
+                        && match k {
+                            0 => b & 0xffc == 0 || b & 0xfff == 9,
+                            1 => b & 0xffb == 0,
+                            _ => false,
+                        } =>
+                    {
                         let page = b & !0xfff;
                         let table: &mut [_] = if k == 0 {
                             &mut self.guest_dtlb[..]
@@ -1358,6 +1380,10 @@ impl Core {
                         if let Some(stats) = &mut self.tlb_stats {
                             stats.fill(table[slot], mapping, b & 7);
                         }
+                        if k == 0 {
+                            self.guest_write_line =
+                                (mapping.is_some() && b & 8 != 0).then_some(a >> 6);
+                        }
                         table[slot] = mapping;
                     }
                     2 if d == 0 && word >> 20 == 0 => {
@@ -1371,6 +1397,7 @@ impl Core {
                             );
                         }
                         self.guest_dtlb[index] = None;
+                        self.guest_write_line = None;
                         self.guest_itlb[index & (FETCH_ROWS - 1)] = None;
                     }
                     3 if d == 0 && a_reg == 0 && word >> 20 == 0 => {

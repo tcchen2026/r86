@@ -484,7 +484,7 @@ impl Engine {
                 let (phys, grant) = mmu::probe_resident_data(cpu, bus, linear, write)?;
                 let Some(token) = grant else {
                     // Reason 4 establishes segment bounds and a single linear
-                    // page. Only a plain store may consume this address once.
+                    // page. Only a plain store can finish inside the bus.
                     let plain = match word & 127 {
                         0x27 | 0x77 => f < 3,
                         0x5b => f >= 4 && word & (1 << 30) == 0,
@@ -495,7 +495,7 @@ impl Engine {
                     }
                     let bytes = native::store_value(word).to_le_bytes();
                     return bus
-                        .chip_store_once(phys, &bytes[..1 << (f & 3)])
+                        .chip_store(cpu, linear, phys, &bytes[..1 << (f & 3)])
                         .then_some(retry + 4);
                 };
                 token

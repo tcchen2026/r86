@@ -79,6 +79,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // l1 row is live only until l2 replaces it or either table is flushed.
   val l1 = Module(new LutRam(4, 46))
   val l2 = new EpochTable(clock, 10, 32)
+  // Only the most recent data fill can add a 64-byte write proof
+  // to a read-only row. Both translation tables keep page rights.
+  val writeLineValid = RegInit(false.B)
+  val writeLine = Reg(UInt(26.W))
   // Four fetch rows (tag18, page20, X1) for the interpreter's code reads.
   val guestITlb = Module(new LutRam(2, 39))
   val guestITlbValid = RegInit(0.U(4.W))
@@ -447,15 +451,17 @@ class Core(banks: Int, d: CacheShape) extends Module {
   // ---- M: cache answer and guest qualification ----
   val contextOk = guestContextValid && guestControl(0) && !guestControl(3)
   val l1Present = mL1Epoch === l2.epoch && mL1Tag === mLinear(31, 16)
+  def within(bits: Int): Bool = M.probeWidth === 0.U ||
+    (M.probeWidth === 1.U && !mLinear(bits - 1, 0).andR) ||
+    (M.probeWidth === 2.U && mLinear(bits - 1, 0) <= ((1 << bits) - 4).U)
+  val lineWrite = writeLineValid && mLinear(31, 6) === writeLine && within(6)
+  val dataRights = mL1Rights | Cat(lineWrite, false.B)
   val tlbRightsOk = Mux(M.probeFetch, mFetchRight,
-    (mL1Rights & M.probeRequired(1, 0)) === M.probeRequired(1, 0))
+    (dataRights & M.probeRequired(1, 0)) === M.probeRequired(1, 0))
   val naturallyAligned = M.probeWidth === 0.U ||
     (M.probeWidth === 1.U && !mLinear(0)) ||
     (M.probeWidth === 2.U && mLinear(1, 0) === 0.U)
-  val samePage = M.probeWidth === 0.U ||
-    (M.probeWidth === 1.U && mLinear(11, 0) =/= "hfff".U) ||
-    (M.probeWidth === 2.U && mLinear(11, 0) <= "hffc".U)
-  val mSpanOk = Mux(M.guestMemory && M.guestSpan, samePage, naturallyAligned)
+  val mSpanOk = Mux(M.guestMemory && M.guestSpan, within(12), naturallyAligned)
   val mTlbHit = Mux(M.probeFetch, mFetchPresent, l1Present) && tlbRightsOk && mSpanOk
   // Only an absent l1 row leaves the answer to l2; a present row is final.
   val mWalk = !M.probeFetch && !l1Present && mSpanOk
@@ -883,7 +889,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
       switch(f3) {
         is(0.U) { writeRD := true.B; other := Mux(xTlbHit, xAddr, "hffffffff".U) }
         is(1.U) {
-          dynamic := b(11, 3).orR || Mux(f7(0), b(1, 0).orR, b(2))
+          dynamic := Mux(f7(0), b(11, 3).orR || b(1, 0).orR,
+            b(11, 2).orR && b(11, 0) =/= 9.U)
           tlbFill := true.B
         }
         is(2.U) { tlbInvalidate := true.B }
@@ -1161,6 +1168,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
       when(f7(0)) {
         guestITlbValid := (guestITlbValid & ~itlbMask) | Mux(allowed, itlbMask, 0.U)
       }.otherwise {
+        writeLineValid := allowed && b(3)
+        writeLine := a(31, 6)
         l1.io.write_enable := true.B
         when(allowed) { l1Epoch := l2.epoch }
         l2.write := true.B
@@ -1168,6 +1177,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       }
     }
     when(tlbInvalidate) {
+      writeLineValid := false.B
       l1.io.write_enable := true.B
       l2.write := true.B
       guestITlbValid := guestITlbValid & ~itlbMask
@@ -1186,6 +1196,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
       guestIdentity := b
     }
     when(flushTables) {
+      writeLineValid := false.B
       l2.flush := true.B
       guestITlbValid := 0.U
     }

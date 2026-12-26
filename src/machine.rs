@@ -2398,6 +2398,8 @@ pub(crate) struct HostBus {
     ram: MachineRam,
     #[cfg(feature = "jit")]
     jit_code_pages: Option<crate::x86::jit::validity::CodePages>,
+    #[cfg(chip_jit)]
+    chip_write_line: Option<LinearAddr>,
     regions: PhysRegionMap<8>,
     frame_roles: Vec<FrameRoleFlags>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2635,6 +2637,8 @@ impl HostBus {
             ram,
             #[cfg(feature = "jit")]
             jit_code_pages: None,
+            #[cfg(chip_jit)]
+            chip_write_line: None,
             regions,
             frame_roles,
             tracked_writes: TrackedWriteStats::default(),
@@ -3421,18 +3425,29 @@ impl HostBus {
     }
 
     #[cfg(chip_jit)]
-    pub(crate) fn chip_cover_code(&self, offset: u64, len: usize) {
+    pub(crate) fn chip_cover_code(&mut self, offset: u64, len: usize) {
+        // Any new dependency can overlap the single writable line via an
+        // alias. Retire it before publishing even a negative entry.
+        if let Some(linear) = self.chip_write_line.take() {
+            crate::chipjit::native::invalidate_data(linear.0);
+        }
         self.jit_code_pages
             .as_ref()
             .unwrap()
             .cover(offset as usize, len);
     }
 
-    /// A checked scalar store can complete without granting a writable
-    /// page. VGA still owns its latches, banks, plane masks and aperture.
-    /// Ordinary RAM must be disjoint from every translated dependency.
+    /// A checked scalar store can complete without a writable page.
+    /// Only disjoint RAM can keep a 64-byte write proof. VGA owns its
+    /// latches, banks, plane masks and aperture.
     #[cfg(chip_jit)]
-    pub(crate) fn chip_store_once(&mut self, phys: PhysAddr, bytes: &[u8]) -> bool {
+    pub(crate) fn chip_store(
+        &mut self,
+        cpu: &mut Cpu,
+        linear: LinearAddr,
+        phys: PhysAddr,
+        bytes: &[u8],
+    ) -> bool {
         let Some(token) = self.jit_page_table_source(phys) else {
             if !self.jit_rechecks_enabled() || !self.vga.memory_write_bytes(phys.0, bytes) {
                 return false;
@@ -3448,6 +3463,12 @@ impl HostBus {
         }
         self.record_tracked_write(PhysWrite::new(WriteOrigin::Cpu, phys, bytes.len() as u8));
         self.ram[start..end].copy_from_slice(bytes);
+        // disjoint checked every touched 64-byte line. Never replace a
+        // live read translation with a different PTE seen by the write.
+        if cpu.cached_current_read_translation(linear) == Some(token) {
+            self.chip_write_line = Some(linear);
+            crate::chipjit::native::fill_data(linear.0, (token.0 as u32 & !4095) | 9);
+        }
         true
     }
 

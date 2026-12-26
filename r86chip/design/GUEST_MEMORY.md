@@ -55,9 +55,19 @@ live read-only grant a newer PTE may name another page. Leave that
 operation to the interpreter. [`probe_resident_data`](../../src/x86/mmu.rs)
 returns a checked physical address and an optional page grant. A failed
 walk returns neither. A plain scalar store can use the checked address
-once for a disjoint watched range or a VGA write. The bus still checks
-the exact range and records the write. No writable page grant survives
-that operation. String instructions follow the [paired access rule](RUNTIME.md).
+for a disjoint watched range or a VGA write. The bus checks the exact
+range and records the write. String instructions follow the
+[paired access rule](RUNTIME.md).
+
+On watched RAM, [chip_store](../../src/machine.rs) requires every touched
+64-byte range to be free of code dependencies. If the current read token
+agrees with the write walk, XTFILL.D can preserve page reads and allow
+writes wholly inside the first such range. The software TLB keeps its
+read-only entry. This limited permission cannot extend to VGA or across a
+range boundary. The next data fill, XTINVAL or translation flush clears
+it. Before adding any [code dependency](CODE_CACHE.md), including a
+negative entry or a revalidated block, firmware invalidates the last
+such linear address. This also handles physical aliases.
 
 See [memory tests](../sim/guest_memory_tests.rs),
 [translation tests](../sim/tlb_tests.rs), [fresh-byte tests](../sim/ea_tests.rs)

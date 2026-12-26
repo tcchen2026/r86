@@ -33,6 +33,35 @@ fn lookup(c: &mut Core, m: &mut Memory, linear: u32, mode: u32) -> u32 {
 }
 
 #[test]
+fn guest_tlb_write_line_tracks_only_the_latest_data_fill() {
+    let mut c = Core::new(0x1000);
+    let mut m = Memory::new(0x20000);
+    region(&mut c, &mut m, 0x10000, 0x18000);
+    fill_view(&mut c, &mut m, 0x407d, 0x10009, false);
+    fill_view(&mut c, &mut m, 0x4000, 0x11004, true);
+    assert_eq!(lookup(&mut c, &mut m, 0x403f, 4), u32::MAX);
+    assert_eq!(lookup(&mut c, &mut m, 0x4040, 6), 0x10040);
+    assert_eq!(lookup(&mut c, &mut m, 0x407c, 14), 0x1007c);
+    assert_eq!(lookup(&mut c, &mut m, 0x407f, 4), 0x1007f);
+    assert_eq!(lookup(&mut c, &mut m, 0x4080, 4), u32::MAX);
+    assert_eq!(lookup(&mut c, &mut m, 0x4080, 2), 0x10080);
+    assert_eq!(lookup(&mut c, &mut m, 0x4040, 10), 0x11040);
+
+    // A second line on an alias replaces the first write proof.
+    fill_view(&mut c, &mut m, 0x5040, 0x10009, false);
+    assert_eq!(lookup(&mut c, &mut m, 0x4040, 6), u32::MAX);
+    assert_eq!(lookup(&mut c, &mut m, 0x5040, 6), 0x10040);
+    c.x[1] = 0x7000;
+    execute(&mut c, &mut m, word(2, 0, 1, 0));
+    assert_eq!(lookup(&mut c, &mut m, 0x5040, 6), u32::MAX);
+    assert_eq!(lookup(&mut c, &mut m, 0x5040, 2), 0x10040);
+    fill_view(&mut c, &mut m, 0x4040, 0x10009, false);
+    fill_view(&mut c, &mut m, 0x5000, 0x18009, false);
+    assert_eq!(lookup(&mut c, &mut m, 0x4040, 6), u32::MAX);
+    assert_eq!(lookup(&mut c, &mut m, 0x5000, 2), u32::MAX);
+}
+
+#[test]
 fn guest_tlb_attribution_distinguishes_rights_churn_collisions_and_revocation() {
     let mut c = Core::new(0x1000);
     let mut m = Memory::new(0x20000);
@@ -308,6 +337,8 @@ fn guest_tlb_illegal_words_and_region_changes_are_precise() {
         (word(1, 0, 1, 34), 0x10000, 0x10002), // W in fetch fill
         (word(1, 0, 1, 34), 0x10000, 0x10008), // fetch reserved metadata
         (word(1, 0, 1, 2), 0x10000, 0x10008),  // metadata reserved bits
+        (word(1, 0, 1, 2), 0x10000, 0x1000b),  // whole-page and limited writes
+        (word(1, 0, 1, 34), 0x10000, 0x10009), // data proof in fetch fill
         (word(2, 0, 1, 1), 0x10000, 0x18000),
         (word(3, 0, 1, 0), 0x10000, 0x18000),
         (word(4, 3, 1, 2), 0x10000, 0x18000),

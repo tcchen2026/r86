@@ -175,6 +175,17 @@ def cases():
     out = list(guest_words())
     rng = random.Random(86)
 
+    # Count rejected RMWs and stores without refilling. Reads may span
+    # adjacent lines on this page. Writes must fit entirely in 5040..507f.
+    p = Program()
+    p.at(HANDLER, i(0x13, 0, 26, 26, 1), r(0x2b, 7, 1, rd=30),
+         i(0x13, 0, 30, 30, 4), r(0x2b, 7, 2, rs1=30))
+    p.fill(0x5041, 9)
+    p.li(8, 0x5000); p.li(9, 0x76543210)
+    for off in (0x3d, 0x40, 0x42, 0x7c, 0x7d, 0x80):
+        p.emit(i(0x07, 3, 10, 8, off), s(0x27, 2, 8, 9, off), i(0x07, 2, 11, 8, off))
+    out.append(("write-line-span", p.finish()))
+
     # Displacement loads and stores: every funct3, both segments, every byte
     # alignment, word crossings, prefilled hits and handler fills.
     for segment, (load, store) in enumerate(((0x07, 0x27), (0x47, 0x77))):

@@ -91,12 +91,22 @@ def reference(image, banks, fault_pc=-1):
     flags = pending_flags = 0
     guest_maps = {}
     guest_fetch_maps = {}
+    write_line = None
     guest_base = guest_limit = 0
     guest_context = None
     guest_segments = [(0, 0, 0)] * 6
     service_vector, service_active = 0, False
     service_record = [0] * 4
     ea_registers, ea_info = None, MASK
+
+    def permits(mapping, address, width, required):
+        if mapping is None or mapping[0] != address // 4096:
+            return False
+        rights = mapping[2]
+        if write_line is not None and write_line <= address and address + width <= write_line + 64:
+            rights |= 2
+        return rights & required == required
+
     for _ in range(200000):
         old_bank = bank
         word = 0
@@ -259,31 +269,37 @@ def reference(image, banks, fault_pc=-1):
                     entry = (guest_fetch_maps if mode // 4 == 2 else guest_maps).get(
                         page % (4 if mode // 4 == 2 else 1024))
                     value = MASK
-                    if (entry is not None and entry[0] == page and
-                            entry[2] & required == required and offset % (1 << (mode % 4)) == 0):
+                    width = 1 << (mode % 4)
+                    if permits(entry, address, width, required) and offset % width == 0:
                         value = entry[1] + offset
                 elif f3 == 1:
                     if rd or f7 > 1:
                         illegal()
                     address, payload = reg(r1), reg(r2)
-                    if payload & (0xffb if f7 else 0xffc):
-                        illegal()
                     page, offset = divmod(payload, 4096)
+                    if offset not in ((0, 4) if f7 else (0, 1, 2, 3, 9)):
+                        illegal()
+                    if not f7:
+                        write_line = None
                     table = guest_fetch_maps if f7 else guest_maps
                     index = address // 4096 % (4 if f7 else 1024)
                     table.pop(index, None)
                     if guest_base <= page * 4096 < guest_limit:
-                        table[index] = (address // 4096, page * 4096, offset)
+                        table[index] = (address // 4096, page * 4096, offset & 7)
+                        if offset == 9:
+                            write_line = address & ~63
                 elif f3 == 2:
                     if rd or word >> 20:
                         illegal()
                     guest_maps.pop(reg(r1) // 4096 % 1024, None)
                     guest_fetch_maps.pop(reg(r1) // 4096 % 4, None)
+                    write_line = None
                 elif f3 == 3:
                     if rd or r1 or word >> 20:
                         illegal()
                     guest_maps.clear()
                     guest_fetch_maps.clear()
+                    write_line = None
                 elif f3 == 4:
                     if rd or f7:
                         illegal()
@@ -293,6 +309,7 @@ def reference(image, banks, fault_pc=-1):
                     guest_base, guest_limit = base, limit
                     guest_maps.clear()
                     guest_fetch_maps.clear()
+                    write_line = None
                 elif f3 == 5:
                     if rd or f7:
                         illegal()
@@ -302,6 +319,7 @@ def reference(image, banks, fault_pc=-1):
                     if context != guest_context:
                         guest_maps.clear()
                         guest_fetch_maps.clear()
+                        write_line = None
                         guest_segments = [(0, 0, 0)] * 6
                     guest_context = context
                 elif f3 == 6:
@@ -350,7 +368,7 @@ def reference(image, banks, fault_pc=-1):
                     service_reason = 2
                 elif (page_offset + width > 4096 if unaligned_fetch else linear % width):
                     service_reason = 3
-                elif mapping is None or mapping[0] != page or mapping[2] & required != required:
+                elif not permits(mapping, linear, width, required):
                     service_reason = 4
                 else:
                     service_reason = 0
@@ -674,6 +692,20 @@ def tlb_cases():
     struct.pack_into("<I", p.mem, 0x10004, 0xfffffffe)
     result.append(("xtlb_software_refill_rmw", p.finish(), -1, False))
 
+    p = Program()
+    region(p)
+    fill_view(p, 0x407d, 0x10009)
+    fill_view(p, 0x4000, 0x11004, True)
+    for addr in (0x403f, 0x4040, 0x407c, 0x407f, 0x4080):
+        p.li(1, addr)
+        for mode in (0, 4, 6, 8, 14):
+            p.emit(it(0x2b, 3, 0, 1, mode))
+    fill_view(p, 0x5040, 0x10009)
+    p.li(1, 0x4040); p.emit(it(0x2b, 3, 0, 1, 6))
+    p.li(1, 0x5040); p.emit(it(0x2b, 3, 0, 1, 6))
+    p.emit(it(0x2b, 0, 2, 0, 0), it(0x2b, 3, 0, 1, 6), it(0x2b, 4, 0, 1, 2))
+    result.append(("xtlb_write_line", p.finish(), -1, False))
+
     bad = [
         (it(0x2b, 3, 0, 1, 3), 0x10000, 0x18000),
         (it(0x2b, 3, 0, 1, 16), 0x10000, 0x18000),
@@ -691,6 +723,8 @@ def tlb_cases():
         (it(0x2b, 0, 4, 1, 2), 0x10001, 0x18000),
         (it(0x2b, 0, 4, 1, 2), 0x10000, 0x18001),
         (it(0x2b, 0, 4, 1, 2), 0xfffff000, 0),
+        (it(0x2b, 0, 1, 1, 2), 0x10000, 0x1000b),
+        (it(0x2b, 0, 1, 1, 34), 0x10000, 0x10009),
     ]
     for n, (instruction, a, b) in enumerate(bad):
         p = Program()
@@ -750,6 +784,15 @@ def guest_memory_cases():
         p.emit(it(0x13, 20, 0, 20, 4), custom(0x2b, 7, a=20, k=2))
 
     result = []
+    p = setup()
+    vector(p)
+    config(p, 1, 0x4041, 0x10009)
+    for addr in (0x403c, 0x4040, 0x407c, 0x4080):
+        p.li(3, addr)
+        p.emit(custom(0x5b, 2, 5, 3, k=11), custom(0x5b, 6, a=3, b=4, k=3))
+        p.emit(custom(0x5b, 2, 6, 3, k=3))
+    result.append(finish_service(p, "guest_write_line", skip))
+
     p = setup()
     p.li(10, 0x8004); p.emit(it(0x03, 11, 2, 10, 0))
     struct.pack_into("<I", p.mem, 0x8004, 0x12345678)
