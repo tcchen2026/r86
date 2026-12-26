@@ -197,6 +197,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val xLane = Reg(UInt(2.W))
   val xControl = Reg(UInt(7.W))
   val xShiftKind = Reg(UInt(3.W))
+  // XSHD can read the old CL alongside two dword operands.
+  val guestCount = RegInit(0.U(5.W))
   val xSystem = Reg(Bool())
   val wWrite = RegInit(false.B)
   val wRD = Reg(UInt(6.W))
@@ -558,7 +560,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
           hi =/= 0.U || (f3 === 4.U && rd =/= 0.U) || (f3 === 7.U && rs1(4)))
       }
       is("h1b".U) { bad := F.incdec && hi =/= 1.U && hi =/= "hfff".U }
-      is("h3b".U) { bad := f3 > 4.U || f7 > 7.U }
+      is("h3b".U) {
+        bad := Mux(f3 === 7.U, !bk || f7(0),
+          f7 > 7.U || (f3 >= 5.U && (!f7(0) || rs2 =/= 1.U)))
+      }
       is("h2b".U) {
         bad := MuxLookup(f3, true.B)(Seq(
           0.U -> (w(31, 24) =/= 0.U || w(21, 20) === 3.U),
@@ -644,7 +649,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
       Mux(mMisaligned, mAddr, Mux(mEcall, 0.U, Mux(mEbreak, mPC, mWord)))))
     xTargetBad := mTarget(1, 0) =/= 0.U
     xUnit := Mux(mDone, 0.U, Cat(!units.reduce(_ || _), Cat(units.reverse)))
-    xLane := Mux(M.is(0x0b), M.f3(1, 0), Mux(M.is(0x3b), M.f7(2, 1), 0.U))
+    xLane := Mux(M.is(0x0b), M.f3(1, 0),
+      Mux(M.is(0x3b) && M.f3 =/= 7.U, M.f7(2, 1), 0.U))
     // XALUI is XALU on the dword lane with an immediate, always committed.
     // funct3 7 is INC (imm 1) or DEC (imm -1): ADD or SUB of one, CF kept.
     xControl := Mux(M.xalui,
@@ -700,7 +706,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val less = Mux(f3(0), a < b, a.asSInt < b.asSInt)
   val xCondition = XFlags.condition(rs1, flagsNow)
   val (guestResult, guestStatus) = XFlags.alu(a, b, xLane, xControl, flagsNow)
-  val (shiftResult, shiftStatus) = XFlags.shift(a, b(4, 0), xShiftKind, xLane, flagsNow)
+  val amount = xWord(31, 27)
+  val shiftCount = Mux(xShiftKind === 7.U, Mux(amount.orR, amount, guestCount), b(4, 0))
+  val (shiftResult, shiftStatus) = XFlags.shift(a, b, shiftCount, xShiftKind, xWord(26), xLane, flagsNow)
   val merged = XFlags.merge(a, Mux(xUnit(1), shiftResult, guestResult), xLane)
   val strobes = (MuxLookup(X.accessWidth, 15.U(8.W))(Seq(
     0.U -> 1.U(8.W), 1.U -> 3.U(8.W))) << xAddr(1, 0))(7, 0)
@@ -882,7 +890,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     is("h1b".U) { writeRD := true.B; statusWrite := true.B; statusCommit := true.B }
     is("h3b".U) {
       writeRD := true.B
-      statusWrite := b(4, 0) =/= 0.U; statusCommit := true.B
+      statusWrite := shiftCount.orR; statusCommit := true.B
       statusValue := shiftStatus
     }
     is("h2b".U) {
@@ -975,7 +983,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320003".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320004".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
@@ -1223,6 +1231,10 @@ class Core(banks: Int, d: CacheShape) extends Module {
   wWrite := effect && writeRD && writeIndex =/= 0.U
   wRD := Cat(writeBank, writeIndex)
   wValue := value
+  // Capture on the same edge as W, including writes from bank 0.
+  when(effect && writeRD && writeBank && writeIndex === 9.U) {
+    guestCount := value(4, 0)
+  }
   rf.foreach { ram =>
     ram.io.write_enable := wWrite
     ram.io.write_addr := wRD

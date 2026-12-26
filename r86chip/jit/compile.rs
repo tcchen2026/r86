@@ -175,7 +175,7 @@ impl Asm {
         }
     }
     fn shift(&mut self, dst: Value, kind: u8, count: Value) {
-        let op = [0, 1, 2, 4, 3][kind as usize]; // XSH exchanges ROR and ROL.
+        let op = [0, 1, 2, 4, 3, 5, 6][kind as usize]; // XSH exchanges ROR and ROL.
         let (immediate, n) = match count {
             Value::Immediate(n) => (true, n & 31),
             Value::Register(reg) => (false, guest(reg)),
@@ -207,6 +207,18 @@ impl Asm {
             }
             _ => unreachable!(),
         }
+    }
+    fn double_shift(&mut self, dst: Register, src: Register, right: bool, count: Value) {
+        // A zero XSHD count field names CL. A zero immediate consumes
+        // only its share of the block budget.
+        let n = match count {
+            Value::Immediate(0) => return,
+            Value::Immediate(n) => n,
+            Value::Register(_) => 0,
+            _ => unreachable!(),
+        };
+        let mode = n << 2 | u32::from(right) << 1;
+        self.r(0x3b, 7, mode, guest(dst), guest(dst), guest(src));
     }
     fn write(&mut self, dst: Register, src: u32, high: bool) {
         if dst.bits == 32 {
@@ -924,7 +936,16 @@ fn supported(op: Op) -> bool {
         | Op::Not { .. }
         | Op::Negate { .. }
         | Op::SetCondition { .. } => true,
-        Op::Shift { kind: 0..=4, .. } => true,
+        Op::Shift { kind: 0..=4, .. }
+        | Op::Shift {
+            kind: 5 | 6,
+            count: Value::Immediate(1),
+            ..
+        }
+        | Op::DoubleShift {
+            dst: Register { bits: 32, .. },
+            ..
+        } => true,
         Op::Push { .. }
         | Op::Pop { .. }
         | Op::Call { bits: 32, .. }
@@ -1369,6 +1390,12 @@ fn lower(
                 a.write(dst, src, false);
             }
             Op::Shift { dst, kind, count } => a.shift(dst, kind, count),
+            Op::DoubleShift {
+                dst,
+                src,
+                right,
+                count,
+            } => a.double_shift(dst, src, right, count),
             Op::SetCondition {
                 dst: Value::Register(dst),
                 condition,

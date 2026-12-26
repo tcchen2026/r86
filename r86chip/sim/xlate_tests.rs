@@ -144,12 +144,14 @@ impl Pair {
         }
         Interpreter::step(&mut self.oracle, &mut self.ram).unwrap();
         let flags = self.oracle.effective_eflags() & STATUS_MASK;
-        let zero_shift = self.word & 0x7f == 0x3b
-            && (if (self.word >> 25) & 1 != 0 {
-                (self.word >> 20) & 31
-            } else {
-                self.input[1] & 31
-            }) == 0;
+        let shift = self.word & 0x7f == 0x3b;
+        let count = if self.word & 0x7000 == 0x7000 && self.word >> 27 != 0 {
+            self.word >> 27
+        } else if (self.word >> 25) & 1 != 0 {
+            (self.word >> 20) & 31
+        } else {
+            self.input[1] & 31
+        };
         let memory_difference = self
             .memory
             .ram
@@ -162,7 +164,7 @@ impl Pair {
             || self.native.x[8..16] != self.oracle.regs
             || self.native.flags != flags
             || memory_difference.is_some()
-            || (zero_shift && self.native.pending_flags != pending)
+            || (shift && self.native.pending_flags != if count == 0 { pending } else { flags })
         {
             report.failures.push(format!(
                 "word={:08x} x86={:02x?} input={:08x?} status={:03x}: \
@@ -331,6 +333,68 @@ fn xsh_matches_immediate_and_cl_including_masked_zero() {
         }
     }
     report.finish("XSH");
+}
+
+#[test]
+fn xsh_carry_turns_match_all_lanes() {
+    let mut report = Report::default();
+    for lane in 0..4 {
+        for right in 0..=1 {
+            let word = 0x3b | 8 << 7 | (5 + right) << 12 | 8 << 15 | 1 << 20 | 1 << 25 | lane << 26;
+            let mut bytes = Vec::new();
+            if lane == 1 {
+                bytes.push(0x66);
+            }
+            bytes.push(0xd0 | u8::from(lane < 2));
+            bytes.push(0xd0 | (right as u8) << 3 | if lane == 3 { 4 } else { 0 });
+            for a in EDGES
+                .into_iter()
+                .chain([0xff00, 0x4000, 0x7f00, 0x40000000])
+            {
+                for flags in [0, 1, 0x8d4, 0x8d5] {
+                    Pair::new(word, &bytes, regs(a), flags).compare(&mut report, None);
+                }
+            }
+        }
+    }
+    report.finish("XSH carry");
+}
+
+#[test]
+fn xshd_uses_old_cl_and_preserves_undefined_status() {
+    let mut report = Report::default();
+    for right in 0..=1u32 {
+        for (dst, src) in [(0, 2), (1, 0), (0, 1), (1, 1), (0, 0)] {
+            for count in [0, 1, 2, 7, 16, 31, 32, 33, 255] {
+                for variable in [true, false] {
+                    if !variable && !(1..=31).contains(&count) {
+                        continue;
+                    }
+                    let mut bytes = vec![
+                        0x0f,
+                        0xa4 | (right as u8) << 3 | u8::from(variable),
+                        0xc0 | (src << 3 | dst) as u8,
+                    ];
+                    let mut word =
+                        0x703b | (8 + dst) << 7 | (8 + dst) << 15 | (8 + src) << 20 | right << 26;
+                    if !variable {
+                        word |= count << 27;
+                        bytes.push(count as u8);
+                    }
+                    for a in [0, 0x80000001, 0x7fff0000, u32::MAX] {
+                        let mut input = regs(a);
+                        input[1] = 0xaabbcc00 | count;
+                        for flags in [0, 0x8d5] {
+                            let mut pair = Pair::new(word, &bytes, input, flags);
+                            pair.native.bank = true;
+                            pair.compare(&mut report, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report.finish("XSHD");
 }
 
 fn memory_instruction(prefix: &[u8], opcode: &[u8], imm: i32) -> Vec<u8> {

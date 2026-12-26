@@ -45,6 +45,12 @@ the final beat of an unaligned load. Only a successful read can commit
 the register lane or flags. Ordinary late RV add, subtract and logic
 results share this ALU without changing guest status.
 
+The RV32 and guest shifts share a 32-bit funnel. For a double shift
+the second register supplies the incoming bits. A five-bit copy of
+bank-1 x9 supplies a variable count without a third read port. Update
+it on the same edge as the W registers for every committed write to
+that register, including cross-bank writes and guest loads.
+
 M forms the GLINK body target and captures the charge. X resolves the
 condition using committed flags. A taken edge with insufficient budget
 redirects to firmware and records the destination XTICK. Prediction

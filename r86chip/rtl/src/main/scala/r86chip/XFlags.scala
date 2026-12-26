@@ -53,27 +53,34 @@ object XFlags {
   // One 32-bit funnel for RV and x86. Repeat the selected lane for a
   // rotate, sign extend it for SAR, zero extend it for SHL and SHR.
   // A narrow SHL carries into bit 8 or 16 of the unmasked result.
-  def shift(a: UInt, count: UInt, kind: UInt, lane: UInt, incoming: UInt): (UInt, UInt) = {
-    val left = kind === 0.U || kind === 3.U
+  def shift(a: UInt, b: UInt, count: UInt, kind: UInt, right: Bool,
+            lane: UInt, incoming: UInt): (UInt, UInt) = {
+    val double = kind === 7.U
+    val left = kind === 0.U || kind === 3.U || kind === 5.U || (double && !right)
     val rotate = kind === 3.U || kind === 4.U
+    val carry = kind === 5.U || kind === 6.U
     val byte = Mux(lane === 3.U, a(15, 8), a(7, 0))
     val sign = Mux(lane(1), byte(7), Mux(lane(0), a(15), a(31)))
-    val extend = kind === 2.U && sign
+    // Single-bit carry rotates use CF as the extension at either end.
+    val extend = (kind === 2.U && sign) || (carry && incoming(0))
     val half = Cat(Mux(lane(1), Mux(rotate, byte, Fill(8, extend)), a(15, 8)), byte)
     val src = Cat(Mux(lane === 0.U, a(31, 16), Mux(rotate, half, Fill(16, extend))), half)
     val x = Mux(left, Reverse(src), src)
-    val fill = Mux(rotate, x, Fill(32, extend))
+    val fill = Mux(double, Mux(right, b, Reverse(b)), Mux(rotate, x, Fill(32, extend)))
     val funnel = (Cat(fill, x, 0.U(1.W)) >> count)(32, 0)
     val result = Mux(left, Reverse(funnel(32, 1)), funnel(32, 1))
-    val cf = Mux(kind === 0.U && lane.orR, Mux(lane(1), result(8), result(16)), funnel(0))
+    val cf = Mux(kind === 5.U, sign,
+      Mux(kind === 0.U && lane.orR, Mux(lane(1), result(8), result(16)), funnel(0)))
     val sf = Mux(lane(1), result(7), Mux(lane(0), result(15), result(31)))
-    val of = Mux(left, cf ^ sf, Mux(rotate, result(31) ^ result(30),
-      kind === 1.U && count === 1.U && sign))
+    val of = Mux(double || kind === 6.U, Mux(count === 1.U, sign ^ sf, incoming(11)),
+      Mux(left, cf ^ sf, Mux(rotate, result(31) ^ result(30),
+        kind === 1.U && count === 1.U && sign)))
     val pf = !result(7, 0).xorR
     val zf = !result(7, 0).orR && (lane(1) || !result(15, 8).orR) &&
       (lane.orR || !result(31, 16).orR)
-    val status = (pf.asUInt << 2) | (zf.asUInt << 6) | (sf.asUInt << 7)
-    val flags = Mux(rotate, incoming & "h0d4".U, status) | cf.asUInt | (of.asUInt << 11)
+    val status = (pf.asUInt << 2) | ((double && incoming(4)).asUInt << 4) |
+      (zf.asUInt << 6) | (sf.asUInt << 7)
+    val flags = Mux(rotate || carry, incoming & "h0d4".U, status) | cf.asUInt | (of.asUInt << 11)
     (result, flags.pad(32))
   }
 

@@ -386,7 +386,8 @@ fn b1_native_stops_before_unsupported_and_instruction_limits() {
         &[0xcd, 0x80],
         &[0x0f, 0x20, 0xc0],
         &[0xf4],
-        &[0xd0, 0xd0], // RCL AL, 1.
+        &[0xd2, 0xd0],    // RCL AL, CL.
+        &[0xc0, 0xd8, 2], // RCR AL, 2.
     ] {
         assert!(
             compile::block(bytes, 0x1000, 0, u32::MAX, 16).is_none(),
@@ -579,6 +580,34 @@ fn b1_shifts_preserve_neighbour_bytes_and_read_zero_count_memory() {
         ] {
             differential_memory(bytes, regs, 0xad7, 16, &[(0x4080, 0xdead81ff)], [0; 6]);
         }
+    }
+}
+
+#[test]
+fn b1_carry_rotates_and_double_shifts_read_old_inputs() {
+    for count in [0, 1, 2, 31, 32, 33, 255] {
+        let regs = [0x4080, 0x7fffee00 | count, 0x80000001, 0, 0, 0, 0, 0];
+        for flags in [0x202, 0xad7] {
+            for code in [
+                &[0x0f, 0xa5, 0xd1][..], // SHLD ECX, EDX, CL
+                &[0x0f, 0xad, 0xca],     // SHRD EDX, ECX, CL
+                &[0x0f, 0xa4, 0xd1, count as u8],
+                &[0x0f, 0xac, 0xd2, count as u8],
+                &[0xd0, 0xd5, 0x66, 0xd1, 0xda, 0xd1, 0xd1],
+            ] {
+                differential(code, regs, flags, 16);
+            }
+        }
+    }
+    for code in [&[0xd0, 0x10][..], &[0x66, 0xd1, 0x18], &[0xd1, 0x10]] {
+        differential_memory(
+            code,
+            [0x4080, 0, 0, 0, 0, 0, 0, 0],
+            0xad7,
+            16,
+            &[(0x4080, 0x80417f01)],
+            [0; 6],
+        );
     }
 }
 

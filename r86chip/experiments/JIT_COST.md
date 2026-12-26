@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,049 LUT1–4, 1,310 ALU, 2,908 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,197 LUT1–4, 1,315 ALU, 2,913 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -44,6 +44,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Four data ways | 87 | 10,959 | 3,262 | 322 | 81.41 |
 | Data CPL tags | 86 | 11,010 | 3,264 | 322 | 71.62 |
 | Data CPL tags | 87 | 11,003 | 3,264 | 322 | 66.50 |
+| Carry rotates and double shifts | 86 | 11,201 | 3,269 | 322 | 79.97 |
+| Carry rotates and double shifts | 87 | 11,146 | 3,269 | 322 | 82.82 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -322,6 +324,15 @@ At 950M, frequent transitions between CPL 0 and 3 make reuse valuable.
 The 524,287-instruction window takes 24,814,827 versus 24,050,923 clocks
 (−3.08%) with the 48+8 RAM model. External bursts rise from 83,252 to
 84,172. This comparison changes firmware and hardware together.
+
+### Carry rotates and double shifts
+
+With `9c83d2c` and the [extended shifter](../design/RTL.md), the
+Windows 98 workload from reset through the drag retires 40,550,306,028
+and 40,133,471,531 native instructions respectively (−1.03%). At 110,
+830, 1,140 and 1,180M steps, aggregate RTL clocks fall from 142,419,097
+to 140,643,563 (−1.25%). All four windows improve. The replay includes
+1,812,084 completed x86 instructions and uses the 48+8 burst model.
 
 ### 128 MiB guest reference
 

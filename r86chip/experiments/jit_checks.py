@@ -640,6 +640,48 @@ CASES["resident-selectors"] = PAGING + """
     jmp success
 """
 
+CASES["carry-double-shift"] = """
+    mov esi, 96
+.warm:
+    mov eax, 0x80000001
+    mov edx, 3
+    mov ebx, 0x1234c002
+    mov ecx, 1
+    shrd eax, edx, cl
+    jnc fail
+    jo fail
+    rcr bl, 1
+    jc fail
+    jno fail
+    rcl bh, 1
+    jnc fail
+    jo fail
+    shld ecx, eax, cl
+    jc fail
+    cmp ecx, 3
+    jne fail
+    cmp ebx, 0x12348081
+    jne fail
+    mov ecx, 32
+    stc
+    shrd eax, edx, cl
+    jnc fail
+    cmp eax, 0xc0000000
+    jne fail
+    shld edx, eax, 4
+    cmp edx, 0x3c
+    jne fail
+    mov byte [0x8001], 3
+    stc
+    rcr byte [0x8001], 1
+    jnc fail
+    cmp byte [0x8001], 0x81
+    jne fail
+    dec esi
+    jnz .warm
+    jmp success
+"""
+
 CASES["shift-cl-readonly"] = PAGING + """
     mov dword [0xa000], 1
     mov eax, cr0

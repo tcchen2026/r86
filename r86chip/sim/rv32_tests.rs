@@ -76,7 +76,7 @@ fn b1_contexts_preserve_runtime_and_use_ordinary_rv_semantics() {
     assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
     assert_eq!(
         &core.x[..8],
-        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320003, 0]
+        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320004, 0]
     );
     assert_eq!(core.bank_enters, 1);
 }
@@ -254,6 +254,9 @@ fn rv32_precise_traps_and_reserved_encodings() {
         i(0x13, 1, 17, 1, 32),
         0x30001073,
         0x0000_305b, // guest-memory width 3 is reserved
+        0x0010_503b, // carry rotate with register count
+        0x0220_603b, // carry rotate by two
+        0x0800_703b, // XSHD outside bank 1
     ] {
         put(&mut m, 0, &[word]);
         let mut c = Core::new(0);

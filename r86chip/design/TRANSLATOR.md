@@ -69,6 +69,10 @@ or word updates CF and OF with no store. The interpreter handles those
 read-only cases for dynamic counts. Immediate counts select the required
 grant at translation time.
 
+Use XSH for one-bit rotates through carry. Other carry counts stay
+in the interpreter. Register SHLD and SHRD on dwords use XSHD. Omit a
+masked-zero immediate while retaining the guest instruction charge.
+
 For a conditional branch the taken and fallthrough exits link
 independently. See [code validity](CODE_CACHE.md) for the page and
 version checks. Unlinked exits use XJT and a firmware lookup on a miss.

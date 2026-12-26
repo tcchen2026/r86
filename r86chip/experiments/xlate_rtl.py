@@ -153,6 +153,42 @@ def guest_words():
            i(0x7b, 5, 0, 0, 1))
     yield "guest-word-load", bytes(p.mem)
 
+    # CL can arrive from a bank transfer, an ordinary ALU operation, a
+    # guest load or the preceding shift. Save every result and status.
+    p = Program(34)
+    p.fill(0x4000)
+    p.li(5, 7); p.li(9, 31)
+    p.emit(r(0x7b, 7, 0, rd=9, rs1=5))
+    p.li(31, CODE1)
+    p.emit(r(0x7b, 4, 0, rs1=31), EBREAK)
+    p.pc = CODE1
+    p.li(1, 0x807f0101); p.li(2, 0xc0408083)
+    p.li(3, 0x8d5); p.li(11, 0x4008); p.li(20, 0x15000)
+    p.emit(XFLOAD(3))
+    offset = 0
+
+    def save(word, reg):
+        nonlocal offset
+        p.emit(word, XFGET(6), s(0x23, 2, 20, reg, offset), s(0x23, 2, 20, 6, offset + 4))
+        offset += 8
+
+    for direction in (0, 2):
+        save(r(0x3b, 7, direction, rd=9, rs1=1, rs2=2), 9)
+        save(r(0x3b, 7, direction, rd=8, rs1=9, rs2=9), 8)
+        p.emit(gld(7, 1, 0, 11, 0))
+        save(r(0x3b, 7, direction, rd=8, rs1=1, rs2=2), 8)
+        for count in (0, 1, 2, 8, 17, 31):
+            p.emit(i(0x13, 0, 9, 0, count + 32))
+            save(r(0x3b, 7, direction, rd=9, rs1=2, rs2=1), 9)
+            save(r(0x3b, 7, direction | count << 2, rd=8, rs1=1, rs2=2), 8)
+    for lane in range(4):
+        for kind in (5, 6):
+            for flags in (0, 3):
+                p.emit(XFLOAD(flags))
+                save(r(0x3b, kind, 2 * lane + 1, rd=8, rs1=2, rs2=1), 8)
+    p.emit(i(0x7b, 5, 0, 0, 1))
+    yield "guest-word-shift", bytes(p.mem)
+
     for budget in (0, 1, 3, 96):
         p = Program(32)
         p.li(1, budget)
@@ -163,7 +199,8 @@ def guest_words():
         p.at(BANK1, i(0x13, 0, 8, 0, 3), i(0x1b, 7, 8, 8, -1),
              glink(5, 2, -1), glink(16, 32, 2), EBREAK, i(0x7b, 5, 0, 0, 7))
         yield f"guest-word-link-{budget}", p.finish()
-    for n, bad in enumerate([glink(17, 1, 1), gld(7, 3, 0, 0, 0, discard=True)]):
+    for n, bad in enumerate([glink(17, 1, 1), gld(7, 3, 0, 0, 0, discard=True),
+                             r(0x3b, 7, 1), r(0x3b, 6, 1, rs2=2)]):
         p = Program(33)
         p.li(31, BANK1)
         p.emit(r(0x7b, 4, 0, rs1=31))
@@ -382,7 +419,8 @@ def cases():
                r(0x3b, 5, 0, rd=8, rs1=1, rs2=2), r(0x3b, 0, 8, rd=8, rs1=1, rs2=2),
                r(0x6b, 0, 0, rd=1, rs1=1), r(0x6b, 0, 1, rs1=1), r(0x6b, 1, 1, rs1=1, rs2=2),
                r(0x6b, 2, 0, rd=1, rs1=1), r(0x6b, 3, 0, rs1=1), r(0x6b, 5, 0, rd=1, rs1=1),
-               r(0x6b, 6, 0, rd=1, rs1=1), r(0x6b, 7, 0), i(0x6b, 4, 0, 0, 0)]
+               r(0x6b, 6, 0, rd=1, rs1=1), r(0x6b, 7, 0), i(0x6b, 4, 0, 0, 0),
+               r(0x3b, 7, 4, rd=8, rs1=1, rs2=2)]
     for n, word in enumerate(illegal):
         p = Program(12)
         p.li(1, 0x5000); p.li(2, 0x1234); p.emit(word, s(0x27, 2, 1, 2, 0))

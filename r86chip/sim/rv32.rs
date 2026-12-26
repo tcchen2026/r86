@@ -452,6 +452,8 @@
 //! | XALUI rd, rs1, imm | opcode 0x1b, I-type, funct3 = XALU kind 0..6 | Dword XALU.C with a sign-extended immediate; rd=x0 gives CMP/TEST |
 //! | XINC/XDEC rd, rs1 | opcode 0x1b, funct3 7, imm 1 or -1 | Dword ADD/SUB of one, committed, CF preserved; other immediates are illegal |
 //! | XSH rd, rs1, count | opcode 0x3b, funct3 0..4 = SHL/SHR/SAR/ROL/ROR, funct7 = 2 * XALU lane + immediate bit, upper bits zero | Shift or rotate that lane of rs1 by rs2 value or field (immediate) & 31, copying all other bits of rs1. Zero copies rs1 and changes no status |
+//! | XSH RCL/RCR | opcode 0x3b, funct3 5/6, immediate count 1 only, same lanes | Rotate that lane by one through committed CF. Other count encodings are illegal |
+//! | XSHD rd, rs1, rs2 | bank 1 only, opcode 0x3b, funct3 7, bit 25 zero, bit 26 right, bits 31:27 count | Shift dword rs1 left or right, shifting in bits from rs2. A zero count field selects bank-1 x9 bits 4:0 (CL). Zero effective count copies rs1 and preserves both status values |
 //! | XPUSHRET rs2, off(rs1) | opcode 0x77, funct3 7, S-type | Store dword rs2 at rs1-4 through SS; on success rs1 = rs1-4 and the return stack receives (rs2, PC + 4*off). The S-immediate is that signed word offset, not a displacement |
 //! | XJT rs1 | opcode 0x6b, funct3 0, rd=0, imm12=0 | Jump to the native target filled for guest EIP rs1; continue at PC+4 when there is none |
 //! | XJT.R rs1 | same, imm12=1 | Pop the return stack if it is not empty; when the popped EIP equals rs1 jump to its native address, otherwise behave as XJT |
@@ -504,7 +506,13 @@
 //! sign (ROR). OF is sign xor CF (ROL) or the xor of the top two bits (ROR).
 //! All positions are relative to the selected lane. Nonzero whole turns set
 //! rotate flags. Shifting past the width shifts out zeros or the SAR sign.
-//! Nonzero counts publish both pending and committed status.
+//! RCL and RCR shift in CF at the vacated end and set CF to the old top
+//! or bottom bit respectively. OF follows ROL or ROR. Other flags survive.
+//! XSHD takes all inputs before writing rd. For left, take the top dword
+//! of {rs1,rs2} shifted left. For right, take the bottom dword of {rs2,rs1}
+//! shifted right. CF is the last bit out of rs1. PF, ZF and SF describe
+//! the result. Preserve AF and, except for count one, OF. At count one
+//! OF reports a sign change. Nonzero counts publish both status values.
 //!
 //! The jump table has 1024 direct-mapped rows indexed by EIP bits 9:0 and
 //! tagged with the full EIP. It holds no context: software empties it when a
@@ -1088,7 +1096,8 @@ impl Core {
         let f = (word >> 12) & 7;
         let a_reg = ((word >> 15) & 31) as usize;
         let a = self.x[a_reg];
-        let b = self.x[((word >> 20) & 31) as usize];
+        let b_reg = ((word >> 20) & 31) as usize;
+        let b = self.x[b_reg];
         let k = word >> 25;
         let imm = ((word as i32) >> 20) as u32;
         // Stage PC and the ordinary destination until all relevant checks pass.
@@ -1595,18 +1604,36 @@ impl Core {
                 self.flags = flags;
             }
             // XSH selects the same lane for input, writeback and status.
-            0x3b if f < 5 && k < 8 => {
-                let count = if k & 1 != 0 {
-                    (word >> 20) & 31
-                } else {
-                    b & 31
-                };
+            0x3b if k < 8 && (f < 5 || (f < 7 && k & 1 != 0 && b_reg == 1)) => {
+                let count = if k & 1 != 0 { b_reg as u32 } else { b & 31 };
                 result = Some(a);
                 if count != 0 {
                     let (value, flags) = xshift(a, count, f, k >> 1, self.flags);
                     result = Some(value);
                     self.pending_flags = flags;
                     self.flags = flags;
+                }
+            }
+            0x3b if f == 7 && k & 1 == 0 && self.bank => {
+                let count = if k < 4 { self.x[9] & 31 } else { k >> 2 };
+                result = Some(a);
+                if count != 0 {
+                    let (value, carry) = if k & 2 == 0 {
+                        (a << count | b >> (32 - count), (a >> (32 - count)) & 1)
+                    } else {
+                        (a >> count | b << (32 - count), (a >> (count - 1)) & 1)
+                    };
+                    let overflow = if count == 1 {
+                        (a ^ value) >> 20
+                    } else {
+                        self.flags
+                    };
+                    self.flags = result_status(value, 1 << 31)
+                        | carry
+                        | (self.flags & 0x10)
+                        | (overflow & 0x800);
+                    self.pending_flags = self.flags;
+                    result = Some(value);
                 }
             }
             // Jump table and guest budget.
@@ -1715,7 +1742,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0003,
+                            2 => 0x4232_0004,
                             _ => return Ok(Some(illegal)),
                         }
                     });
@@ -1807,9 +1834,7 @@ fn xalu(a: u32, b: u32, lane: u32, control: u32, incoming: u32) -> (u32, u32) {
         _ => lhs.wrapping_add(rhs).wrapping_add(carry),
     } & mask;
     let sign = 1 << (bits - 1);
-    let mut flags = u32::from((result as u8).count_ones().is_multiple_of(2)) << 2
-        | u32::from(result == 0) << 6
-        | u32::from(result & sign != 0) << 7;
+    let mut flags = result_status(result, sign);
     if !logic {
         let cf = if subtract {
             (lhs as u64) < rhs as u64 + carry as u64
@@ -1825,7 +1850,13 @@ fn xalu(a: u32, b: u32, lane: u32, control: u32, incoming: u32) -> (u32, u32) {
     ((a & !(mask << shift)) | (result << shift), flags)
 }
 
-/// XSH for a nonzero count below 32. kind: SHL, SHR, SAR, ROL, ROR.
+fn result_status(result: u32, sign: u32) -> u32 {
+    u32::from((result as u8).count_ones().is_multiple_of(2)) << 2
+        | u32::from(result == 0) << 6
+        | u32::from(result & sign != 0) << 7
+}
+
+/// XSH for a nonzero count below 32. RCL and RCR take only count one.
 fn xshift(a: u32, count: u32, kind: u32, lane: u32, incoming: u32) -> (u32, u32) {
     let width = [32, 16, 8, 8][lane as usize];
     let shift = if lane == 3 { 8 } else { 0 };
@@ -1838,7 +1869,9 @@ fn xshift(a: u32, count: u32, kind: u32, lane: u32, incoming: u32) -> (u32, u32)
         1 => src >> count,
         2 => ((signed as i32) >> count) as u32,
         3 => (src << turn) | (src >> (width - turn)),
-        _ => (src >> turn) | (src << (width - turn)),
+        4 => (src >> turn) | (src << (width - turn)),
+        5 => (src << 1) | (incoming & 1),
+        _ => (src >> 1) | ((incoming & 1) << (width - 1)),
     } & mask;
     let top = result >> (width - 1);
     let (cf, of) = match kind {
@@ -1852,14 +1885,14 @@ fn xshift(a: u32, count: u32, kind: u32, lane: u32, incoming: u32) -> (u32, u32)
         ),
         2 => ((signed >> (count - 1)) & 1, 0),
         3 => (result & 1, top ^ (result & 1)),
-        _ => (top, top ^ ((result >> (width - 2)) & 1)),
+        4 => (top, top ^ ((result >> (width - 2)) & 1)),
+        5 => (src >> (width - 1), top ^ (src >> (width - 1))),
+        _ => (src & 1, top ^ ((result >> (width - 2)) & 1)),
     };
     let flags = if kind >= 3 {
         incoming & 0xd4
     } else {
-        u32::from((result as u8).count_ones().is_multiple_of(2)) << 2
-            | u32::from(result == 0) << 6
-            | top << 7
+        result_status(result, 1 << (width - 1))
     };
     (
         (a & !(mask << shift)) | (result << shift),
