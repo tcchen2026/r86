@@ -65,10 +65,10 @@ measure an A32 change, a new guest workload, or a new admission policy.
   Its four-way block index can evict a live entry while the arena still has
   space. Check `evicted_total` and `records` together. A density estimate
   alone cannot size the index.
-- **r86chip** reports native words in bytes. The [runtime cache](../../r86chip/jit/cache.rs)
-  also reserves an eight-byte refund record per four-byte word. Budget three
-  times the code capacity for the two arrays. The admission index is separate.
-  Replay omits the runtime's speculative successor compilation.
+- **r86chip** reports emitted words in bytes for flat CS32 blocks. See
+  [the runtime budgets](../../r86chip/design/CODE_CACHE.md) for the separate
+  source, restart, undo and index allocations. Replay omits speculative
+  successor compilation.
 - **A64** reports emitted bytes before packing, alignment and entry tables.
   Use live `tables` per MiB and the reported code capacity to estimate the
   entry pool. Each dense table uses 16 KiB. Watch the independent page-record

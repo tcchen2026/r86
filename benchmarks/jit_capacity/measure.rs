@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader};
 // Flat ES, SS and DS with writes and a 32-bit stack, as required at capture.
 const FACTS: u32 = 0b1101 | (0b1101 << 8) | lower::STACK_FACT;
 const MIB: f64 = 1_048_576.0;
+const MAX_INSTRUCTIONS: usize = 32;
 
 #[derive(Hash, Eq, PartialEq)]
 struct Sample {
@@ -26,7 +27,7 @@ fn parse(line: &str) -> Option<(Sample, u32)> {
         || a32 % 4 != 0
         || !hex.is_ascii()
         || hex.len() % 2 != 0
-        || hex.len() > 2 * 32 * 15
+        || hex.len() > 2 * MAX_INSTRUCTIONS * 15
         || (ip ^ backing) & 4095 != 0
         || (ip & 4095) as usize + hex.len() / 2 > 4096
     {
@@ -67,7 +68,7 @@ impl Counts {
         self.unique += 1;
         let ip = sample.ip;
         let bytes = &sample.source;
-        let x86 = decode::block_extended(bytes, ip, 32);
+        let x86 = decode::block_extended(bytes, ip, MAX_INSTRUCTIONS);
         // A short prefix is a coverage miss. Never count it as a smaller block.
         if x86.instructions.is_empty() || x86.byte_len != bytes.len() {
             return Ok(());
@@ -75,7 +76,7 @@ impl Counts {
         let Some(t) = lower::block(&x86, FACTS | lower::STACK32_FACT) else {
             return Ok(());
         };
-        let Some(rv) = chipjit::compile::block(bytes, ip, 0, 4095) else {
+        let Some(rv) = chipjit::compile::block(bytes, ip, 0, u32::MAX, MAX_INSTRUCTIONS) else {
             return Ok(());
         };
         if t.bytes != bytes.len()
