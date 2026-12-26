@@ -99,7 +99,9 @@ for seven clocks on a multiply and 35 on a nonzero divide.
   one dirty bit per line. The sequencer waits for pending stores before
   taking over the RAM ports. It reads all four dirty bits with the tags.
   Sync writes back every live dirty way before advancing to the next set.
-  Data fills have priority.
+  Data fills have priority. D tag writes occur only on reset or fill.
+  Discard all D tag reads on those edges. The core stays held through
+  `sSettle`, which presents the next address before execution resumes.
 - Prefer an empty way. For full sets use tree PLRU in both caches.
   An accepted hit or fill points each bit on its path away from the
   touched way. Independent bit RAMs allow consecutive hits with no

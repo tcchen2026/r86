@@ -91,7 +91,12 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
     ram.io.write_enable := sweep || fill || kill
     ram.io.write_addr := writeIndex
     ram.io.write_data := value
-    val collision = RegNext(ram.io.write_enable && writeIndex === shape.index(io.read_addr), true.B)
+    // D tags change only during reset or a fill. The sequencer owns the
+    // port through sSettle, so discard that read without comparing A's
+    // late address. I snoops can coincide with an unrelated fetch.
+    val conflict = if (lanes == 4) sweep || io.row_write
+                   else ram.io.write_enable && writeIndex === shape.index(io.read_addr)
+    val collision = RegNext(conflict, true.B)
     val field = ram.io.read_data
     Cat(!collision && shape.present(field), shape.tagOf(field))
   }
