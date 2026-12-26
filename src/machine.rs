@@ -2900,9 +2900,20 @@ impl HostBus {
         true
     }
 
-    fn vga_lfb_enabled_contains(&self, addr: PhysAddr, len: u32) -> bool {
-        self.pci.vga_mem_enabled()
-            && PcVga::contains_lfb(addr.as_u64(), len, self.pci.vga_lfb_base())
+    // BAR0 can overlay RAM. A range crossing either edge must split even
+    // when the static region map calls the entire span ordinary RAM.
+    #[inline]
+    fn lfb_region(&self, start: u64, end: u64) -> Option<PhysRegionKind> {
+        let base = self.pci.vga_lfb_base();
+        let limit = base + crate::devices::vga::DEFAULT_LFB_LEN;
+        if end <= base || start >= limit || !self.pci.vga_mem_enabled() {
+            return None;
+        }
+        Some(if start >= base && end <= limit {
+            PhysRegionKind::Framebuffer
+        } else {
+            PhysRegionKind::Mixed
+        })
     }
 
     #[cfg(arm32_pm16)]
@@ -2917,8 +2928,11 @@ impl HostBus {
     }
 
     fn classify_phys_kind(&self, addr: PhysAddr, len: u32) -> PhysRegionKind {
-        if self.vga_lfb_enabled_contains(addr, len) {
-            return PhysRegionKind::Framebuffer;
+        if len != 0
+            && let Some(end) = addr.0.checked_add(u64::from(len))
+            && let Some(kind) = self.lfb_region(addr.0, end)
+        {
+            return kind;
         }
         self.regions.classify(addr, len)
     }
@@ -3204,14 +3218,17 @@ impl HostBus {
     fn fast_ram_index_for_len(&self, addr: PhysAddr, len: usize) -> Option<usize> {
         let start = usize::try_from(addr.as_u64()).ok()?;
         let end = start.checked_add(len)?;
-        if end > self.ram.len() {
+        // After A20, prove ordinary RAM before calling any device. Firmware
+        // reserves the VGA and PAM hole and maps devices and ROM up high.
+        if end > self.ram.len()
+            || (self.firmware_mode
+                && ((end > 0x000a_0000 && start < 0x0010_0000)
+                    || end > crate::devices::vga::DEFAULT_LFB_BASE as usize))
+            || self.lfb_region(addr.0, end as u64).is_some()
+        {
             return None;
         }
-        if !self.firmware_mode || end <= 0x000a_0000 || start >= 0x0010_0000 {
-            Some(start)
-        } else {
-            None
-        }
+        Some(start)
     }
 
     #[inline]
@@ -4228,14 +4245,14 @@ impl Bus for HostBus {
     // level of a wide read, including page walks and instruction fetch.
     fn read_phys_u8(&mut self, addr: PhysAddr) -> Result<u8, MemError> {
         let addr = self.cpu_phys_addr(addr);
+        if let Some(index) = self.fast_ram_index_for_len(addr, 1) {
+            return Ok(self.ram[index]);
+        }
         if let Some(value) = self.vga.memory_read(addr.0, 1) {
             return Ok(value as u8);
         }
         if let Some(value) = self.pci.firmware.memory_read(&self.ram, addr.0, 1) {
             return Ok(value as u8);
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 1) {
-            return Ok(self.ram[index]);
         }
         match self.classify_phys_kind(addr, 1) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => {
@@ -4311,9 +4328,9 @@ impl Bus for HostBus {
         }
         // A firmware stack can share a page with translated BIOS code.
         // The page-bounded store uses only the current PAM write direction.
-        if self.vga.contains_memory(addr.0, len as u32)
-            || (self.fast_ram_index_for_len(addr, len).is_none()
-                && !self.pci.firmware.shadow_writes(addr.0, len))
+        if self.fast_ram_index_for_len(addr, len).is_none()
+            && (!self.pci.firmware.shadow_writes(addr.0, len)
+                || self.vga.contains_memory(addr.0, len as u32))
         {
             return None;
         }
@@ -4349,14 +4366,14 @@ impl Bus for HostBus {
             let hi = self.read_phys_u8(PhysAddr(addr.0.wrapping_add(1)))? as u16;
             return Ok(lo | (hi << 8));
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 2) {
+            return Ok(self.read_backing_u16(index));
+        }
         if let Some(value) = self.vga.memory_read(addr.0, 2) {
             return Ok(value as u16);
         }
         if let Some(value) = self.pci.firmware.memory_read(&self.ram, addr.0, 2) {
             return Ok(value as u16);
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 2) {
-            return Ok(self.read_backing_u16(index));
         }
         match self.classify_phys_kind(addr, 2) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => {
@@ -4389,14 +4406,14 @@ impl Bus for HostBus {
             let hi = self.read_phys_u16(PhysAddr(addr.0.wrapping_add(2)))? as u32;
             return Ok(lo | (hi << 16));
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 4) {
+            return Ok(self.read_backing_u32(index));
+        }
         if let Some(value) = self.vga.memory_read(addr.0, 4) {
             return Ok(value as u32);
         }
         if let Some(value) = self.pci.firmware.memory_read(&self.ram, addr.0, 4) {
             return Ok(value as u32);
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 4) {
-            return Ok(self.read_backing_u32(index));
         }
         match self.classify_phys_kind(addr, 4) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => {
@@ -4431,14 +4448,14 @@ impl Bus for HostBus {
             let hi = self.read_phys_u32(PhysAddr(addr.0.wrapping_add(4)))? as u64;
             return Ok(lo | (hi << 32));
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 8) {
+            return Ok(self.read_backing_u64(index));
+        }
         if let Some(value) = self.vga.memory_read(addr.0, 8) {
             return Ok(value as u64);
         }
         if let Some(value) = self.pci.firmware.memory_read(&self.ram, addr.0, 8) {
             return Ok(value as u64);
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 8) {
-            return Ok(self.read_backing_u64(index));
         }
         match self.classify_phys_kind(addr, 8) {
             PhysRegionKind::Ram | PhysRegionKind::Rom => {
@@ -4455,7 +4472,9 @@ impl Bus for HostBus {
 
     fn probe_phys_write_u8(&mut self, addr: PhysAddr) -> Result<(), MemError> {
         let addr = self.cpu_phys_addr(addr);
-        if self.pci.firmware.contains_memory(addr.0, 1) {
+        if self.fast_ram_index_for_len(addr, 1).is_some()
+            || self.pci.firmware.contains_memory(addr.0, 1)
+        {
             return Ok(());
         }
         match self.classify_phys_kind(addr, 1) {
@@ -4468,16 +4487,16 @@ impl Bus for HostBus {
 
     fn write_phys_u8(&mut self, addr: PhysAddr, value: u8) -> Result<(), MemError> {
         let addr = self.cpu_phys_addr(addr);
-        if self.vga.memory_write(addr.0, 1, value as u64) {
-            return Ok(());
-        }
-        if self.write_firmware(addr, 1, value as u64) {
-            return Ok(());
-        }
         if let Some(index) = self.fast_ram_index_for_len(addr, 1) {
             #[cfg(feature = "jit")]
             self.jit_backing_write(index, 1);
             self.ram[index] = value;
+            return Ok(());
+        }
+        if self.vga.memory_write(addr.0, 1, value as u64) {
+            return Ok(());
+        }
+        if self.write_firmware(addr, 1, value as u64) {
             return Ok(());
         }
         match self.classify_phys_kind(addr, 1) {
@@ -4525,14 +4544,14 @@ impl Bus for HostBus {
             self.write_phys_u8(addr, value as u8)?;
             return self.write_phys_u8(PhysAddr(addr.0.wrapping_add(1)), (value >> 8) as u8);
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 2) {
+            self.write_backing_u16(index, value);
+            return Ok(());
+        }
         if self.vga.memory_write(addr.0, 2, value as u64) {
             return Ok(());
         }
         if self.write_firmware(addr, 2, value as u64) {
-            return Ok(());
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 2) {
-            self.write_backing_u16(index, value);
             return Ok(());
         }
         match self.classify_phys_kind(addr, 2) {
@@ -4570,14 +4589,14 @@ impl Bus for HostBus {
             self.write_phys_u16(addr, value as u16)?;
             return self.write_phys_u16(PhysAddr(addr.0.wrapping_add(2)), (value >> 16) as u16);
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 4) {
+            self.write_backing_u32(index, value);
+            return Ok(());
+        }
         if self.vga.memory_write(addr.0, 4, value as u64) {
             return Ok(());
         }
         if self.write_firmware(addr, 4, value as u64) {
-            return Ok(());
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 4) {
-            self.write_backing_u32(index, value);
             return Ok(());
         }
         match self.classify_phys_kind(addr, 4) {
@@ -4615,14 +4634,14 @@ impl Bus for HostBus {
             self.write_phys_u32(addr, value as u32)?;
             return self.write_phys_u32(PhysAddr(addr.0.wrapping_add(4)), (value >> 32) as u32);
         };
+        if let Some(index) = self.fast_ram_index_for_len(addr, 8) {
+            self.write_backing_u64(index, value);
+            return Ok(());
+        }
         if self.vga.memory_write(addr.0, 8, value as u64) {
             return Ok(());
         }
         if self.write_firmware(addr, 8, value as u64) {
-            return Ok(());
-        }
-        if let Some(index) = self.fast_ram_index_for_len(addr, 8) {
-            self.write_backing_u64(index, value);
             return Ok(());
         }
         match self.classify_phys_kind(addr, 8) {
@@ -14372,6 +14391,39 @@ mod host_bus_tests {
             );
             assert_eq!(&bus.ram[0x8000..0x8010], &[expected; 16]);
         }
+    }
+
+    #[test]
+    fn relocated_lfb_splits_scalar_accesses_and_blocks_ide_ram_transfers() {
+        let base = 0x0100_0000;
+        let end = base + crate::devices::vga::DEFAULT_LFB_LEN;
+        let mut bus = HostBus::new_firmware(end as usize + 4096).unwrap();
+        bus.io_write_u32(0xcf8, 0x8000_1010).unwrap();
+        bus.io_write_u32(0xcfc, base as u32).unwrap();
+        bus.io_write_u32(0xcf8, 0x8000_1004).unwrap();
+        bus.io_write_u32(0xcfc, 2).unwrap();
+
+        // Half of each dword is hidden by the framebuffer.
+        for (edge, hidden, video) in [(base, base, 0x4433), (end, end - 2, 0x2211)] {
+            let addr = PhysAddr(edge - 2);
+            let at = hidden as usize;
+            bus.ram[at..at + 2].fill(0xaa);
+            bus.write_phys_u32(addr, 0x4433_2211).unwrap();
+            assert_eq!(&bus.ram[at..at + 2], &[0xaa; 2]);
+            assert_eq!(bus.read_phys_u16(PhysAddr(hidden)).unwrap(), video);
+            assert_eq!(bus.read_phys_u32(addr).unwrap(), 0x4433_2211);
+            assert_eq!(bus.classify_phys(addr, 4), PhysRegionKind::Mixed);
+        }
+
+        bus.attach_hdd(vec![0; 512], false);
+        bus.io_write_u8(0x1f7, 0xec).unwrap(); // IDENTIFY
+        for start in [base - 2, base, end - 2] {
+            assert!(!bus.io_read_to_ram(0x1f0, 2, PhysAddr(start), 2).unwrap());
+        }
+        // Rejected bulk transfers must leave the first word available.
+        bus.io_write_u32(0xcfc, 0).unwrap();
+        assert!(bus.io_read_to_ram(0x1f0, 2, PhysAddr(base), 2).unwrap());
+        assert_eq!(bus.read_phys_u16(PhysAddr(base)).unwrap(), 0x0040);
     }
 
     #[test]
