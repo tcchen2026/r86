@@ -124,13 +124,15 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
   // Each tree bit points away from the last way used below it. Separate
   // bit arrays accept back-to-back hits without a read-modify-write.
   // A victim is used only for a full set, so fills initialize every bit.
-  val touched = Mux(io.use, io.way, io.word_way)
+  // Fills exclude hits. Select the way and set from the sequencer's
+  // fill pulse so that a late redirect only gates the write enable.
+  val touched = Mux(io.row_write, io.word_way, io.way)
   def other(enable: Bool, side: Bool): Bool = {
     val bits = Module(new BlockRam(shape.setBits, 1))
     bits.io.clk := clock
     bits.io.read_addr := io.row_index
     bits.io.write_enable := (io.use || io.row_write) && enable
-    bits.io.write_addr := Mux(io.use, shape.index(read), io.row_index)
+    bits.io.write_addr := Mux(io.row_write, io.row_index, shape.index(read))
     bits.io.write_data := !side
     bits.io.read_data(0)
   }

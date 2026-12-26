@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,606 LUT1–4, 1,311 ALU, 2,968 FF, 325 BSRAM, 147 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,572 LUT1–4, 1,316 ALU, 2,968 FF, 325 BSRAM, 147 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -52,9 +52,11 @@ core, caches, prediction, all guest tables and the native ports.
 | GCMP and registered predictor collision check | 87 | 11,246 | 3,327 | 325 | 65.82 |
 | Demand instruction fills and 128 data translation rows in A | 86 | 11,857 | 3,324 | 325 | 62.75 |
 | Demand instruction fills and 128 data translation rows in A | 87 | 11,870 | 3,324 | 325 | 64.99 |
+| Select PLRU set and way from the fill pulse | 86 | 11,871 | 3,324 | 325 | 65.51 |
+| Select PLRU set and way from the fill pulse | 87 | 11,879 | 3,324 | 325 | 65.12 |
 
-The larger result uses 79.13% of the [core budget](../README.md),
-leaving 3,130 routed sites. The 325 BSRAMs leave 15 on this device.
+The larger result uses 79.19% of the [core budget](../README.md),
+leaving 3,121 routed sites. The 325 BSRAMs leave 15 on this device.
 Mapped primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
 calibration, storage, display, I/O bridges and board startup. All builds
