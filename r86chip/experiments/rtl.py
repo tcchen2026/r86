@@ -180,17 +180,23 @@ def reference(image, banks, fault_pc=-1):
                     illegal()
                 width = 1 << (f3 & 3)
                 addr = (reg(r1) + (si if store else ii)) & MASK
-                if addr & (width - 1):
+                if addr + width > (1 << 31) and addr % width:
                     raise Fault(6 if store else 4, addr)
                 data = reg(r2) if store else 0
                 strobes = ((1 << width)-1) << (addr & 3) if store else 0
-                events.append(("D", addr & ~3, strobes, (data << ((addr & 3)*8)) & MASK))
+                shifted = data << ((addr & 3)*8)
+                beats = [(addr & ~3, strobes & 15, shifted & MASK)]
+                if (addr & 3) + width > 4:
+                    beats.append(((addr & ~3) + 4, strobes >> 4, (shifted >> 32) & MASK))
+                for address, enable, payload in beats:
+                    events.append(("D", address, enable, payload))
+                    if address >= len(mem):
+                        raise Fault(7 if store else 5, addr)
                 if addr + width > len(mem):
                     raise Fault(7 if store else 5, addr)
                 if store:
                     mem[addr:addr+width] = (data & ((1 << (width*8))-1)).to_bytes(width, "little")
-                    events.append(("S", addr & ~3, ((1 << width)-1) << (addr & 3),
-                                   (data << ((addr & 3)*8)) & MASK))
+                    events.extend(("S", *beat) for beat in beats)
                 else:
                     value = int.from_bytes(mem[addr:addr+width], "little")
                     if f3 < 4:
@@ -488,7 +494,7 @@ def reference(image, banks, fault_pc=-1):
                     if f7 == 0:
                         value = reg(r1, 1)
                     elif f7 == 1 and r1 < 3:
-                        value = (reason, guest_return, 0x42320001)[r1]
+                        value = (reason, guest_return, 0x42320002)[r1]
                     else:
                         illegal()
                 elif f3 == 7 and bank == 0 and r2 == 0 and f7 == 0:
@@ -1369,6 +1375,29 @@ def cases():
     p.emit(0x0ff0000f, 0x0000100f)  # FENCE, FENCE.I
     result.append(("memory", p.finish(), -1, False))
 
+    # Both words must be accessible before either half of a store commits.
+    # Cross a cache line and a page, then read back through a different width.
+    p = Program()
+    p.li(1, 0x4000)
+    p.li(2, 0xface8012)
+    for off in (-3, -2, -1, 1, 3, 31):
+        p.emit(st(2, 1, 2, off), it(0x03, 3, 2, 1, off),
+               it(0x03, 4, 1, 1, off), it(0x03, 5, 5, 1, off),
+               st(1, 1, 4, off), it(0x03, 6, 2, 1, off-1))
+    result.append(("ram_unaligned", p.finish(), -1, False))
+    for name, base, word in (
+        ("ram_lw_end", SIZE, it(0x03, 0, 2, 1, -1)),
+        ("ram_sh_end", SIZE, st(1, 1, 2, -1)),
+        ("ram_sw_end", SIZE, st(2, 1, 2, -3)),
+        ("device_boundary", 0x80000000, st(2, 1, 2, -2)),
+        ("device_lhu_odd", 0x80000000, it(0x03, 3, 5, 1, 1)),
+    ):
+        p = Program()
+        p.li(1, base)
+        p.li(2, 0x12345678)
+        p.emit(word, st(2, 0, 2, 0))
+        result.append((name, p.finish(), -1, False))
+
     p = Program()
     p.li(1, MASK); p.li(2, 1); p.li(3, 0)
     for f3 in (0, 1, 4, 5, 6, 7):
@@ -1421,8 +1450,7 @@ def cases():
                it(0x0b, 2, 7, 16, 0), 0x8200000b, 0x2000100b,
                0x4200000b, 0x0e10000b]
     endings = [(f"illegal_{n}", word) for n, word in enumerate(invalid)]
-    endings += [("load_align", it(0x03, 2, 2, 1, 1)),
-                ("store_align", st(1, 1, 1, 1)), ("load_fault", it(0x03, 0, 2, 1, 0)),
+    endings += [("load_fault", it(0x03, 0, 2, 1, 0)),
                 ("store_fault", st(2, 1, 1, 0)), ("jal_align", jal(2, 2)),
                 ("jalr_align", it(0x67, 2, 0, 1, 2)),
                 ("branch_align", br(0, 1, 1, 2)), ("ecall", 0x73)]

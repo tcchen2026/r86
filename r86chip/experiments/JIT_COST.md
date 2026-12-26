@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,871 LUT1–4, 1,291 ALU, 2,870 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,923 LUT1–4, 1,316 ALU, 2,870 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -38,6 +38,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Two prediction ways | 87 | 10,697 | 3,199 | 317 | 78.80 |
 | Limited write permission | 86 | 10,859 | 3,226 | 317 | 77.98 |
 | Limited write permission | 87 | 10,811 | 3,226 | 317 | 76.13 |
+| Native unaligned RAM | 86 | 10,852 | 3,226 | 317 | 78.76 |
+| Native unaligned RAM | 87 | 10,851 | 3,226 | 317 | 77.80 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -250,6 +252,30 @@ page. The four separate RTL samples save 4.15% of aggregate clocks.
 | 960 | 129,060,295 | 128,856,056 | −0.16% |
 | 1,140 | 30,977,986 | 29,857,016 | −3.62% |
 | 1,180 | 20,675,700 | 20,347,420 | −1.59% |
+
+### Interpreter startup and native RAM
+
+Use the 32 MiB PC and the 48+8 burst model. At 40M steps the Windows 2000
+firmware stack shares a page with translated BIOS code. A page-bounded
+interpreter store can use the current write direction once after code
+notification. The 522,462-instruction sample takes 232,371,590 clocks on
+`326f2e4`, 178,946,831 on `952fd92` and 167,697,708 after prefix dispatch
+in `1a5949f`.
+
+Rebuild `1a5949f` with the [unaligned RAM flag](B1_JIT.md) and compare
+with that revision's original build. The linked interpreter shrinks from
+363,688 to 344,588 bytes. Word counts overstate the gain because a split
+access holds X while the cache processes both words.
+
+| Startup sample | Original RV32 words | Unaligned RV32 words | Original clocks | Unaligned clocks |
+| --- | ---: | ---: | ---: | ---: |
+| Windows 98 at 10M | 104,765,492 | 103,031,251 | 116,670,007 | 115,428,050 |
+| Windows 2000 at 40M | 152,087,086 | 147,747,951 | 167,697,708 | 166,769,875 |
+
+With the same native RAM setting, `874cac6` reduces the Windows 98 PIT
+sample at 130M from 16,494,531 to 15,554,255 clocks. The smaller walk
+result in `b23a43d` brings Windows 2000 at 40M to 161,825,287 clocks
+despite increasing memory bursts from 4,349 to 29,881.
 
 ### 128 MiB guest reference
 

@@ -13,9 +13,7 @@ class WordAccessIO(d: CacheShape) extends Bundle {
   val rdata = Output(UInt(32.W))
   val error = Output(Bool())
   val active = Output(Bool())
-  // quick: the request comes from registers, so it may take the read port in
-  // its first clock, unless a store is being written in that clock (hold).
-  val quick = Input(Bool())
+  // A store in W must finish before the first read can use the cache.
   val hold = Input(Bool())
   // Data cache read port, taken while `steer`.
   val steer = Output(Bool())
@@ -47,7 +45,7 @@ class WordAccess(d: CacheShape) extends Module {
   val state = RegInit(sIdle)
   val device = io.addr(31)
   io.active := io.valid
-  val now = state === sIdle && io.valid && !device && io.quick && !io.hold
+  val now = state === sIdle && io.valid && !device && !io.hold
   io.steer := state === sPresent || now
   io.d_addr := Cat(io.addr(31, 2), 0.U(2.W))
   io.d_take := false.B
@@ -59,7 +57,7 @@ class WordAccess(d: CacheShape) extends Module {
   io.rdata := Mux(device, io.dev_rdata, io.d_word)
   io.error := Mux(device, io.dev_error, io.d_error)
   switch(state) {
-    // Otherwise the first clock lets an older store reach the cache.
+    // Split transfers and XEA32 both have a registered address in X.
     is(sIdle) { when(io.valid) { state := Mux(device, sDevice, Mux(now, sCheck, sPresent)) } }
     is(sPresent) { state := sCheck }
     is(sCheck) {

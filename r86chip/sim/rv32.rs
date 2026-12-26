@@ -30,6 +30,15 @@
 //! .uw forms are absent. These are register address calculations, not accesses:
 //! an x86 segment/TLB check still belongs to a subsequent guest memory word.
 //!
+//! Native LH, LHU, LW, SH and SW accept any byte address in ordinary RAM.
+//! The effective address wraps to u32, the byte span does not. A transfer
+//! may span two words, cache lines or 4 KiB pages. Validate the whole span
+//! before writing either word. An absent byte faults at the original address
+//! even when rd=x0. The single hart sees the completed access before the
+//! next instruction. There is no inter-hart atomicity guarantee. Unaligned
+//! accesses touching the device half of the address space trap before any
+//! device transfer. This does not change instruction or guest-memory checks.
+//!
 //! The context operations
 //! below use custom-3 (opcode 0x7b); arithmetic/status operations follow them.
 //! `rd`/`rs1` refer to the normal RV encoding fields; "bank1_reg" names a
@@ -606,13 +615,13 @@ pub enum Cause {
     InstructionAccess,
     /// Unsupported opcode, reserved operands, or an operation illegal in this bank.
     IllegalInstruction,
-    /// Halfword/word data address is misaligned; checked before its RAM range.
+    /// Misaligned halfword/word load touching the native device region.
     LoadMisaligned,
-    /// An aligned load is not wholly in RAM. Loads into x0 still perform checks.
+    /// Load outside the available backing. Loads into x0 still perform checks.
     LoadAccess,
-    /// Halfword/word store address is misaligned; no bytes are written.
+    /// Misaligned halfword/word store touching the native device region.
     StoreMisaligned,
-    /// An aligned store is not wholly in RAM; no partial store is permitted.
+    /// Store outside the available backing. No partial store is permitted.
     StoreAccess,
     /// Exact ECALL word; firmware-to-harness stop, with PC left on ECALL.
     Ecall,
@@ -898,11 +907,9 @@ impl Core {
     }
     /// Check a complete native access before any read/write. Callers have already
     /// decoded a width of 1, 2 or 4 bytes and formed a wrapping 32-bit address.
-    /// Alignment wins if the address is both misaligned and outside RAM. The
-    /// widened end calculation prevents a word at the top of u32 from wrapping
-    /// into low RAM. A failed store cannot expose an earlier byte of that store.
+    /// Never split a device operation, including at the RAM/device boundary.
     fn address(&self, m: &Memory, addr: u32, bytes: u32, store: bool) -> Result<(), Trap> {
-        if addr & (bytes - 1) != 0 {
+        if addr & (bytes - 1) != 0 && addr > 0x8000_0000 - bytes {
             return Err(self.trap(
                 if store {
                     Cause::StoreMisaligned
@@ -915,7 +922,7 @@ impl Core {
         self.address_range(m, addr, bytes, store)
     }
     /// Native backing validity, after the instruction-specific alignment/span
-    /// rule. Fetch .U permits an unaligned span; ordinary RV accesses do not.
+    /// rule. The widened end cannot wrap into low RAM.
     /// A failed multi-beat load reports its ORIGINAL effective native address
     /// and leaves rd unchanged. Backing is side-effect-free ordinary RAM.
     fn address_range(&self, m: &Memory, addr: u32, bytes: u32, store: bool) -> Result<(), Trap> {
@@ -1697,7 +1704,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0001,
+                            2 => 0x4232_0002,
                             _ => return Ok(Some(illegal)),
                         }
                     });

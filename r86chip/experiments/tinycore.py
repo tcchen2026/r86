@@ -118,7 +118,7 @@ def main():
     features = "machine,r86chip" + (",r86chip-native" if args.extensions else "")
     firmware_env = os.environ.copy()
     firmware_env.setdefault("CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS",
-                            "-C target-feature=+zba,+relax")
+                            "-C target-feature=+zba,+relax,+unaligned-scalar-mem")
     command(["cargo", "rustc", "--locked", "--release", "--no-default-features", "--features", features,
              "--bin", "r86chip-machine", "--target", "riscv32im-unknown-none-elf", "--", "-C",
              f"link-arg=-T{FIRMWARE / 'machine.ld'}", "-C", "link-arg=--relax", "-C", "relocation-model=static"],

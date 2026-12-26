@@ -76,7 +76,7 @@ fn b1_contexts_preserve_runtime_and_use_ordinary_rv_semantics() {
     assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
     assert_eq!(
         &core.x[..8],
-        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320001, 0]
+        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320002, 0]
     );
     assert_eq!(core.bank_enters, 1);
 }
@@ -328,9 +328,15 @@ fn rv32_memory_widths_sign_extension_and_precise_failures() {
     }
     for (word, addr, cause) in [
         (i(3, 0, 17, 2, 0), 4096, Cause::LoadAccess), // loads to zero still fault
-        (i(3, 1, 17, 2, 0), 4095, Cause::LoadMisaligned),
+        (i(3, 1, 17, 2, 0), 4095, Cause::LoadAccess),
+        (i(3, 0, 17, 1, 0), 4095, Cause::LoadAccess),
         (store(17, 31, 2, 0), 4096, Cause::StoreAccess),
-        (store(17, 31, 1, 0), 4095, Cause::StoreMisaligned),
+        (store(17, 31, 1, 0), 4095, Cause::StoreAccess),
+        (store(17, 31, 2, 0), 4093, Cause::StoreAccess),
+        (i(3, 1, 17, 2, 0), 0x7fff_fffe, Cause::LoadMisaligned),
+        (store(17, 31, 1, 0), 0x7fff_ffff, Cause::StoreMisaligned),
+        (i(3, 1, 17, 5, 0), 0x8000_0001, Cause::LoadMisaligned),
+        (store(17, 31, 2, 0), u32::MAX, Cause::StoreMisaligned),
     ] {
         put(&mut m, 0, &[word]);
         let before = m.ram.clone();
@@ -342,6 +348,34 @@ fn rv32_memory_widths_sign_extension_and_precise_failures() {
         assert_eq!((fault.cause, fault.value), (cause, addr));
         assert_eq!((c.pc, c.x[1]), (0, 99));
         assert_eq!(m.ram, before);
+    }
+}
+
+#[test]
+fn rv32_unaligned_ram_spans_words_lines_and_pages() {
+    for addr in 0xffd..=0x1003 {
+        for (store_f3, load_f3, expected) in
+            [(1, 1, 0xffff_8012), (1, 5, 0x8012), (2, 2, 0xface_8012)]
+        {
+            let mut m = Memory::new(8192);
+            let mut c = Core::new(0);
+            c.x[17] = addr + 5;
+            c.x[31] = 0xface_8012;
+            put(
+                &mut m,
+                0,
+                &[store(17, 31, store_f3, -5), i(3, 1, 17, load_f3, -5)],
+            );
+            m.ram[0xffc..0x1008].fill(0xa5);
+            let mut after = m.ram.clone();
+            let begin = addr as usize;
+            let n = 1 << store_f3;
+            after[begin..begin + n].copy_from_slice(&c.x[31].to_le_bytes()[..n]);
+            assert_eq!(c.step(&mut m).unwrap(), None);
+            assert_eq!(m.ram, after);
+            assert_eq!(c.step(&mut m).unwrap(), None);
+            assert_eq!(c.x[1], expected);
+        }
     }
 }
 

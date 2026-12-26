@@ -465,9 +465,9 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mTlbHit = Mux(M.probeFetch, mFetchPresent, l1Present) && tlbRightsOk && mSpanOk
   // Only an absent l1 row leaves the answer to l2; a present row is final.
   val mWalk = !M.probeFetch && !l1Present && mSpanOk
-  val mSplit = M.guestMemory && M.guestSpan &&
-    ((M.guestWidth === 2.U && mAddr(1, 0) =/= 0.U) ||
-     (M.guestWidth === 1.U && mAddr(1, 0) === 3.U))
+  // Guest eligibility is checked above. Native RAM can span a page.
+  val mSplit = (M.accessWidth === 2.U && mAddr(1, 0) =/= 0.U) ||
+    (M.accessWidth === 1.U && mAddr(1, 0) === 3.U)
   // The same borrow tests offset <= limit or offset > limit. For a
   // 32-bit expand-down segment the remaining room is UINT_MAX - offset.
   val limitRoom = Cat(0.U(1.W), mLimit) - Cat(0.U(1.W), mResult)
@@ -599,8 +599,11 @@ class Core(banks: Int, d: CacheShape) extends Module {
     Mux(F.gld, !bk || !F.readLegal, Mux(F.glink, !bk || rs1 > 16.U, bad))
   }
   val mBad = staticDecode(M, mWord, mBank, mB)
-  val mMisaligned = M.nativeMemory && !mBad &&
-    ((M.f3(1, 0) === 1.U && mAddr(0)) || (M.f3(1, 0) === 2.U && mAddr(1, 0) =/= 0.U))
+  // Never send a second beat into the device region, including a
+  // transfer starting in the last RAM word.
+  val deviceSpan = mAddr(31) || (mSplit && mAddr(30, 2).andR)
+  val mMisaligned = M.nativeMemory && !mBad && deviceSpan &&
+    (mSplit || (M.f3(1, 0) === 1.U && mAddr(0)))
   val mPcFault = mPC(1, 0) =/= 0.U
   val mTargetFault = (M.is(0x6f) || M.is(0x67)) && !mBad && mTarget(1, 0) =/= 0.U
   val mEcall = mWord === "h00000073".U
@@ -758,7 +761,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val slowWrite = store && (!xSplit || slowStep(1))
   access.io.valid := Mux(X.ea, eaRequest && xValid, slowRun)
   access.io.addr := Mux(X.ea, eaAddress,
-    Cat(xAddr(31, 12), Mux(slowHigh, xAddr(11, 2) + 1.U, xAddr(11, 2)), 0.U(2.W)))
+    Cat(Mux(slowHigh, xAddr(31, 2) + 1.U, xAddr(31, 2)), 0.U(2.W)))
   access.io.wstrb := Mux(X.ea || !slowWrite, 0.U, Mux(slowHigh, strobes(7, 4), strobes(3, 0)))
   access.io.wdata := Mux(slowHigh, storeData(63, 32), storeData(31, 0))
   access.io.d_hit := io.d_hit
@@ -766,7 +769,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
   access.io.d_word := io.d_word
   access.io.d_error := io.d_error
   access.io.busy := io.busy
-  access.io.quick := X.ea
   access.io.hold := sValid
   access.io.dev_ready := io.dev_ready
   access.io.dev_rdata := io.dev_rdata
@@ -972,7 +974,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320001".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320002".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }

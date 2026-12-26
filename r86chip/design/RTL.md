@@ -77,6 +77,12 @@ for seven clocks on a multiply and 35 on a nonzero divide.
 
 - Bit 31 clear selects cacheable RAM. Bit 31 set selects the single-word
   device handshake. Speculative fetch never touches devices.
+- Native data accesses contained in one word use the ordinary byte lanes.
+  For a split access [WordAccess](../rtl/src/main/scala/r86chip/WordAccess.scala)
+  takes the data port in X after any older store. The high word address
+  includes the carry across a 4 KiB page. Split stores probe both words
+  before enabling either write. Guest accesses retain their own span,
+  segment and translation checks.
 - Both caches use 32-byte lines. I has four ways and D has two, with
   byte enables and one dirty bit per data line. The sequencer waits for
   pending stores before taking over the RAM ports. Data fills have priority.
