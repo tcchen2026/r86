@@ -327,6 +327,7 @@ impl Counter {
 pub(crate) struct Pit {
     counters: [Counter; 3],
     last_tick: u64,
+    aux_tick: u64,
     refresh: bool,
 }
 
@@ -335,22 +336,33 @@ impl Pit {
         Self {
             counters: [Counter::new(true), Counter::new(true), Counter::new(false)],
             last_tick: ticks,
+            aux_tick: ticks,
             refresh: false,
         }
     }
 
-    /// Synchronize all counters before I/O or interrupt sampling. The machine
-    /// drives IRQ0 to the final OUT level, replaying an edge if one was missed.
+    /// Only counter 0 drives an interrupt. Return any rising edge since
+    /// the previous observation and retain the final OUT level.
     pub fn advance(&mut self, ticks: u64) -> bool {
         let clocks = ticks.saturating_sub(self.last_tick) / CLOCK_DIVISOR;
         if clocks == 0 {
             return false;
         }
         self.last_tick += clocks * CLOCK_DIVISOR;
-        let irq = self.counters[0].advance(clocks) != 0;
+        self.counters[0].advance(clocks) != 0
+    }
+
+    // Refresh and speaker outputs are only visible through their own ports
+    // and read-back commands. Catch up to the same CLK boundary before
+    // sampling either channel or changing its programming.
+    fn sync_aux(&mut self) {
+        let clocks = (self.last_tick - self.aux_tick) / CLOCK_DIVISOR;
+        if clocks == 0 {
+            return;
+        }
+        self.aux_tick = self.last_tick;
         self.refresh ^= self.counters[1].advance(clocks) & 1 != 0;
         self.counters[2].advance(clocks);
-        irq
     }
 
     pub fn next_irq_tick(&self) -> u64 {
@@ -366,41 +378,52 @@ impl Pit {
         self.counters[0].out
     }
 
-    pub fn port61_status(&self) -> u8 {
+    pub fn port61_status(&mut self) -> u8 {
+        self.sync_aux();
         (u8::from(self.refresh) << 4) | (u8::from(self.counters[2].out) << 5)
     }
 
     pub fn set_gate2(&mut self, high: bool) {
+        self.sync_aux();
         self.counters[2].set_gate(high);
     }
 
     pub fn read(&mut self, address: u8) -> u8 {
         if address == 3 {
-            0xff
-        } else {
-            self.counters[usize::from(address)].read()
+            return 0xff;
         }
+        if address != 0 {
+            self.sync_aux();
+        }
+        self.counters[usize::from(address)].read()
     }
 
-    pub fn write(&mut self, address: u8, value: u8) {
-        let old_refresh = self.counters[1].out;
-        if address != 3 {
-            self.counters[usize::from(address)].write(value);
-        } else if value >> 6 == 3 {
+    /// Return whether the write can change IRQ0 or its deadline.
+    pub fn write(&mut self, address: u8, value: u8) -> bool {
+        let channel = if address == 3 { value >> 6 } else { address };
+        if channel != 0 {
+            self.sync_aux();
+        }
+        if channel == 3 {
             for (i, counter) in self.counters.iter_mut().enumerate() {
                 if value & (2 << i) != 0 {
                     counter.latch(value & 0x20 == 0, value & 0x10 == 0);
                 }
             }
-        } else {
-            let counter = &mut self.counters[usize::from(value >> 6)];
-            if value & 0x30 == 0 {
-                counter.latch(true, false);
-            } else {
-                counter.program(value);
-            }
+            return false;
         }
-        self.refresh ^= !old_refresh && self.counters[1].out;
+        let counter = &mut self.counters[usize::from(channel)];
+        let old_out = counter.out;
+        if address != 3 {
+            counter.write(value);
+        } else if value & 0x30 == 0 {
+            counter.latch(true, false);
+            return false;
+        } else {
+            counter.program(value);
+        }
+        self.refresh ^= channel == 1 && !old_out && counter.out;
+        channel == 0
     }
 }
 
@@ -692,15 +715,20 @@ mod tests {
                 let mut bulk = Pit::new(5);
                 program(&mut bulk, 0, 0x30 | mode << 1, n);
                 program(&mut bulk, 1, 0x34, 18);
+                program(&mut bulk, 2, 0x36, 7);
+                bulk.set_gate2(true);
                 let mut sampled = bulk.clone();
                 let mut saw_edge = false;
                 for clk in 1..=200 {
                     saw_edge |= sampled.advance(5 + clk * CLOCK_DIVISOR);
+                    sampled.port61_status();
                 }
                 assert_eq!(bulk.advance(5 + 200 * CLOCK_DIVISOR), saw_edge);
-                assert_eq!(count(&mut bulk, 0), count(&mut sampled, 0));
-                assert_eq!(status(&mut bulk, 0), status(&mut sampled, 0));
                 assert_eq!(bulk.port61_status(), sampled.port61_status());
+                for channel in 0..3 {
+                    assert_eq!(count(&mut bulk, channel), count(&mut sampled, channel));
+                    assert_eq!(status(&mut bulk, channel), status(&mut sampled, channel));
+                }
                 assert_eq!(bulk.next_irq_tick(), sampled.next_irq_tick());
             }
         }

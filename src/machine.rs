@@ -2814,12 +2814,15 @@ impl HostBus {
     }
 
     fn update_pit0_irq(&mut self, ticks: u64) {
+        let old_level = self.pit.irq_level();
         if self.pit.advance(ticks) {
             // A complete low pulse can occur between scheduler visits. Replay
             // one rising edge for the 8259's IRR latch, then retain the real pin
             // level. Missed periods coalesce; they do not become an IRQ queue.
             self.drive_irq(0, false);
             self.drive_irq(0, true);
+        } else if old_level == self.pit.irq_level() {
+            return;
         }
         self.drive_irq(0, self.pit.irq_level());
     }
@@ -5030,9 +5033,10 @@ impl Bus for HostBus {
             }
             0x40..=0x43 => {
                 self.update_pit0_irq(self.device_ticks());
-                self.pit.write((port - 0x40) as u8, value);
-                self.drive_irq(0, self.pit.irq_level());
-                self.lower_poll(self.pit.next_irq_tick());
+                if self.pit.write((port - 0x40) as u8, value) {
+                    self.drive_irq(0, self.pit.irq_level());
+                    self.lower_poll(self.pit.next_irq_tick());
+                }
                 Ok(())
             }
             0x3f8..=0x3ff => {
