@@ -6043,7 +6043,7 @@ fn try_ins_fast_chunk<B: Bus>(
         return Ok(None);
     }
 
-    let translation = mmu::translate_detailed_with_priv(
+    let translation = mmu::translate_access(
         cpu,
         bus,
         linear,
@@ -6233,10 +6233,9 @@ fn try_movs_fast_chunk<B: Bus>(
 
     if !mmu::try_cached_copy(cpu, bus, src_linear, dst_linear, total_bytes) {
         let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-        let src_translation =
-            mmu::translate_detailed_with_priv(cpu, bus, src_linear, AccessKind::Read, priv_)?;
+        let src_translation = mmu::translate_access(cpu, bus, src_linear, AccessKind::Read, priv_)?;
         let dst_translation =
-            mmu::translate_detailed_with_priv(cpu, bus, dst_linear, AccessKind::Write, priv_)?;
+            mmu::translate_access(cpu, bus, dst_linear, AccessKind::Write, priv_)?;
         if !phys_ranges_nonoverlap(src_translation.phys, dst_translation.phys, total_bytes) {
             return Ok(None);
         }
@@ -6345,8 +6344,7 @@ fn try_stos_fast_chunk<B: Bus>(
             }
         } else {
             let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-            let translation =
-                mmu::translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+            let translation = mmu::translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
             // Publish before the commit: a page-table write may retire this row.
             mmu::fill_linear_translation_cache(
                 cpu,
@@ -6866,8 +6864,7 @@ fn fetch_u8_miss<B: Bus>(
     window_len: u32,
 ) -> Result<u8, StepError> {
     let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-    let translation =
-        mmu::translate_detailed_with_priv(cpu, bus, linear, AccessKind::Execute, priv_)?;
+    let translation = mmu::translate_access(cpu, bus, linear, AccessKind::Execute, priv_)?;
     let value = bus.read_phys_u8(translation.phys)?;
     if let Some(backing) = bus.fetch_backing_token(translation.phys) {
         cpu.fill_fetch_cache_with_backing(linear, translation.phys, backing, translation.global);
@@ -6929,8 +6926,7 @@ fn fetch_u32_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, S
     }
 
     let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-    let translation =
-        mmu::translate_detailed_with_priv(cpu, bus, linear, AccessKind::Execute, priv_)?;
+    let translation = mmu::translate_access(cpu, bus, linear, AccessKind::Execute, priv_)?;
     let value = bus.read_phys_u32(translation.phys)?;
     if let Some(backing) = bus.fetch_backing_token(translation.phys) {
         cpu.fill_fetch_cache_with_backing(linear, translation.phys, backing, translation.global);
@@ -6989,8 +6985,7 @@ fn fetch_u16_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, S
     }
 
     let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
-    let translation =
-        mmu::translate_detailed_with_priv(cpu, bus, linear, AccessKind::Execute, priv_)?;
+    let translation = mmu::translate_access(cpu, bus, linear, AccessKind::Execute, priv_)?;
     let value = bus.read_phys_u16(translation.phys)?;
     if let Some(backing) = bus.fetch_backing_token(translation.phys) {
         cpu.fill_fetch_cache_with_backing(linear, translation.phys, backing, translation.global);

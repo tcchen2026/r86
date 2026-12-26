@@ -326,7 +326,7 @@ pub fn translate<B: Bus>(
     access: AccessKind,
     cpl: u8,
 ) -> Result<PhysAddr, Fault> {
-    Ok(translate_detailed(cpu, bus, linear, access, cpl)?.phys)
+    translate_with_priv(cpu, bus, linear, access, AccessPriv::from_cpl(cpl))
 }
 
 pub fn translate_with_priv<B: Bus>(
@@ -336,7 +336,7 @@ pub fn translate_with_priv<B: Bus>(
     access: AccessKind,
     priv_: AccessPriv,
 ) -> Result<PhysAddr, Fault> {
-    Ok(translate_detailed_with_priv(cpu, bus, linear, access, priv_)?.phys)
+    Ok(translate_access(cpu, bus, linear, access, priv_)?.phys)
 }
 
 pub fn translate_detailed<B: Bus>(
@@ -349,6 +349,34 @@ pub fn translate_detailed<B: Bus>(
     translate_detailed_with_priv(cpu, bus, linear, access, AccessPriv::from_cpl(cpl))
 }
 
+// A cache miss needs the mapping and any recheck proof. Keep the
+// walk frames and A/D diagnostics in the detailed API and the bus hook.
+// Returning them on each ordinary access forces a large result copy.
+#[derive(Clone, Copy)]
+pub(crate) struct Mapping {
+    pub phys: PhysAddr,
+    pub global: bool,
+    #[cfg(feature = "jit")]
+    recheck: [u32; 2],
+}
+
+pub(crate) fn translate_access<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    access: AccessKind,
+    priv_: AccessPriv,
+) -> Result<Mapping, Fault> {
+    let walk = translate_detailed_with_priv(cpu, bus, linear, access, priv_)?;
+    Ok(Mapping {
+        phys: walk.phys,
+        global: walk.global,
+        #[cfg(feature = "jit")]
+        recheck: walk.recheck,
+    })
+}
+
+#[inline(always)]
 pub fn translate_detailed_with_priv<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -736,7 +764,7 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
     priv_: AccessPriv,
-    translation: Translation,
+    translation: Mapping,
 ) {
     if !bus.linear_translation_cache_enabled() {
         return;
@@ -755,18 +783,13 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
         }
         return;
     }
-    match (access, translation.page_size) {
-        (
-            AccessKind::Read,
-            TranslationPageSize::Direct
-            | TranslationPageSize::Size4K
-            | TranslationPageSize::Size2M
-            | TranslationPageSize::Size4M,
-        ) => {
+    match access {
+        AccessKind::Read => {
             let backing = bus.cached_backing_token(translation.phys);
+            // Only a successful 4 KiB non-PAE walk can publish a
+            // recheck pair. An absent pair has a zero leaf.
             #[cfg(feature = "jit")]
-            let already_writable = translation.leaf_dirty
-                && translation.recheck[0] != 0
+            let already_writable = translation.recheck[1] & PTE_DIRTY != 0
                 && permits_write(
                     cpu.cr0,
                     priv_,
@@ -785,13 +808,7 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
             }
             finish_cached_translation(cpu, bus, linear, &translation);
         }
-        (
-            AccessKind::Write,
-            TranslationPageSize::Direct
-            | TranslationPageSize::Size4K
-            | TranslationPageSize::Size2M
-            | TranslationPageSize::Size4M,
-        ) => {
+        AccessKind::Write => {
             if bus.cached_write_translation_allowed(translation.phys) {
                 fill_cached_write_translation(
                     cpu,
@@ -803,7 +820,7 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
                 finish_cached_translation(cpu, bus, linear, &translation);
             }
         }
-        _ => {}
+        AccessKind::Execute => {}
     }
 }
 
@@ -851,7 +868,7 @@ fn finish_cached_translation<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
     linear: LinearAddr,
-    translation: &Translation,
+    translation: &Mapping,
 ) {
     cpu.mark_cached_translation_global(linear, translation.global);
     #[cfg(feature = "jit")]
@@ -870,7 +887,7 @@ pub(crate) fn finish_fetch_translation<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
     linear: LinearAddr,
-    translation: &Translation,
+    translation: &Mapping,
 ) {
     if translation.recheck[0] != 0 {
         let pte_addr = (translation.recheck[0] & PAGE_MASK) + ((linear.0 >> 12) & 1023) * 4;
@@ -1210,7 +1227,7 @@ fn read_linear_u8_miss<B: Bus>(
         }
         NativeRead::Miss | NativeRead::Unsupported => {}
     }
-    let translation = translate_detailed_with_priv(cpu, bus, linear, access, priv_)?;
+    let translation = translate_access(cpu, bus, linear, access, priv_)?;
     let value = bus.read_phys_u8(translation.phys)?;
     fill_linear_translation_cache(cpu, bus, linear, access, priv_, translation);
     Ok(value)
@@ -1273,7 +1290,7 @@ fn read_linear_u16_slow<B: Bus>(
             }
             NativeRead::Miss | NativeRead::Unsupported => {}
         }
-        let translation = translate_detailed_with_priv(cpu, bus, linear, access, priv_)?;
+        let translation = translate_access(cpu, bus, linear, access, priv_)?;
         let value = bus.read_phys_u16(translation.phys)?;
         fill_linear_translation_cache(cpu, bus, linear, access, priv_, translation);
         return Ok(value);
@@ -1399,7 +1416,7 @@ fn read_linear_u32_slow<B: Bus>(
         }
         NativeRead::Miss | NativeRead::Unsupported => {}
     }
-    let translation = translate_detailed_with_priv(cpu, bus, linear, access, priv_)?;
+    let translation = translate_access(cpu, bus, linear, access, priv_)?;
     let value = bus.read_phys_u32(translation.phys)?;
     fill_linear_translation_cache(cpu, bus, linear, access, priv_, translation);
     Ok(value)
@@ -1482,7 +1499,7 @@ fn write_linear_u8_miss<B: Bus>(
     value: u8,
     priv_: AccessPriv,
 ) -> Result<(), Fault> {
-    let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+    let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     #[cfg(feature = "jit")]
     if let Some(backing) = bus.prepare_watched_write(phys, 1) {
@@ -1521,7 +1538,7 @@ pub fn probe_linear_write_u8_at_priv<B: Bus>(
     if let Some(backing) = cached_write_backing(cpu, bus, linear, priv_) {
         return Ok(bus.cached_backing_phys(backing));
     }
-    let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+    let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     bus.probe_phys_write_u8(phys)?;
     // Split operands qualify every page before a commit. Only RAM can
@@ -1583,7 +1600,7 @@ fn write_linear_u16_slow<B: Bus>(
     same_page: bool,
 ) -> Result<(), Fault> {
     if same_page {
-        let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+        let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
         #[cfg(feature = "jit")]
         if let Some(backing) = bus.prepare_watched_write(phys, 2) {
@@ -1689,7 +1706,7 @@ pub(crate) fn write_qword_in_page<B: Bus>(
     }
 
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+    let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     probe_contiguous_phys_write(bus, phys, 8)?;
     fill_linear_translation_cache(cpu, bus, linear, AccessKind::Write, priv_, translation);
@@ -1715,7 +1732,7 @@ fn write_linear_u32_slow<B: Bus>(
     same_page: bool,
 ) -> Result<(), Fault> {
     if same_page {
-        let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
+        let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
         #[cfg(feature = "jit")]
         if let Some(backing) = bus.prepare_watched_write(phys, 4) {
