@@ -103,6 +103,20 @@ Keep them local. The `panel` field records a matching 640×340, packed
 RGB565 VGA image at the video base on both boundaries. This check does
 not implement periodic scanout or delivery to an LCD.
 
+Use [compare_pc.py](compare_pc.py) on two checked runs of one workload.
+Give the start steps explicitly, so a missing sample fails the comparison.
+The tool checks each RTL result against its own ISS result, then compares
+the loader settings, initial guest and video RAM, PS/2 input, disk words,
+completion counts, final guest hash and RAM timing. Add `--same-image`
+when only the hardware changed. This also requires identical native RAM
+and ISS results. Aggregate clocks per x86 use the sum of completed
+instructions across the selected intervals.
+
+```sh
+python3 -B r86chip/experiments/compare_pc.py old/win98 new/win98 \
+  620000000 710000000 960000000 1140000000 1180000000
+```
+
 [Measured intervals](JIT_COST.md) include compilation, services, interpreter
 work and device emulation in each sample. A sample with no disk traffic
 says nothing about storage throughput. No window measures physical media

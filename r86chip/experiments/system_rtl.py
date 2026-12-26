@@ -50,20 +50,17 @@ def build(out, sources):
     return out / "obj/Vr86_system"
 
 
-def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1):
-    iss = json.loads((image / "iss-run.json").read_text())
-    command = [executable, image, str(cycles), str(latency), str(beat)]
-    if "start" in iss:
-        layout = [iss[key] for key in ("config", "heap", "video", "guest_base", "native_bytes")]
-        if (not all(isinstance(n, int) and n % 4096 == 0 and 0 < n <= 136 << 20 for n in layout)
-                or any(x >= y for x, y in zip(layout, layout[1:]))
-                or (image / "window.ram").stat().st_size != layout[-1]
-                or (image / "window.io").stat().st_size != 8 * iss["io_words"]):
-            raise ValueError(f"{image}: invalid PC replay layout")
-        command.extend(map(str, layout))
-    elif "cause: Breakpoint" not in iss["trap"] or iss["status"] not in (3, 4):
-        raise ValueError(f"{image}: require a completed boot or bounded ISS run")
-    result = json.loads(subprocess.check_output(command, timeout=seconds))
+def pc_layout(image, iss):
+    layout = [iss[key] for key in ("config", "heap", "video", "guest_base", "native_bytes")]
+    if (not all(isinstance(n, int) and n % 4096 == 0 and 0 < n <= 136 << 20 for n in layout)
+            or any(x >= y for x, y in zip(layout, layout[1:]))
+            or (image / "window.ram").stat().st_size != layout[-1]
+            or (image / "window.io").stat().st_size != 8 * iss["io_words"]):
+        raise ValueError(f"{image}: invalid PC replay layout")
+    return layout
+
+
+def check_result(image, iss, result):
     if not (result["synced"] and result["trap"] and result["trap_cause"] == 3):
         raise ValueError(f"{image}: RTL did not reach EBREAK and sync: {result}")
     fields = ["pc", "retired_native", "ram_fnv64", "guest_ram_fnv64", "x86_steps"]
@@ -72,6 +69,17 @@ def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, 
     for field in fields:
         if result[field] != iss[field]:
             raise ValueError(f"{image}: {field} differs, RTL {result[field]}, ISS {iss[field]}")
+
+
+def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1):
+    iss = json.loads((image / "iss-run.json").read_text())
+    command = [executable, image, str(cycles), str(latency), str(beat)]
+    if "start" in iss:
+        command.extend(map(str, pc_layout(image, iss)))
+    elif "cause: Breakpoint" not in iss["trap"] or iss["status"] not in (3, 4):
+        raise ValueError(f"{image}: require a completed boot or bounded ISS run")
+    result = json.loads(subprocess.check_output(command, timeout=seconds))
+    check_result(image, iss, result)
     (image / "rtl-run.json").write_text(json.dumps(result, indent=2) + "\n")
     completed = iss["x86_completed"]
     cost = f"{result['cycles'] / completed:.2f} clocks/x86" if completed else "no completed x86 instructions"
