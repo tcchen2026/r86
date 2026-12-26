@@ -2927,12 +2927,27 @@ impl HostBus {
         Some(old as u8)
     }
 
+    // The direct machine has one RAM region. firmware_with_ram also maps
+    // VGA and PAM below 1 MiB and devices and ROM at high addresses.
+    // The relocatable framebuffer takes priority in either machine.
+    #[inline]
+    fn static_ram(&self, start: u64, end: u64) -> bool {
+        end <= self.ram.len() as u64
+            && (!self.firmware_mode
+                || end <= 0x000a_0000
+                || (start >= 0x0010_0000 && end <= crate::devices::vga::DEFAULT_LFB_BASE))
+    }
+
     fn classify_phys_kind(&self, addr: PhysAddr, len: u32) -> PhysRegionKind {
         if len != 0
             && let Some(end) = addr.0.checked_add(u64::from(len))
-            && let Some(kind) = self.lfb_region(addr.0, end)
         {
-            return kind;
+            if let Some(kind) = self.lfb_region(addr.0, end) {
+                return kind;
+            }
+            if self.static_ram(addr.0, end) {
+                return PhysRegionKind::Ram;
+            }
         }
         self.regions.classify(addr, len)
     }
@@ -3218,17 +3233,8 @@ impl HostBus {
     fn fast_ram_index_for_len(&self, addr: PhysAddr, len: usize) -> Option<usize> {
         let start = usize::try_from(addr.as_u64()).ok()?;
         let end = start.checked_add(len)?;
-        // After A20, prove ordinary RAM before calling any device. Firmware
-        // reserves the VGA and PAM hole and maps devices and ROM up high.
-        if end > self.ram.len()
-            || (self.firmware_mode
-                && ((end > 0x000a_0000 && start < 0x0010_0000)
-                    || end > crate::devices::vga::DEFAULT_LFB_BASE as usize))
-            || self.lfb_region(addr.0, end as u64).is_some()
-        {
-            return None;
-        }
-        Some(start)
+        (self.static_ram(addr.0, end as u64) && self.lfb_region(addr.0, end as u64).is_none())
+            .then_some(start)
     }
 
     #[inline]
@@ -3566,6 +3572,9 @@ impl HostBus {
         if len == 0 {
             return None;
         }
+        if let Some(index) = self.fast_ram_index_for_len(addr, len) {
+            return Some(unsafe { self.ram.as_mut_ptr().add(index) });
+        }
         if (addr.0 & 4095) + len as u64 <= 4096 {
             if let Some(page) = self.ioram_page(PhysAddr(addr.0 & !4095), write) {
                 return Some((page.0 + (addr.0 & 4095)) as *mut u8);
@@ -3586,11 +3595,7 @@ impl HostBus {
                 .read_range(&self.ram, addr.0, len)
                 .map(|ptr| ptr as *mut u8);
         }
-        if kind != PhysRegionKind::Ram {
-            return None;
-        }
-        let index = self.fast_ram_index_for_len(addr, len)?;
-        Some(unsafe { self.ram.as_mut_ptr().add(index) })
+        None
     }
 
     fn notify_direct_write(&mut self, ptr: *mut u8, len: usize) {
