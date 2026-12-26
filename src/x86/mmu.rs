@@ -1016,6 +1016,29 @@ pub(crate) fn try_cached_repeat<B: Bus>(
     bus.fill_backing_token(dst, width, value, units)
 }
 
+// PhysWrite has an eight-bit length. Notify the bus for every chunk
+// before committing the bulk transfer. None declines a wrapping range.
+// A successful transfer applies any requested translation flush once.
+fn prepare_phys_range_write<B: Bus>(
+    bus: &mut B,
+    dst: PhysAddr,
+    len: u32,
+) -> Result<Option<bool>, Fault> {
+    let mut offset = 0u32;
+    let mut flush_translation = false;
+    while offset < len {
+        let chunk = (len - offset).min(u32::from(u8::MAX)) as u8;
+        let Some(addr) = dst.0.checked_add(u64::from(offset)) else {
+            return Ok(None);
+        };
+        let write = mem::PhysWrite::new(mem::WriteOrigin::Cpu, PhysAddr(addr), chunk);
+        bus.before_phys_write(write)?;
+        flush_translation |= bus.translation_cache_flush_after_phys_write(write);
+        offset += u32::from(chunk);
+    }
+    Ok(Some(flush_translation))
+}
+
 pub fn write_probed_phys_repeat<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -1031,20 +1054,9 @@ pub fn write_probed_phys_repeat<B: Bus>(
         return Ok(false);
     }
 
-    let mut offset = 0u32;
-    let mut flush_translation = false;
-    while offset < len {
-        let chunk = (len - offset).min(u32::from(u8::MAX)) as u8;
-        let Some(addr) = phys.0.checked_add(u64::from(offset)) else {
-            return Ok(false);
-        };
-        let write = mem::PhysWrite::new(mem::WriteOrigin::Cpu, PhysAddr(addr), chunk);
-        bus.before_phys_write(write)?;
-        if bus.translation_cache_flush_after_phys_write(write) {
-            flush_translation = true;
-        }
-        offset += u32::from(chunk);
-    }
+    let Some(flush_translation) = prepare_phys_range_write(bus, phys, len)? else {
+        return Ok(false);
+    };
 
     bus.write_phys_ram_repeat(phys, width, value, units)?;
 
@@ -1064,20 +1076,9 @@ pub fn write_probed_phys_copy<B: Bus>(
         return Ok(false);
     }
 
-    let mut offset = 0u32;
-    let mut flush_translation = false;
-    while offset < len {
-        let chunk = (len - offset).min(u32::from(u8::MAX)) as u8;
-        let Some(addr) = dst.0.checked_add(u64::from(offset)) else {
-            return Ok(false);
-        };
-        let write = mem::PhysWrite::new(mem::WriteOrigin::Cpu, PhysAddr(addr), chunk);
-        bus.before_phys_write(write)?;
-        if bus.translation_cache_flush_after_phys_write(write) {
-            flush_translation = true;
-        }
-        offset += u32::from(chunk);
-    }
+    let Some(flush_translation) = prepare_phys_range_write(bus, dst, len)? else {
+        return Ok(false);
+    };
 
     bus.copy_phys_to_ram(src, dst, len, width)?;
 
@@ -1103,20 +1104,9 @@ pub fn write_probed_phys_from_io<B: Bus>(
         return Ok(false);
     }
 
-    let mut offset = 0u32;
-    let mut flush_translation = false;
-    while offset < len {
-        let chunk = (len - offset).min(u32::from(u8::MAX)) as u8;
-        let Some(addr) = dst.0.checked_add(u64::from(offset)) else {
-            return Ok(false);
-        };
-        let write = mem::PhysWrite::new(mem::WriteOrigin::Cpu, PhysAddr(addr), chunk);
-        bus.before_phys_write(write)?;
-        if bus.translation_cache_flush_after_phys_write(write) {
-            flush_translation = true;
-        }
-        offset += u32::from(chunk);
-    }
+    let Some(flush_translation) = prepare_phys_range_write(bus, dst, len)? else {
+        return Ok(false);
+    };
 
     if !bus.io_read_to_ram(port, width, dst, units)? {
         return Ok(false);

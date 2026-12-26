@@ -4112,7 +4112,6 @@ impl Bus for HostBus {
         self.diagnostics.instruction = Some(linear);
     }
 
-    #[inline(always)]
     fn begin_io_instruction(&mut self, instruction_count: u64, port: u16) {
         self.current_step = instruction_count;
         let ide = self.pci.ide_port_enabled(port) || self.ide_bus_master_contains(port, 1);
@@ -4726,7 +4725,6 @@ impl Bus for HostBus {
         Ok(false)
     }
 
-    #[inline(always)]
     fn before_phys_write(&mut self, write: PhysWrite) -> Result<(), MemError> {
         // Bus commits use CPU address decoding regardless of notification origin.
         // Loaders/debuggers that need raw RAM use the separate backing accessors.
