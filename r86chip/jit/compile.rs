@@ -699,6 +699,53 @@ impl Asm {
         self.copy(ECX, 0);
         self.fix_branch(skip, 0x63 | ECX << 15);
     }
+    // A comparison can stop before a page or segment boundary. Read only
+    // the required elements, keeping the whole operation in scratch until
+    // the last pair succeeds. A service can then restart at the original
+    // EIP with the original pointers, count and flags.
+    fn repeat_compare(&mut self, scan: bool, bits: u8, segment: SegmentReg, equal: bool) {
+        let (src, dst, count, stop) = (TARGET, RETURN, T, A);
+        let width = (bits / 8).trailing_zeros();
+        let empty = self.words.len();
+        self.words.push(0);
+        self.copy(count, ECX);
+        self.literal(
+            stop,
+            crate::x86::interp::MAX_STRING_REPEAT_UNITS_PER_STEP.wrapping_neg(),
+        );
+        self.add(stop, ECX, stop);
+        if scan {
+            self.copy(L, EAX);
+            if bits < 32 {
+                self.extend(L, bits, false);
+            }
+        } else {
+            self.copy(src, ESI);
+        }
+        self.copy(dst, EDI);
+        let start = self.words.len();
+        if !scan {
+            self.r(0x5b, width, segment as u32, L, src, 0);
+            self.indexed(src, src, STEP, width as u8);
+        }
+        self.r(0x5b, width, SegmentReg::Es as u32, R, dst, 0);
+        self.indexed(dst, dst, STEP, width as u8);
+        self.add_imm(count, count, u32::MAX);
+        let done = self.words.len();
+        self.words.extend([0; 3]);
+        // A longer run must expose the interpreter's chunk boundary.
+        self.leave(RETRY);
+        self.fix_branch(done, 0x63 | count << 15);
+        self.fix_branch(done + 1, 0x63 | u32::from(equal) << 12 | L << 15 | R << 20);
+        self.fix_branch_to(done + 2, start, 0x1063 | count << 15 | stop << 20);
+        self.r(0x0b, Self::lane(bits, false), 5 | 8, 0, L, R);
+        if !scan {
+            self.copy(ESI, src);
+        }
+        self.copy(EDI, dst);
+        self.copy(ECX, count);
+        self.fix_branch(empty, 0x63 | ECX << 15);
+    }
     fn string(&mut self, kind: Option<StringOp>, bits: u8, segment: SegmentReg) {
         let src = Address {
             segment,
@@ -872,8 +919,12 @@ impl Asm {
         self.fix_branch(at, 0x307b | u32::from(condition) << 15);
     }
     fn fix_branch(&mut self, at: usize, word: u32) {
-        let off = (self.words.len() - at) as u32 * 4;
-        assert!(off < 4096);
+        self.fix_branch_to(at, self.words.len(), word);
+    }
+    fn fix_branch_to(&mut self, at: usize, target: usize, word: u32) {
+        let offset = (target as i32 - at as i32) * 4;
+        assert!((-4096..4096).contains(&offset));
+        let off = offset as u32;
         self.words[at] = word
             | ((off >> 12) & 1) << 31
             | ((off >> 11) & 1) << 7
@@ -909,7 +960,7 @@ fn supported(op: Op) -> bool {
         | Op::Direction { .. }
         | Op::Movs { .. }
         | Op::String {
-            kind: StringOp::Store,
+            kind: StringOp::Store | StringOp::Compare | StringOp::Scan,
             ..
         }
         | Op::String { repeat: None, .. }
@@ -1222,7 +1273,17 @@ fn lower(
                 kind,
                 bits,
                 segment,
-                ..
+                repeat: Some(equal),
+            } => {
+                a.repeat_compare(kind == StringOp::Scan, bits, segment, equal);
+                a.exit(instruction.next_eip, MISS);
+                terminal = true;
+            }
+            Op::String {
+                kind,
+                bits,
+                segment,
+                repeat: None,
             } => a.string(Some(kind), bits, segment),
             Op::ConditionalMove {
                 dst,

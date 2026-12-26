@@ -1320,6 +1320,74 @@ CASES["rep-ranges"] = PAGING + """
     jmp success
 """
 
+# A mismatch stops before the missing page. An equal first byte reaches
+# the page fault and the original instruction restarts at the second pair.
+CASES["compare-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """
+    mov dword [0x9000], 0x232221
+    mov byte [0xafff], 0x21
+    mov word [0xb000], 0x2422
+    xor ebx, ebx
+    mov ebp, 96
+.warm:
+    call compare
+    jnc fail
+    jz fail
+    mov ecx, -1
+    mov edi, 0x8ffc
+    mov eax, 0x232221
+    repne scasd
+    jnz fail
+    cmp ecx, -3
+    jne fail
+    dec ebp
+    jnz .warm
+    mov dword [0x402c], 0
+    invlpg [0xb000]
+    mov byte [0xafff], 0x20
+    call compare
+    cmp ecx, 2
+    jne fail
+    test ebx, ebx
+    jnz fail
+    mov byte [0xafff], 0x21
+    call compare
+    jnc fail
+    jz fail
+    test ecx, ecx
+    jnz fail
+    cmp esi, 0x9003
+    jne fail
+    cmp edi, 0xb002
+    jne fail
+    cmp ebx, 1
+    jne fail
+    jmp success
+compare:
+    mov ecx, 3
+    mov esi, 0x9000
+    mov edi, 0xafff
+faulting:
+    repe cmpsb
+    ret
+fault_handler:
+    cmp dword [esp+4], faulting
+    jne fail
+    cmp esi, 0x9001
+    jne fail
+    cmp edi, 0xb000
+    jne fail
+    cmp ecx, 2
+    jne fail
+    mov eax, cr2
+    cmp eax, edi
+    jne fail
+    inc ebx
+    mov dword [0x402c], 0xb003
+    invlpg [0xb000]
+    add esp, 4
+    iretd
+"""
+
 # The second dword faults after one committed element. Resumption
 # must keep the first destination and consume just the remaining count.
 CASES["short-rep-restart"] = interrupt_tables(14, "fault_handler") + PAGING + """

@@ -334,6 +334,18 @@ and 40,133,471,531 native instructions respectively (−1.03%). At 110,
 to 140,643,563 (−1.25%). All four windows improve. The replay includes
 1,812,084 completed x86 instructions and uses the 48+8 burst model.
 
+### Repeated string comparisons
+
+Relative to `a05bce7`, [bounded native scans](../design/RUNTIME.md)
+reduce Windows 98 native words from 40,133,471,531 to 39,526,881,717
+(−1.51%) through the drag. The RTL effect varies with the code in the
+window. With 48+8 RAM the three early samples at 230, 240 and 330M
+steps take 108,834,222 versus 95,396,835 clocks (−12.35%). The individual
+changes are +0.04%, −14.80% and −38.54%. The five later samples at
+550, 710, 830, 1,140 and 1,180M take 72,288,851 versus 72,936,148
+clocks (+0.90%) with 1.43% more external bursts. In Windows 2000 the
+950M window falls from 23,741,473 to 23,346,685 clocks (−1.66%).
+
 ### 128 MiB guest reference
 
 The following reference uses `b93ccff` with 128 MiB guest RAM.

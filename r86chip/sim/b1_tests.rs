@@ -884,6 +884,64 @@ fn b1_scalar_strings_use_live_direction_and_source_segment() {
 }
 
 #[test]
+fn b1_repeat_compare_stops_before_the_next_element() {
+    let bases = [0x1000, 0, 0, 0, 0x2000, 0];
+    let data = [
+        (0x6000, 0xf0225521),
+        (0x7000, 0x01225521),
+        (0x7004, 0xa511a511),
+    ];
+    for prefix in [0xf2, 0xf3] {
+        for (start, flags) in [(0, 0xad7), (4, 0xed7)] {
+            let regs = [
+                0x01225521,
+                5,
+                0,
+                0,
+                0x4800,
+                0,
+                0x4000 + start,
+                0x6000 + start,
+            ];
+            for code in [
+                &[0x64, prefix, 0xa6][..],
+                &[prefix, 0xae],
+                &[prefix, 0x66, 0xaf],
+                &[prefix, 0xaf],
+            ] {
+                differential_memory(code, regs, flags, 1, &data, bases);
+            }
+        }
+    }
+    // Count zero skips both invalid pointers. An early match must also
+    // finish a search whose initial count exceeds the chunk limit.
+    let empty = [1, 0, 0, 0, 0x4800, 0, !0, !0];
+    differential(&[0xf3, 0xa6], empty, 0xad7, 1);
+    differential(&[0xf2, 0xaf], empty, 0xed7, 1);
+    let search = [0x21, !0, 0, 0, 0x4800, 0, 0, 0x6000];
+    differential_memory(&[0xf2, 0xae], search, 0x202, 1, &data, bases);
+}
+
+#[test]
+fn b1_repeat_compare_returns_long_runs_with_original_state() {
+    let code = [0xf3, 0xa6];
+    let block = compile::block(&code, 0x1000, 0, u32::MAX, 1).unwrap();
+    let mut regs = [0, 4096, 0, 0, 0x4800, 0, 0x5000, 0x8000];
+    differential(&code, regs, 0xad7, 1);
+    regs[1] += 1;
+    let (mut core, mut memory) = native_fixture(&block, regs, 0xad7, &[0; 65536], [0; 6], 1);
+    assert_eq!(
+        core.run(&mut memory, 100000).unwrap().cause,
+        Cause::Breakpoint
+    );
+    assert_eq!(core.register_banks()[1][8..16], regs);
+    word(&mut core, &mut memory, r(0x7b, 6, 1, 3, 0, 0), 0, 0);
+    assert_eq!(core.x[3], compile::RETRY);
+    word(&mut core, &mut memory, i(0x0b, 5, 3, 1, 0), 0x202, 0);
+    assert_eq!(core.x[3], 0xad7);
+}
+
+#[test]
 fn b1_system_boundaries_require_complete_valid_operands() {
     for bytes in [
         &[0x0f, 1, 0xf8][..],

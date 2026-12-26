@@ -63,6 +63,13 @@ would miss a source A-bit update after Windows ages a page. Physical
 overlap, backwards traversal, multiple pages and long operations also
 use the interpreter's original chunk and restart rules.
 
+Repeated CMPSB and SCASB/W/D with 32-bit addresses compare in guest
+order, in either direction. Keep the pointers and count in scratch.
+Load only the next required element through the ordinary guest checks.
+Commit the final subtraction flags and registers on termination, leaving
+flags alone at zero count. A failed access or an unfinished interpreter
+chunk returns to the original instruction with its input state intact.
+
 [PC validation](../experiments/B1_JIT.md) runs the same setup and slice
 boundaries in both machines. Snapshot replay starts at a firmware
 observation, outside any native invocation. Rebuild the hardware context
