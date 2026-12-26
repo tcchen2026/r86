@@ -668,19 +668,18 @@ impl Engine {
                     // No lookup can reclaim this code during the operation.
                     let meta = exit.pc as *const u32;
                     let origin = unsafe { *meta };
-                    if cpu.cpl() != 0 || !bus.jit_byte_io_allowed(port) {
+                    if cpu.cpl() != 0 {
                         break (origin, done - 1);
                     }
                     let step = start.wrapping_add(u64::from(done - 1));
-                    bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(origin));
-                    bus.begin_io_instruction(step, port);
+                    let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(origin);
                     let eax = native::read::<8>();
+                    let out = (exit.reason == compile::OUT).then_some(eax as u8);
+                    let Some(value) = bus.jit_byte_io(step, linear, port, out) else {
+                        break (origin, done - 1);
+                    };
                     if exit.reason == compile::IN {
-                        let value = bus.io_read_u8(port).expect("HostBus byte read");
                         native::set_eax((eax & !255) | u32::from(value));
-                    } else {
-                        bus.io_write_u8(port, eax as u8)
-                            .expect("HostBus byte write");
                     }
                     // Never replay an I/O. A pending IRQ or an earlier device
                     // deadline must end the current reservation.

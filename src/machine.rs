@@ -2827,6 +2827,19 @@ impl HostBus {
         self.drive_irq(0, self.pit.irq_level());
     }
 
+    fn read_pit(&mut self, port: u16) -> u8 {
+        self.update_pit0_irq(self.device_ticks());
+        self.pit.read((port - 0x40) as u8)
+    }
+
+    fn write_pit(&mut self, port: u16, value: u8) {
+        self.update_pit0_irq(self.device_ticks());
+        if self.pit.write((port - 0x40) as u8, value) {
+            self.drive_irq(0, self.pit.irq_level());
+            self.lower_poll(self.pit.next_irq_tick());
+        }
+    }
+
     fn ide_bus_master_contains(&self, port: u16, width: u16) -> bool {
         self.pci
             .ide_bus_master_base()
@@ -3239,13 +3252,36 @@ impl HostBus {
         (start, end)
     }
 
-    /// Native IN and PIC/PIT OUT must preserve all mapping and code proofs.
-    /// PS/2 can change A20. An overlapping USB BAR can advance DMA into RAM.
-    #[cfg(any(a64_jit, chip_jit))]
-    pub(crate) fn jit_byte_io_allowed(&self, port: u16) -> bool {
-        !self.physical_mapping_changed
-            && !matches!(port, 0x60 | 0x64)
-            && self.pci.usb_port(port, 1).is_none()
+    /// Perform one ring-zero native byte access. A refusal precedes all
+    /// effects. PS/2 can change A20 and a USB BAR can advance DMA into RAM.
+    #[cfg(any(a64_jit, chip_jit, all(test, feature = "jit")))]
+    pub(crate) fn jit_byte_io(
+        &mut self,
+        step: u64,
+        linear: u32,
+        port: u16,
+        out: Option<u8>,
+    ) -> Option<u8> {
+        if self.physical_mapping_changed
+            || matches!(port, 0x60 | 0x64)
+            || self.pci.usb_port(port, 1).is_some()
+        {
+            return None;
+        }
+        self.instruction_address(linear);
+        self.begin_io_instruction(step, port);
+        // Timer ports are frequent even inside translated loops. Only the
+        // movable PCI windows can take precedence over them.
+        let pit = (0x40..=0x43).contains(&port)
+            && self.pci.net_port(port).is_none()
+            && !self.ide_bus_master_contains(port, 1);
+        match (pit, out) {
+            (true, None) => return Some(self.read_pit(port)),
+            (true, Some(value)) => self.write_pit(port, value),
+            (false, None) => return Some(self.io_read_u8(port).expect("HostBus byte read")),
+            (false, Some(value)) => self.io_write_u8(port, value).expect("HostBus byte write"),
+        }
+        Some(0)
     }
 
     #[cfg(feature = "jit")]
@@ -4867,10 +4903,7 @@ impl Bus for HostBus {
         match port {
             0xf0..=0xff | 0x480..=0x48f => Ok(0),
             0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1 => Ok(self.pic.read(port)),
-            0x40..=0x43 => {
-                self.update_pit0_irq(self.device_ticks());
-                Ok(self.pit.read((port - 0x40) as u8))
-            }
+            0x40..=0x43 => Ok(self.read_pit(port)),
             0x70 => Ok(self.cmos_index),
             0x71 => Ok(self.cmos_read()),
             0x60 => {
@@ -5032,11 +5065,7 @@ impl Bus for HostBus {
                 Ok(())
             }
             0x40..=0x43 => {
-                self.update_pit0_irq(self.device_ticks());
-                if self.pit.write((port - 0x40) as u8, value) {
-                    self.drive_irq(0, self.pit.irq_level());
-                    self.lower_poll(self.pit.next_irq_tick());
-                }
+                self.write_pit(port, value);
                 Ok(())
             }
             0x3f8..=0x3ff => {
@@ -8461,6 +8490,36 @@ mod host_bus_tests {
         assert_eq!(bus.current_step, start + 65);
         assert_eq!(bus.pic.pending_irq(), Some(0));
         assert_eq!(cpu.regs[3], ebx + 16);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn native_timer_ports_respect_relocated_pci_windows() {
+        let mut bus = HostBus::new(0x100000);
+        bus.io_write_u8(0x43, 0x34).unwrap();
+        bus.io_write_u8(0x40, 0xcd).unwrap();
+        bus.io_write_u8(0x40, 0xab).unwrap();
+        let step = PIT_OSCILLATOR_DIVISOR;
+        assert_eq!(bus.jit_byte_io(step, 0x1000, 0x43, Some(0)), Some(0));
+        // BAR4 covers 40h..4fh. Neither access may consume or replace
+        // the latched count while the IDE controller owns these ports.
+        bus.io_write_u32(0xcf8, 0x8000_0920).unwrap();
+        bus.io_write_u32(0xcfc, 0x41).unwrap();
+        assert_eq!(bus.jit_byte_io(step + 1, 0x1002, 0x43, Some(0x10)), Some(0));
+        assert_eq!(bus.jit_byte_io(step + 2, 0x1004, 0x40, None), Some(0));
+        bus.io_write_u32(0xcfc, 0xc001).unwrap();
+        assert_eq!(bus.jit_byte_io(step + 3, 0x1006, 0x40, None), Some(0xcd));
+        assert_eq!(bus.jit_byte_io(step + 4, 0x1008, 0x40, None), Some(0xab));
+        assert_eq!(bus.jit_byte_io(step + 5, 0x100a, 0x60, None), None);
+        bus.usb = Some(Uhci::default());
+        bus.pci.usb_present = true;
+        bus.io_write_u32(0xcf8, 0x8000_0a20).unwrap();
+        bus.io_write_u32(0xcfc, 0x41).unwrap();
+        bus.io_write_u32(0xcf8, 0x8000_0a04).unwrap();
+        bus.io_write_u16(0xcfc, 1).unwrap();
+        assert_eq!(bus.jit_byte_io(step + 6, 0x100c, 0x40, None), None);
+        assert_eq!(bus.jit_byte_io(step + 7, 0x100e, 0x43, Some(0)), None);
+        assert_eq!(bus.current_step, step + 4);
     }
 
     #[cfg(a64_jit)]

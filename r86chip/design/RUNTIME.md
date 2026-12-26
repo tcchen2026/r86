@@ -22,8 +22,9 @@ interrupt delivery and page-table A/D writes stay in shared software.
   the shared privilege and invalidation paths. Do not resume a native
   continuation whose source mapping might have expired.
 - Eligible ring-zero byte IN and selected PIC/PIT OUT operations use
-  the machine's synchronous port functions at the actual guest step.
-  Reject potentially mapping-changing ports before I/O. A newly due
+  [`HostBus::jit_byte_io`](../../src/machine.rs) at the actual guest step.
+  PS/2 and USB accesses leave before any I/O. PIT ports use the shared
+  timer handlers when no PCI window takes precedence. A newly due
   deadline or pending interrupt ends the invocation after the I/O.
 - CLI, STI and POPFD require an appropriate control mask. STI needs room
   for its shadow. TF and AC changes take an interpreter boundary.

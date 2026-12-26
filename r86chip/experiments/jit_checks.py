@@ -1193,6 +1193,12 @@ target:
 # Read and latch the PIT at the guest instruction's time. A full register
 # checksum makes a changed sample or an overwritten high byte observable.
 CASES["pit-samples"] = """
+    mov al, 0x34
+    out 0x43, al
+    mov al, 0x03
+    out 0x40, al
+    mov al, 0x41
+    out 0x40, al
     mov eax, 0xc0ffee00
     mov ecx, 128
     xor ebx, ebx
@@ -1203,10 +1209,16 @@ CASES["pit-samples"] = """
     mov ah, al
     mov dx, 0x40
     in al, dx
+    cmp ecx, 128
+    jne .checksum
+    mov esi, eax
+.checksum:
     xor ebx, eax
     rol ebx, 3
     dec ecx
     jnz .loop
+    cmp esi, eax
+    je fail
     shr eax, 16
     cmp eax, 0xc0ff
     jne fail

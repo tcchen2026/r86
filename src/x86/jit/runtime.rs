@@ -307,18 +307,14 @@ unsafe extern "C" fn byte_io(
     let cpu = unsafe { &*view.cpu };
     let bus = unsafe { &mut *view.bus.cast::<HostBus>() };
     let port = if out_port == 0 { operand } else { out_port } as u16;
-    if cpu.cpl() != 0 || !bus.jit_byte_io_allowed(port) {
+    if cpu.cpl() != 0 {
         return 1 << 31;
     }
     let step = view.last_step.wrapping_sub(remaining);
-    bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(eip));
-    bus.begin_io_instruction(step, port);
-    let value = if out_port == 0 {
-        bus.io_read_u8(port).expect("infallible HostBus byte read")
-    } else {
-        bus.io_write_u8(port, operand as u8)
-            .expect("infallible HostBus byte write");
-        0
+    let origin = cpu.seg(SegmentReg::Cs).base.wrapping_add(eip);
+    let out = (out_port != 0).then_some(operand as u8);
+    let Some(value) = bus.jit_byte_io(step, origin, port, out) else {
+        return 1 << 31;
     };
     let stop =
         remaining == 0 || bus.instruction_attention_due(step) || !bus.batch_interrupts_quiet();
