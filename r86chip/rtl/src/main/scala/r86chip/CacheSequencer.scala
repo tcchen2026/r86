@@ -25,6 +25,8 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
   val read_addr = Output(UInt(32.W))
   val i_row = Input(UInt(i.rowBits.W))
   val d_row = Input(UInt(d.rowBits.W))
+  val i_victim = Input(Bool())
+  val d_victim = Input(Bool())
   val d_words = Input(Vec(2, UInt(32.W)))
   val i_row_write = Output(Bool())
   val i_row_value = Output(UInt(i.rowBits.W))
@@ -47,8 +49,7 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
 // line, an instruction line, or a pass over every data set (sync). The owner
 // starts a job only when no store can commit meanwhile. An instruction miss
 // can consume the latest line directly from D. D keeps write-back ownership.
-// The way to replace is an absent one if there is one, otherwise they
-// alternate.
+// Prefer an absent way, then the least recently used way of this set.
 class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   val io = IO(new CacheSequencerIO(i, d))
   val sIdle :: sLook0 :: sLook1 :: sLook2 :: sChoose :: sBackReq :: sBackData :: sBackRsp :: sFillReq :: sFill :: sFillRow :: sSettle :: sScanStep :: sForward :: Nil = Enum(14)
@@ -63,7 +64,6 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   val changed = Reg(UInt(2.W))
   val backWay = Reg(Bool())
   val beat = Reg(UInt(3.W))
-  val turn = RegInit(false.B)
 
   val dIndex = line(d.setBits - 1, 0)
   val dTag = line(25, d.setBits)
@@ -148,13 +148,13 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
         backWay := !(dLive(0) && changed(0))
         state := Mux((dLive(0) && changed(0)) || (dLive(1) && changed(1)), sBackReq, sScanStep)
       }.elsewhen(forI) {
-        way := Mux(!i.present(i.way(iHold, 0)), false.B, Mux(!i.present(i.way(iHold, 1)), true.B, turn))
+        way := i.present(i.way(iHold, 0)) && (!i.present(i.way(iHold, 1)) || io.i_victim)
         backWay := dHas(1)
         beat := 0.U
         state := Mux(iHas(0) || iHas(1), sSettle,
           Mux(dHas(0) || dHas(1), sForward, sFillReq))
       }.otherwise {
-        val w = Mux(!dLive(0), false.B, Mux(!dLive(1), true.B, turn))
+        val w = dLive(0) && (!dLive(1) || io.d_victim)
         way := w
         backWay := w
         state := Mux(dHas(0) || dHas(1), sSettle,
@@ -217,7 +217,6 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       io.changed_write := !forI
       io.changed_addr := Cat(dIndex, way)
       io.failed := bad
-      turn := !turn
       state := sSettle
     }
     // One clock for the block RAMs to be read at the owner's addresses again.

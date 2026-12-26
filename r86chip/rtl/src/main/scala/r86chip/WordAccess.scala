@@ -68,6 +68,7 @@ class WordAccess(d: CacheShape) extends Module {
         io.done := true.B
         state := sIdle
       }.elsewhen(io.d_hit) {
+        io.d_take := true.B
         io.s_valid := io.wstrb =/= 0.U
         io.done := true.B
         state := sIdle

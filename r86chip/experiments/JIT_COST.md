@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 7,988 LUT1–4, 1,235 ALU, 2,827 FF, 194 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,003 LUT1–4, 1,235 ALU, 2,826 FF, 196 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -22,11 +22,13 @@ core, caches, prediction, all guest tables and the native ports.
 | `de98ef5` | 87 | 9,754 | 3,173 | 194 | 66.99 |
 | GLD and GLINK | 86 | 9,797 | 3,183 | 194 | 75.86 |
 | GLD and GLINK | 87 | 9,776 | 3,183 | 194 | 80.41 |
+| GLD, GLINK and per-set LRU | 86 | 9,865 | 3,182 | 196 | 80.73 |
+| GLD, GLINK and per-set LRU | 87 | 9,877 | 3,182 | 196 | 75.69 |
 
 Use the routed LUT4 occupancy for the 10K and 15K comparisons. Mapped
 logic primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
-calibration, storage, display, I/O bridges and board startup. Both builds
+calibration, storage, display, I/O bridges and board startup. All builds
 fit the same 60 MHz constraint. The frequency ordering reverses across
 seeds. Compare cycles at a common clock. These estimates do not establish
 a board clock or timing signoff.
@@ -99,19 +101,41 @@ for the smaller pair. Subtract cumulative endpoints before division.
 
 The [small workloads](B1_JIT.md) leave 24 MiB to Windows. The Windows 98
 run from reset through the drag completed 1,022,016,391 x86 instructions
-in 1,210,196,608 steps. With GLD and GLINK, total RV32 words fell from
-63,681,924,583 at `de98ef5` to 62,011,793,501. Both firmware runs matched
-300,133 interpreter observations, guest RAM and the final frame.
+in 1,210,196,608 steps. The three firmware runs matched 300,133 interpreter
+observations, guest RAM and the final frame. The RAM model waits 48 clocks
+per request and takes eight clocks per 32-bit beat.
 
-These two loop windows each completed 524,288 guest instructions with no
-disk transfers. The RAM model waits 48 clocks per request and takes eight
-clocks per 32-bit beat. Both windows together went from 7.79 to 7.12
-clocks per completed instruction. They exclude input processing.
+| Firmware | RV32 words over the whole run | Clocks/completed x86 in the two loops |
+| --- | ---: | ---: |
+| `de98ef5` | 63,681,924,583 | 7.79 |
+| `b96ce1c` with GLD and GLINK | 62,011,793,501 | 7.12 |
+| `49483c9` with resident literals, selectors and register frames | 56,959,738,117 | 6.26 |
+| Same binary with per-set LRU | 56,959,738,117 | 6.05 |
 
-| Windows 98 start (M steps) | de98ef5 words | GLD and GLINK words | de98ef5 clocks | GLD and GLINK clocks |
-| ---: | ---: | ---: | ---: | ---: |
-| 620 | 1,971,232 | 1,530,376 | 3,592,250 | 3,082,522 |
-| 710 | 2,014,398 | 1,709,628 | 4,572,765 | 4,385,922 |
+The two loops start at 620M and 710M. Each completes 524,288 instructions
+with no disk transfers. The following RTL windows also cover Win+R, the
+last key and a mouse drag. The last two columns use identical firmware
+and window images. Only the replacement policy changes. Across these five
+samples, external fills plus dirty evictions fell from 815,420 to 712,819.
+Each window starts with cold hardware caches. Final RAM sync is excluded
+from clocks.
+
+| Windows 98 start (M steps) | Completed | Disk words | `de98ef5` clocks | `49483c9` clocks | LRU clocks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 620 | 524,288 | 0 | 3,592,250 | 2,632,515 | 2,591,703 |
+| 710 | 524,288 | 0 | 4,572,765 | 3,927,732 | 3,756,332 |
+| 960 | 524,220 | 14,448 | 203,361,913 | 189,747,472 | 180,962,477 |
+| 1,140 | 239,551 | 0 | 59,439,065 | 50,072,679 | 47,760,646 |
+| 1,180 | 524,275 | 0 | 35,340,409 | 31,281,704 | 29,884,953 |
+
+The Windows 2000 boot samples use the same memory layout, burst costs
+and cache sizes. Each matches its baseline guest RAM digest, instruction
+count and disk transcript.
+
+| Windows 2000 start (M steps) | Completed | Disk words | `de98ef5` clocks | `49483c9` clocks | LRU clocks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 950 | 524,287 | 0 | 46,518,827 | 42,791,893 | 39,668,913 |
+| 1,360 | 524,267 | 28,896 | 162,111,070 | 110,161,723 | 104,201,176 |
 
 ### 128 MiB guest reference
 

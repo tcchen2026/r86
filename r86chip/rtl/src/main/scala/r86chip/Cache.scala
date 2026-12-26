@@ -15,7 +15,7 @@ class CacheIO(d: CacheShape) extends Bundle {
   val i_hit = Output(Bool())
   val i_word = Output(UInt(32.W))
   val i_error = Output(Bool())
-  // Data side. d_fill requests a line; d_take consumes a reported error.
+  // Data side. d_fill requests a line. d_take consumes a hit or error.
   val d_addr = Input(UInt(32.W))
   val d_hit = Output(Bool())
   val d_way = Output(Bool())
@@ -122,6 +122,22 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   io.d_way := dc.io.way
   io.d_word := dc.io.word
   io.d_error := ready && dErr
+
+  // A hit or fill makes the other way the next victim. The sequencer
+  // uses this bit only after both ways have been filled and the core
+  // has drained. No reset sweep or read-during-write value is needed.
+  def victim(shape: CacheShape, cache: CacheStore, hit: Bool): Bool = {
+    val bits = Module(new BlockRam(shape.setBits, 1))
+    val index = seq.io.line(shape.setBits - 1, 0)
+    bits.io.clk := clock
+    bits.io.read_addr := index
+    bits.io.write_enable := hit || cache.io.row_write
+    bits.io.write_addr := Mux(hit, shape.index(cache.io.addr), index)
+    bits.io.write_data := !Mux(hit, cache.io.way, seq.io.word_way)
+    bits.io.read_data(0)
+  }
+  seq.io.i_victim := victim(iShape, ic, io.i_check && io.i_hit)
+  seq.io.d_victim := victim(dShape, dc, io.d_take && io.d_hit)
 
   when(io.i_check && ready && !io.i_hit && !io.i_error) {
     wantI := true.B

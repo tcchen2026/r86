@@ -65,6 +65,10 @@ and adder across 32 rounds and handles the final sign separately.
 - Both caches have two ways and 32-byte lines. The data cache has byte
   enables and one dirty bit per line. The sequencer waits for pending
   stores before taking over the RAM ports. Data fills have priority.
+- Each cache keeps one replacement bit per set. An accepted hit or a
+  fill selects the opposite way for eviction. An empty way takes priority.
+  The sequencer reads the bit after draining hits and uses it only when
+  both ways are present. No reset sweep is needed for these bits.
 - A committed store probes a second copy of the instruction tags. A match
   invalidates the set. A stale mirror can cause an extra invalidation.
   Instruction refills can consume all eight words of a resident data line

@@ -1,7 +1,7 @@
 //! Host-only cache traffic estimate, never an execution or timing authority.
 //! 256 KiB I and 64 KiB D, two ways, 32-byte lines. Stores drop matching instruction
-//! sets. An instruction miss can forward from data. Replacement alternates
-//! globally. No speculation, writeback clocks, replay or pipeline model.
+//! sets. An instruction miss can forward from data. Each set keeps the most
+//! recently used line first. No speculation, writeback clocks or pipeline model.
 
 const I_SETS: usize = 4096;
 const D_SETS: usize = 1024;
@@ -12,7 +12,6 @@ pub struct Estimate {
     instruction: Cache,
     data: Cache,
     forwarded: u64,
-    turn: usize,
     pub active: bool,
     data_phase: bool,
     pc: u32,
@@ -23,7 +22,6 @@ impl Default for Estimate {
             instruction: Cache::new(I_SETS),
             data: Cache::new(D_SETS),
             forwarded: 0,
-            turn: 0,
             active: false,
             data_phase: false,
             pc: 0,
@@ -45,7 +43,7 @@ impl Cache {
             profile: None,
         }
     }
-    fn access(&mut self, addr: u32, bytes: usize, turn: &mut usize, pc: u32, local: bool) {
+    fn access(&mut self, addr: u32, bytes: usize, pc: u32, local: bool) {
         if addr & 0x8000_0000 != 0 || bytes == 0 {
             return;
         }
@@ -55,13 +53,12 @@ impl Cache {
             let mask = self.tags.len() - 1;
             let row = &mut self.tags[line as usize & mask];
             let tag = line as u32;
-            if row.contains(&tag) {
+            if row[0] == tag {
                 continue;
             }
-            let way = row.iter().position(|&n| n == EMPTY).unwrap_or(*turn);
-            row[way] = tag;
-            *turn ^= 1;
-            if local {
+            let hit = row[1] == tag;
+            *row = [tag, row[0]];
+            if hit || local {
                 continue;
             }
             let addr = line << 5;
@@ -94,7 +91,7 @@ impl Estimate {
             if local && !self.instruction.tags[line as usize & (I_SETS - 1)].contains(&line) {
                 self.forwarded += 1;
             }
-            self.instruction.access(pc, 4, &mut self.turn, pc, local);
+            self.instruction.access(pc, 4, pc, local);
         }
         self.data_phase = false;
     }
@@ -103,8 +100,7 @@ impl Estimate {
     }
     pub fn data(&mut self, addr: u32, bytes: usize) {
         if self.active && self.data_phase {
-            self.data
-                .access(addr, bytes, &mut self.turn, self.pc, false);
+            self.data.access(addr, bytes, self.pc, false);
         }
     }
     pub fn store(&mut self, addr: u32, bytes: usize) {
@@ -202,13 +198,12 @@ mod tests {
         assert_eq!(e.forwarded, 2);
         assert!(e.instruction.tags[0].contains(&0));
         let mut c = Cache::new(D_SETS);
-        let mut turn = 0;
-        c.access(0, 4, &mut turn, 0, false);
-        c.access(32768, 4, &mut turn, 0, false);
-        c.access(0, 4, &mut turn, 0, false);
-        c.access(65536, 4, &mut turn, 0, false);
+        // The line at zero was used again before the third tag arrived.
+        for addr in [0, 32768, 0, 65536, 0] {
+            c.access(addr, 4, 0, false);
+        }
         assert_eq!(c.fills[0], 3);
-        c.access(0, 4, &mut turn, 0, false);
+        c.access(32768, 4, 0, false);
         assert_eq!(c.fills[0], 4);
     }
 }

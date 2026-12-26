@@ -68,8 +68,8 @@ def publication_cases():
     """Published code must see dirty D lines and preserve later write-back."""
     from xlate_rtl import Program, i, jal, s
 
-    # These addresses alias in both I cache sizes. Warm both ways, edit two
-    # lines back-to-back, then immediately return to the same instruction.
+    # These addresses alias in the small I cache and both D caches. Warm
+    # both lines, edit them back-to-back and immediately execute them.
     p = Program()
     a, b = 0x1200, 0x9200
     p.li(21, 0)
@@ -105,6 +105,19 @@ def publication_cases():
     p.emit(s(0x27, 1, 3, 4, 0), 0x100f)
     p.emit(jal(1, target - p.pc))
     yield "publish-spanning-guest-store", p.finish()
+
+    # Dirty both ways of one D set. Reload the first line before bringing
+    # in a third tag. Check the evicted word and a later byte write on sync.
+    p = Program()
+    for reg, address in enumerate((0x4000, 0xc000, 0x14000), 3):
+        p.li(reg, address)
+    p.li(6, 0x12345678)
+    p.li(7, 0xcafe0020)
+    p.emit(s(0x23, 2, 3, 6, 0), s(0x23, 2, 4, 7, 28),
+           i(3, 2, 8, 3, 0), s(0x23, 2, 5, 8, 16),
+           s(0x23, 0, 3, 7, 1), i(3, 2, 9, 4, 28),
+           i(3, 2, 10, 5, 16), i(3, 2, 11, 3, 0))
+    yield "publish-dirty-eviction", p.finish()
 
 
 def main():
