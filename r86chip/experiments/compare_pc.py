@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 
-from system_rtl import check_result, pc_layout
+from system_rtl import check_result, frame_hash, pc_layout
 
 
 def load(image, start):
@@ -51,6 +51,9 @@ def compare(before, after, starts, same_image=False):
         for field in ("x86_steps", "x86_completed", "io_words", "guest_ram_fnv64", "panel"):
             if a[field] != b[field]:
                 raise ValueError(f"{start}: guest {field} differs")
+        if "video_box" in old and "video_box" in new:
+            if frame_hash(left, old) != frame_hash(right, new):
+                raise ValueError(f"{start}: final RGB565 frame differs")
         if timing is None:
             timing = (old["ram_latency"], old["ram_beat"])
         if any((r["ram_latency"], r["ram_beat"]) != timing for r in (old, new)):

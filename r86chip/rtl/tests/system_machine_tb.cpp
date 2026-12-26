@@ -202,7 +202,11 @@ int main(int argc, char** argv) try {
     const uint64_t steps = uint64_t(word(ram, config+0x44)) | uint64_t(word(ram, config+0x48)) << 32;
     std::cout << "{";
 #ifdef R86_VIDEO_BOX
-    if (!screen.pixels.empty()) screen.report(ram);
+    if (!screen.pixels.empty()) {
+        screen.report(ram);
+        std::cout << "\"frame_fnv64\":\"" << std::hex << std::setw(16) << std::setfill('0')
+                  << hash_bytes(screen.pixels.data(), screen.pixels.size()) << std::dec << "\",";
+    }
 #endif
     std::cout << "\"engine\":\"verilator-system\",\"ram_latency\":" << latency
               << ",\"ram_beat\":" << beat << ",\"native_bytes\":" << size << ",\"cycles\":" << run_cycles

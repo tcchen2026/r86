@@ -504,6 +504,7 @@ same windows. The final digit or the first mouse movement of the drag
 is queued at the start. Ranges give first and last changed stores in
 clocks from reset release, including cold resume. The 24+1 column
 uses the new image with a 24-clock request and one clock per beat.
+All three 48+8 pairs match on the entire 640×340 RGB565 frame after sync.
 
 | Event | Start (M steps) | X Y W H | Baseline 48+8 | New 48+8 | Last at 24+1 | Net changed pixels | Stale pixels before sync |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |

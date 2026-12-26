@@ -11,6 +11,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -75,6 +76,13 @@ def check_result(image, iss, result):
             raise ValueError(f"{image}: {field} differs, RTL {result[field]}, ISS {iss[field]}")
 
 
+def frame_hash(image, result):
+    value = result.get("frame_fnv64")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value):
+        raise ValueError(f"{image}: missing or invalid RGB565 hash, rebuild and rerun with --video-box")
+    return value
+
+
 def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, beat=1, video_box=None):
     iss = json.loads((image / "iss-run.json").read_text())
     command = [executable, image, str(cycles), str(latency), str(beat)]
@@ -92,6 +100,7 @@ def verify(executable, image, cycles=100_000_000_000, latency=24, seconds=None, 
         box = result.get("video_box", {})
         if [box.get(k) for k in ("x", "y", "width", "height")] != list(video_box):
             raise ValueError(f"{image}: missing or incorrect video rectangle")
+        frame_hash(image, result)
     (image / "rtl-run.json").write_text(json.dumps(result, indent=2) + "\n")
     completed = iss["x86_completed"]
     cost = f"{result['cycles'] / completed:.2f} clocks/x86" if completed else "no completed x86 instructions"
