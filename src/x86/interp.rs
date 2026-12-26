@@ -1254,10 +1254,10 @@ impl Interpreter {
                         }
                     }
                     0x70..=0x7f => {
-                        let rel = step_try!(fetch_u8(cpu, bus)) as i8;
-                        if near_jcc_taken(cpu, opcode) {
+                        let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
+                        if cc_taken(cpu, opcode) {
                             cold_boundary = true;
-                            cpu.eip = step_try!(near_rel8_target(cpu, rel, operand16, start_eip));
+                            cpu.eip = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
                             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                             {
                                 dynamic_control = true;
@@ -2141,7 +2141,7 @@ impl Interpreter {
                         write_reg8(cpu, 4, ah as u8);
                     }
                     0xa0 => {
-                        let offset = step_try!(fetch_moffs(cpu, bus, address16));
+                        let offset = step_try!(fetch_immediate(cpu, bus, address16));
                         let addr = mem_addr_with_override(cpu, offset);
                         let linear = step_try!(mem_linear_checked(cpu, addr, 1, false, start_eip));
                         let value =
@@ -2149,7 +2149,7 @@ impl Interpreter {
                         write_reg8(cpu, 0, value);
                     }
                     0xa1 => {
-                        let offset = step_try!(fetch_moffs(cpu, bus, address16));
+                        let offset = step_try!(fetch_immediate(cpu, bus, address16));
                         let addr = mem_addr_with_override(cpu, offset);
                         if operand16 {
                             let linear =
@@ -2165,13 +2165,13 @@ impl Interpreter {
                         }
                     }
                     0xa2 => {
-                        let offset = step_try!(fetch_moffs(cpu, bus, address16));
+                        let offset = step_try!(fetch_immediate(cpu, bus, address16));
                         let addr = mem_addr_with_override(cpu, offset);
                         let linear = step_try!(mem_linear_checked(cpu, addr, 1, true, start_eip));
                         step_try!(mmu::write_linear_u8(cpu, bus, linear, read_reg8(cpu, 0)));
                     }
                     0xa3 => {
-                        let offset = step_try!(fetch_moffs(cpu, bus, address16));
+                        let offset = step_try!(fetch_immediate(cpu, bus, address16));
                         let addr = mem_addr_with_override(cpu, offset);
                         if operand16 {
                             let linear =
@@ -2574,31 +2574,20 @@ impl Interpreter {
                             break 'instruction;
                         };
                     }
-                    0xe8 => {
-                        if operand16 {
-                            let rel = step_try!(fetch_u16(cpu, bus)) as i16;
-                            let return_ip = cpu.eip as u16;
-                            let target = step_try!(near_rel16_target(cpu, rel, start_eip));
-                            step_try!(push_u16(cpu, bus, return_ip, start_eip));
-                            cpu.eip = target;
-                        } else {
-                            let rel = step_try!(fetch_u32(cpu, bus)) as i32;
-                            let target = step_try!(near_rel32_target(cpu, rel, start_eip));
-                            step_try!(push_u32(cpu, bus, cpu.eip, start_eip));
-                            cpu.eip = target;
+                    0xe8 | 0xe9 => {
+                        let rel = step_try!(fetch_immediate(cpu, bus, operand16));
+                        let target = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
+                        if opcode == 0xe8 {
+                            if operand16 {
+                                step_try!(push_u16(cpu, bus, cpu.eip as u16, start_eip));
+                            } else {
+                                step_try!(push_u32(cpu, bus, cpu.eip, start_eip));
+                            }
                         }
-                    }
-                    0xe9 => {
-                        if operand16 {
-                            let rel = step_try!(fetch_u16(cpu, bus)) as i16;
-                            cpu.eip = step_try!(near_rel16_target(cpu, rel, start_eip));
-                        } else {
-                            let rel = step_try!(fetch_u32(cpu, bus)) as i32;
-                            cpu.eip = step_try!(near_rel32_target(cpu, rel, start_eip));
-                        }
+                        cpu.eip = target;
                     }
                     0xe0..=0xe2 => {
-                        let rel = step_try!(fetch_u8(cpu, bus)) as i8;
+                        let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                         let count = if address16 {
                             read_reg16(cpu, Reg32::Ecx as u8).wrapping_sub(1) as u32
                         } else {
@@ -2611,7 +2600,7 @@ impl Interpreter {
                             _ => count != 0,
                         };
                         if take {
-                            cpu.eip = step_try!(near_rel8_target(cpu, rel, operand16, start_eip));
+                            cpu.eip = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
                             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                             {
                                 dynamic_control = true;
@@ -2625,14 +2614,14 @@ impl Interpreter {
                         }
                     }
                     0xe3 => {
-                        let rel = step_try!(fetch_u8(cpu, bus)) as i8;
+                        let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                         let count = if address16 {
                             read_reg16(cpu, Reg32::Ecx as u8) as u32
                         } else {
                             cpu.reg(Reg32::Ecx)
                         };
                         if count == 0 {
-                            cpu.eip = step_try!(near_rel8_target(cpu, rel, operand16, start_eip));
+                            cpu.eip = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
                             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                             {
                                 dynamic_control = true;
@@ -2650,8 +2639,8 @@ impl Interpreter {
                         stop!(BatchStepStop::Attention);
                     }
                     0xeb => {
-                        let rel = step_try!(fetch_u8(cpu, bus)) as i8;
-                        cpu.eip = step_try!(near_rel8_target(cpu, rel, operand16, start_eip));
+                        let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
+                        cpu.eip = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
                     }
                     0xe4..=0xe7 | 0xec..=0xef => {
                         step_try!(execute_scalar_io(
@@ -2878,25 +2867,14 @@ impl Interpreter {
                             }));
                         }
                         if (0x80..=0x8f).contains(&opcode2) {
-                            if operand16 {
-                                let rel = step_try!(fetch_u16(cpu, bus)) as i16;
-                                if near_jcc_taken(cpu, opcode2) {
-                                    cold_boundary = true;
-                                    cpu.eip = step_try!(near_rel16_target(cpu, rel, start_eip));
-                                    #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
-                                    {
-                                        dynamic_control = true;
-                                    }
-                                }
-                            } else {
-                                let rel = step_try!(fetch_u32(cpu, bus)) as i32;
-                                if near_jcc_taken(cpu, opcode2) {
-                                    cold_boundary = true;
-                                    cpu.eip = step_try!(near_rel32_target(cpu, rel, start_eip));
-                                    #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
-                                    {
-                                        dynamic_control = true;
-                                    }
+                            let rel = step_try!(fetch_immediate(cpu, bus, operand16));
+                            if cc_taken(cpu, opcode2) {
+                                cold_boundary = true;
+                                cpu.eip =
+                                    step_try!(near_rel_target(cpu, rel, operand16, start_eip));
+                                #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
+                                {
+                                    dynamic_control = true;
                                 }
                             }
                         } else if opcode2 == 0xb6 {
@@ -3363,7 +3341,7 @@ fn execute_0f<B: Bus>(
             let modrm = fetch_u8(cpu, bus)?;
             let src = decode_rm32(cpu, bus, modrm, address16)?;
             let dst = Reg32::from_u3((modrm >> 3) & 7);
-            cmovcc_gv_ev(cpu, bus, dst, src, opcode2 & 0x0f, operand16)?;
+            cmovcc_gv_ev(cpu, bus, dst, src, opcode2, operand16)?;
         }
         0xa0 => push_segment(
             cpu,
@@ -3389,7 +3367,7 @@ fn execute_0f<B: Bus>(
         0x90..=0x9f => {
             let modrm = fetch_u8(cpu, bus)?;
             let dst = decode_rm8(cpu, bus, modrm, address16)?;
-            let value = if cc_taken(cpu, opcode2 & 0x0f) { 1 } else { 0 };
+            let value = u8::from(cc_taken(cpu, opcode2));
             write_rm8(cpu, bus, dst, value)?;
         }
         0xb2 | 0xb4 | 0xb5 => {
@@ -4816,19 +4794,17 @@ fn cmovcc_gv_ev<B: Bus>(
     bus: &mut B,
     dst: Reg32,
     src: Rm32,
-    cc: u8,
+    opcode: u8,
     operand16: bool,
 ) -> Result<(), StepError> {
-    if operand16 {
-        let value = read_rm16(cpu, bus, src)?;
-        if cc_taken(cpu, cc) {
-            write_reg16(cpu, dst as u8, value);
-        }
+    // CMOV reads the source even when the condition is false.
+    let value = if operand16 {
+        u32::from(read_rm16(cpu, bus, src)?)
     } else {
-        let value = read_rm32(cpu, bus, src)?;
-        if cc_taken(cpu, cc) {
-            cpu.set_reg(dst, value);
-        }
+        read_rm32(cpu, bus, src)?
+    };
+    if cc_taken(cpu, opcode) {
+        write_gv(cpu, dst, value, operand16);
     }
     Ok(())
 }
@@ -6808,38 +6784,19 @@ fn string_repeat_chunk_exhausted(cpu: &mut Cpu, eip: u32, units: u32) -> bool {
     }
 }
 
+// Jcc, CMOVcc and SETcc share the low nibble. Bit 0 inverts the test.
 #[inline(always)]
-fn near_jcc_taken(cpu: &Cpu, opcode: u8) -> bool {
-    cc_taken(cpu, opcode & 0x0f)
-}
-
-#[inline(always)]
-fn cc_taken(cpu: &Cpu, cc: u8) -> bool {
-    match cc {
-        0x0 => cpu.flag(EFLAGS_OF),
-        0x1 => !cpu.flag(EFLAGS_OF),
-        0x2 => cpu.flag(EFLAGS_CF),
-        0x3 => !cpu.flag(EFLAGS_CF),
-        0x4 => cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-        0x5 => !cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-        0x6 => cpu.flag(EFLAGS_CF) || cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-        0x7 => !cpu.flag(EFLAGS_CF) && !cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-        0x8 => cpu.flag(crate::x86::cpu::EFLAGS_SF),
-        0x9 => !cpu.flag(crate::x86::cpu::EFLAGS_SF),
-        0xa => cpu.flag(crate::x86::cpu::EFLAGS_PF),
-        0xb => !cpu.flag(crate::x86::cpu::EFLAGS_PF),
-        0xc => cpu.flag(crate::x86::cpu::EFLAGS_SF) != cpu.flag(EFLAGS_OF),
-        0xd => cpu.flag(crate::x86::cpu::EFLAGS_SF) == cpu.flag(EFLAGS_OF),
-        0xe => {
-            cpu.flag(crate::x86::cpu::EFLAGS_ZF)
-                || cpu.flag(crate::x86::cpu::EFLAGS_SF) != cpu.flag(EFLAGS_OF)
-        }
-        0xf => {
-            !cpu.flag(crate::x86::cpu::EFLAGS_ZF)
-                && cpu.flag(crate::x86::cpu::EFLAGS_SF) == cpu.flag(EFLAGS_OF)
-        }
-        _ => false,
-    }
+fn cc_taken(cpu: &Cpu, opcode: u8) -> bool {
+    use crate::x86::cpu::{EFLAGS_PF, EFLAGS_SF, EFLAGS_ZF};
+    let test = match opcode & 0x0e {
+        0x00 => cpu.flag(EFLAGS_OF),
+        0x02 | 0x06 => (opcode & 4 != 0 && cpu.flag(EFLAGS_ZF)) || cpu.flag(EFLAGS_CF),
+        0x04 => cpu.flag(EFLAGS_ZF),
+        0x08 => cpu.flag(EFLAGS_SF),
+        0x0a => cpu.flag(EFLAGS_PF),
+        _ => (opcode & 2 != 0 && cpu.flag(EFLAGS_ZF)) || cpu.flag(EFLAGS_SF) != cpu.flag(EFLAGS_OF),
+    };
+    test ^ (opcode & 1 != 0)
 }
 
 /// A qualified fetch only: None leaves EIP untouched. Address decoding uses
@@ -7085,23 +7042,19 @@ fn validate_near_target(cpu: &Cpu, target: u32, eip: u32) -> Result<u32, StepErr
     Ok(target)
 }
 
-fn near_rel8_target(cpu: &Cpu, rel: i8, operand16: bool, eip: u32) -> Result<u32, StepError> {
-    let target = if operand16 {
-        (cpu.eip as u16).wrapping_add(rel as i16 as u16) as u32
+#[inline]
+fn fetch_immediate<B: Bus>(cpu: &mut Cpu, bus: &mut B, width16: bool) -> Result<u32, StepError> {
+    if width16 {
+        Ok(u32::from(fetch_u16(cpu, bus)?))
     } else {
-        cpu.eip.wrapping_add(rel as i32 as u32)
-    };
-    validate_near_target(cpu, target, eip)
+        fetch_u32(cpu, bus)
+    }
 }
 
-fn near_rel16_target(cpu: &Cpu, rel: i16, eip: u32) -> Result<u32, StepError> {
-    let target = (cpu.eip as u16).wrapping_add(rel as u16) as u32;
-    validate_near_target(cpu, target, eip)
-}
-
-fn near_rel32_target(cpu: &Cpu, rel: i32, eip: u32) -> Result<u32, StepError> {
-    let target = cpu.eip.wrapping_add(rel as u32);
-    validate_near_target(cpu, target, eip)
+fn near_rel_target(cpu: &Cpu, rel: u32, operand16: bool, eip: u32) -> Result<u32, StepError> {
+    // The low 16 bits of the sum are independent of sign extension.
+    let target = cpu.eip.wrapping_add(rel);
+    validate_near_target(cpu, if operand16 { target & 0xffff } else { target }, eip)
 }
 
 fn source_string_mem(cpu: &Cpu, offset: u32) -> MemAddr {
@@ -13483,14 +13436,6 @@ fn write_reg8(cpu: &mut Cpu, reg: u8, value: u8) {
     };
 }
 
-fn fetch_moffs<B: Bus>(cpu: &mut Cpu, bus: &mut B, address16: bool) -> Result<u32, StepError> {
-    if address16 {
-        Ok(fetch_u16(cpu, bus)? as u32)
-    } else {
-        fetch_u32(cpu, bus)
-    }
-}
-
 #[inline(always)]
 fn decode_rm8<B: Bus>(
     cpu: &mut Cpu,
@@ -14670,6 +14615,40 @@ mod tests {
         );
         assert_eq!(cpu.eip, 6);
         assert_ne!(cpu.eflags & crate::x86::cpu::EFLAGS_ZF, 0);
+    }
+
+    #[test]
+    fn setcc_reads_one_pending_comparison_for_all_condition_pairs() {
+        let mut ram = Ram::new();
+        ram.data[..2].copy_from_slice(&[0x39, 0xd8]); // cmp eax, ebx
+        for cc in 0..16 {
+            let at = 2 + 7 * cc;
+            ram.data[at..at + 3].copy_from_slice(&[0x0f, 0x90 + cc as u8, 5]);
+            ram.write_u32(at + 3, 0x100 + cc as u32);
+        }
+        for (a, b) in [(0u32, 0), (1, 2), (u32::MAX, 0), (1 << 31, 1), (0, 1 << 31)] {
+            let mut cpu = flat_cpu();
+            cpu.set_reg(Reg32::Eax, a);
+            cpu.set_reg(Reg32::Ebx, b);
+            ram.data[0x100..0x110].fill(0xff);
+            assert_eq!(Interpreter::run_batch(&mut cpu, &mut ram, 0, 17).ran, 17);
+            let (x, y) = (a as i32, b as i32);
+            let (diff, overflow) = x.overflowing_sub(y);
+            let even = [
+                overflow,
+                a < b,
+                a == b,
+                a <= b,
+                diff < 0,
+                (diff as u8).count_ones() % 2 == 0,
+                x < y,
+                x <= y,
+            ];
+            for (i, test) in even.into_iter().enumerate() {
+                let at = 0x100 + 2 * i;
+                assert_eq!(&ram.data[at..at + 2], &[u8::from(test), u8::from(!test)]);
+            }
+        }
     }
 
     #[test]

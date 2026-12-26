@@ -305,10 +305,13 @@ impl LazyFlags {
         }
     }
 
-    #[inline(always)]
+    // Full flag images are needed at explicit observations and batch
+    // boundaries. Keep this calculation shared across those call sites.
     #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
-    fn status_bits(self, previous: u32) -> u32 {
-        flag_bit(EFLAGS_CF, self.flag(previous, EFLAGS_CF))
+    fn materialized(self, previous: u32) -> u32 {
+        (previous & !EFLAGS_STATUS_MASK)
+            | 2
+            | flag_bit(EFLAGS_CF, self.flag(previous, EFLAGS_CF))
             | flag_bit(EFLAGS_PF, self.flag(previous, EFLAGS_PF))
             | flag_bit(EFLAGS_AF, self.flag(previous, EFLAGS_AF))
             | flag_bit(EFLAGS_ZF, self.flag(previous, EFLAGS_ZF))
@@ -2199,9 +2202,7 @@ impl Cpu {
         }
         #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
         if self.lazy_flags.pending() {
-            (self.eflags & !EFLAGS_STATUS_MASK)
-                | self.lazy_flags.status_bits(self.eflags)
-                | 0x0000_0002
+            self.lazy_flags.materialized(self.eflags)
         } else {
             self.eflags | 0x0000_0002
         }
@@ -2211,9 +2212,7 @@ impl Cpu {
     pub fn materialize_flags(&mut self) {
         #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
         if self.lazy_flags.pending() {
-            self.eflags = (self.eflags & !EFLAGS_STATUS_MASK)
-                | self.lazy_flags.status_bits(self.eflags)
-                | 0x0000_0002;
+            self.eflags = self.lazy_flags.materialized(self.eflags);
             self.lazy_flags = LazyFlags::NONE;
         }
     }
