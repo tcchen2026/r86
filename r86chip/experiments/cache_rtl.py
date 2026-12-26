@@ -106,19 +106,21 @@ def publication_cases():
     yield "publish-spanning-guest-store", p.finish()
 
     # Run past the prediction table reset sweep even on the small caches.
-    # Two jumps share an index. Replace a learned jump with a fall-through
-    # instruction, then an indirect jump whose destination changes.
+    # Three jumps compete for two ways. Replace a learned jump with a
+    # fall-through instruction, then an indirect jump with changing targets.
     p = Program()
     p.li(11, 2100)
     p.emit(i(0x13, 0, 11, 11, -1), branch(1, 11, 0, -4))
     p.li(17, 0)
-    a, b = 0x3ffc, 0x7ffc
+    a, b, c = 0x3ffc, 0x7ffc, 0xbffc
     ret = i(0x67, 0, 0, 1, 0)
     p.at(a, jal(0, 0x2200 - a), i(0x13, 0, 17, 17, 8), ret)
     p.at(b, jal(0, 0x2300 - b))
+    p.at(c, jal(0, 0x2250 - c))
     p.at(0x2200, i(0x13, 0, 17, 17, 1), ret)
+    p.at(0x2250, i(0x13, 0, 17, 17, 3), ret)
     p.at(0x2300, i(0x13, 0, 17, 17, 2), ret)
-    for target in (a, a, b, a):
+    for target in (a, a, b, c, b, a):
         p.emit(jal(1, target - p.pc))
     p.li(3, a)
     p.li(4, i(0x13, 0, 17, 17, 4))

@@ -13,6 +13,8 @@ class FrontWord extends Bundle {
   // The target table had a row for this PC, with this counter.
   val hit = Bool()
   val counter = UInt(2.W)
+  // Train the matching way, or the chosen victim on a miss.
+  val way = Bool()
 }
 
 class FrontIO extends Bundle {
@@ -34,6 +36,7 @@ class FrontIO extends Bundle {
   val train = Input(Bool())
   val train_pc = Input(UInt(32.W))
   val train_live = Input(Bool())
+  val train_way = Input(Bool())
   val train_row = Input(UInt(33.W))
   val native_ra = Input(UInt(30.W))
   // Top of the guest return stack, for XJT.R.
@@ -49,7 +52,7 @@ class FrontIO extends Bundle {
 // missed address until the cache holds it. Words queue in a four-entry
 // buffer whose head is the decode stage.
 //
-// Read 4096 rows of valid, tag18, return, target30, counter2 in block RAM alongside
+// Read two ways of valid, tag18, return, target30, counter2 in block RAM alongside
 // instruction fetch. A match with the high counter bit set sends the next
 // fetch to its target at no cost. Rows for JAL are
 // written when decode first sees one (two clocks, as is XJT.R predicted by
@@ -68,7 +71,9 @@ class Front extends Module {
   val count = RegInit(0.U(3.W))
   private val indexBits = 12
   private val tagLow = indexBits + 2
-  val table = new EpochTable(clock, indexBits, 32 - tagLow + io.train_row.getWidth, epochBits = 1)
+  val ways = Seq.fill(2)(new EpochTable(clock, indexBits, 32 - tagLow + io.train_row.getWidth, epochBits = 1))
+  val lastWay = Module(new BlockRam(indexBits, 1))
+  lastWay.io.clk := clock
 
   // Decode-time prediction on the head word.
   slots.io.clk := clock
@@ -90,11 +95,17 @@ class Front extends Module {
 
   // F1: the word for `pc`, and the table's row for it.
   val good = f1Valid && !io.flush && !rewind && !predict
-  val row = table.payload
   // Ignore reads that coincide with training or the last reset write.
   // A block RAM has no portable same-address collision value.
-  val collision = RegNext(table.sweeping || (table.write && table.readIndex === table.writeIndex), true.B)
-  val rowHit = !collision && table.live && !table.sweeping && (row >> io.train_row.getWidth) === pc(31, tagLow)
+  val sweeping = ways.head.sweeping
+  val collision = RegNext(sweeping || (lastWay.io.write_enable &&
+    lastWay.io.read_addr === lastWay.io.write_addr), true.B)
+  val hits = ways.map(t => t.live && (t.payload >> io.train_row.getWidth) === pc(31, tagLow))
+  val row = Mux(hits.head, ways.head.payload, ways.last.payload)
+  val rowHit = !collision && !sweeping && (hits.head || hits.last)
+  // Use an empty way first. If both are live, at least one write to
+  // this set has initialized lastWay since reset.
+  val victim = ways.head.live && (!ways.last.live || !lastWay.io.read_data(0))
   val rowTarget = Mux(row(32), io.native_ra, row(31, 2))
   val known = good && rowHit && row(1)
   val arrive = good && (io.i_hit || io.i_error)
@@ -107,7 +118,8 @@ class Front extends Module {
   val address = Mux(io.flush, io.flush_target, Mux(predict, predictTarget,
     Mux(rewind, rewindPC, Mux(known, Cat(rowTarget, 0.U(2.W)), npc))))
   io.i_addr := address
-  table.readIndex := address(tagLow - 1, 2)
+  lastWay.io.read_addr := address(tagLow - 1, 2)
+  for (t <- ways) t.readIndex := lastWay.io.read_addr
   f1Valid := launch
   when(launch) {
     pc := address
@@ -133,6 +145,7 @@ class Front extends Module {
   incoming.target := rowTarget
   incoming.hit := rowHit
   incoming.counter := row(1, 0)
+  incoming.way := !collision && !sweeping && !hits.head && (hits.last || victim)
   slots.io.write_enable := arrive
   slots.io.write_addr := last
   slots.io.write_data := incoming.asUInt
@@ -161,9 +174,16 @@ class Front extends Module {
   // The back end's training has the write port first; a JAL seen at decode
   // is learned when the port is free.
   val learn = predict && !ret
-  table.write := (io.train || learn) && !table.sweeping
-  table.writeLive := !io.train || io.train_live
-  table.writeIndex := Mux(io.train, io.train_pc(tagLow - 1, 2), head.pc(tagLow - 1, 2))
-  table.writePayload := Mux(io.train, Cat(io.train_pc(31, tagLow), io.train_row),
+  val way = Mux(io.train, io.train_way, head.way)
+  lastWay.io.write_enable := (io.train || learn) && !sweeping
+  lastWay.io.write_addr := Mux(io.train, io.train_pc(tagLow - 1, 2), head.pc(tagLow - 1, 2))
+  lastWay.io.write_data := way
+  val payload = Mux(io.train, Cat(io.train_pc(31, tagLow), io.train_row),
     Cat(head.pc(31, tagLow), false.B, direct(31, 2), 3.U(2.W)))
+  for ((t, i) <- ways.zipWithIndex) {
+    t.write := lastWay.io.write_enable && way === i.U
+    t.writeLive := !io.train || io.train_live
+    t.writeIndex := lastWay.io.write_addr
+    t.writePayload := payload
+  }
 }

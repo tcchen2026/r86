@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,665 LUT1–4, 1,273 ALU, 2,826 FF, 304 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,802 LUT1–4, 1,290 ALU, 2,843 FF, 317 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -34,6 +34,8 @@ core, caches, prediction, all guest tables and the native ports.
 | 256 KiB D and firmware return prediction | 87 | 9,934 | 3,182 | 304 | 86.94 |
 | Four-round multiply | 86 | 10,564 | 3,182 | 304 | 79.94 |
 | Four-round multiply | 87 | 10,575 | 3,182 | 304 | 74.52 |
+| Two prediction ways | 86 | 10,701 | 3,199 | 317 | 71.21 |
+| Two prediction ways | 87 | 10,697 | 3,199 | 317 | 78.80 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -218,6 +220,18 @@ these operations scale the device clock on I/O.
 | Windows 98 | 1,140 | 36,412,902 | 36,278,194 | −0.37% |
 | Windows 2000 | 3,800 | 55,533,390 | 52,891,730 | −4.76% |
 | Windows 2000 | 6,260 | 53,797,461 | 53,322,637 | −0.88% |
+
+### Branch target associativity
+
+Use 4,096 sets, four-round multiply and the same 48+8 RAM model. The
+Windows 98 images at 550M, 960M, 1,140M and 1,180M use `c831b02` firmware.
+Reuse the two Windows 2000 images above. Each image executes fewer clocks
+with a second prediction way. The registered system uses 13 more BSRAMs.
+
+| Workload | Direct, clocks | Two ways, clocks | Change | Direct, bursts | Two ways, bursts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 187,817,175 | 185,393,360 | −1.29% | 314,143 | 306,500 |
+| Windows 2000 | 106,214,367 | 103,540,836 | −2.52% | 345,361 | 330,836 |
 
 ### 128 MiB guest reference
 

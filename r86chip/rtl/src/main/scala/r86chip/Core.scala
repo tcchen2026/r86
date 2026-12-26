@@ -124,6 +124,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val aPred = Reg(Bool())
   val aPredT = Reg(UInt(30.W))
   val aHit = Reg(Bool())
+  val aPredWay = Reg(Bool())
   val aCounter = Reg(UInt(2.W))
   val mValid = RegInit(false.B)
   val mPC = Reg(UInt(32.W))
@@ -133,6 +134,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val mPred = Reg(Bool())
   val mPredT = Reg(UInt(30.W))
   val mHit = Reg(Bool())
+  val mPredWay = Reg(Bool())
   val mCounter = Reg(UInt(2.W))
   val mFixed = Reg(Bool())
   val mA = Reg(UInt(32.W))
@@ -152,6 +154,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val xError = Reg(Bool())
   val xPred = Reg(Bool())
   val xHit = Reg(Bool())
+  val xPredWay = Reg(Bool())
   val xCounter = Reg(UInt(2.W))
   val xFixed = Reg(Bool())
   val xA = Reg(UInt(32.W))
@@ -379,6 +382,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     aPred := front.io.head.predicted
     aPredT := front.io.head.target
     aHit := front.io.head.hit
+    aPredWay := front.io.head.way
     aCounter := front.io.head.counter
     aRA := headRA
     aRB := headRB
@@ -416,6 +420,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     mPred := Mux(aWrong, aJump, aPred)
     mPredT := Mux(aWrong, aNext(31, 2), aPredT)
     mHit := aHit
+    mPredWay := aPredWay
     mCounter := aCounter
     mFixed := aWrong
     mA := Mux(arrivingA, xOut, opA)
@@ -614,6 +619,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     xError := mError
     xPred := mPred
     xHit := mHit
+    xPredWay := mPredWay
     xCounter := mCounter
     xFixed := mFixed
     // The bypass is the last mux on the path back from the full ALU.
@@ -1054,6 +1060,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   front.io.train := RegNext(effect && (trainBranch || trainJalr || trainJal || stray), false.B)
   front.io.train_pc := RegNext(xPC)
   front.io.train_live := RegNext(!stray)
+  front.io.train_way := RegNext(xPredWay)
   // A firmware RET often has many callers. The last committed bank-0 ra
   // can be stale after a recent restore. X still checks the actual JALR.
   val nativeRet = !xBank && xWord === "h00008067".U

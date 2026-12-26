@@ -9,7 +9,7 @@ guide](../rtl/README.md) specifies the measured configuration.
 
 | Stage | Work |
 | --- | --- |
-| F | Read the instruction cache and a 4,096-row branch target table together. Rewind on a cache miss. |
+| F | Read the instruction cache and both ways of the 4,096-set branch target table together. Rewind on a cache miss. |
 | D | Issue the oldest of four words from a distributed RAM queue. Read both banked operands and the selected segment. |
 | A | Forward operands, perform simple arithmetic, calculate the guest offset and linear address, read the small translation table and address the data cache. |
 | M | Select the cache way, check the full segment span, page and rights, and read the backing translation and jump tables. |
@@ -18,8 +18,10 @@ guide](../rtl/README.md) specifies the measured configuration.
 
 [Front.scala](../rtl/src/main/scala/r86chip/Front.scala) holds a decode-time
 JAL or guest return prediction once across stalls. Bits 13:2 of the native PC
-index a 52-bit row with a valid bit, an 18-bit tag, a return bit, a
-30-bit word target and a two-bit direction counter. A bank-0
+index two 52-bit rows. Each holds a valid bit, an 18-bit tag, a return
+bit, a 30-bit word target and a two-bit direction counter. Train the
+matching way. On a miss prefer an empty way, then the way opposite
+the last write to this set. A bank-0
 `jalr x0,0(x1)` sets the return bit. Such a row predicts from the last
 bank-0 x1 write, which can lag a nearby restore. Jumps train the counter
 to three. A matching row predicts taken when the high counter bit is set.
