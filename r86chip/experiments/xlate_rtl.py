@@ -352,13 +352,52 @@ def cases():
             p.li(2, p.pc + 5 * 4)
             p.emit(r(0x6b, 1, 0, rs1=1, rs2=2))
         p.emit(r(0x6b, 0, 0, rs1=1), i(0x13, 0, 8, 8, 1), i(0x13, 0, 10, 10, 1))
-    e0, e1, e2, e3 = 0x401000, 0x401004, 0x401400, 3
+    e0, e1, e2, e3 = 0x401000, 0x401004, 0x401800, 3
     # A probe without a fill must miss: a hit would jump back to an older site.
     probe(e0, True); probe(e2, False); probe(e2, True); probe(e0, False)
     probe(e1, True); p.li(1, e1); p.emit(r(0x6b, 2, 0, rs1=1)); probe(e1, False)
     probe(e1, True); probe(e3, True); p.emit(r(0x6b, 3, 0))
     probe(e1, False); probe(e3, False); probe(e3, True)
     out.append(("jump-table", p.finish()))
+
+    # Each probe shifts a miss bit into x8. The target returns to x7.
+    p = Program(14)
+    p.at(BANK1, i(0x67, 0, 0, 7, 0))
+    p.li(8, 0)
+    p.fill(0x8000)
+    p.li(12, 0x8004); p.li(5, 0x8010)
+    p.emit(s(0x77, 7, 12, 5, (BANK1 - p.pc) // 4))
+    p.li(2, BANK1); p.li(3, 1)
+    p.li(1, e0); p.emit(r(0x6b, 1, 0, rs1=1, rs2=2))
+    p.li(1, e0 + 1024); p.emit(r(0x6b, 1, 0, rs1=1, rs2=2))
+
+    def test_jump(eip, pop=False):
+        p.li(1, eip)
+        p.emit(i(0x13, 1, 8, 8, 1))
+        p.li(7, p.pc + 16)
+        p.emit(i(0x6b, 0, 0, 1, int(pop)), i(0x13, 0, 8, 8, 1))
+
+    def set_cpl(cpl):
+        p.li(1, 1 | cpl << 4)
+        p.emit(r(0x2b, 5, 0, rs1=1, rs2=3))
+
+    test_jump(e0)
+    set_cpl(3)
+    test_jump(0x8010, True)  # A context change emptied the return stack.
+    test_jump(e0)
+    p.li(1, e0 + 1024); p.emit(r(0x6b, 2, 0, rs1=1))
+    set_cpl(0)
+    test_jump(e0)
+    test_jump(e0 + 1024)
+    set_cpl(3)
+    p.li(1, e2); p.emit(r(0x6b, 1, 0, rs1=1, rs2=2))
+    set_cpl(0)
+    test_jump(e0)
+    set_cpl(3)
+    test_jump(e2)
+    p.emit(*([r(0x6b, 3, 0)] * 255))
+    test_jump(e2)
+    out.append(("jump-cpl", p.finish()))
 
     # Return stack: ten XPUSHRET keep the newest eight; returns pop them in
     # order (x22 records the landings), then fall back to the table (E1) and

@@ -88,8 +88,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   val guestITlbValid = RegInit(0.U(4.W))
   val guestBasePage = RegInit(0.U(20.W))
   val guestLimitPage = RegInit(0.U(20.W))
-  // Jump table: guest EIP (tag22) to native word (target30).
-  val jt = new EpochTable(clock, 10, 52)
+  // Jump table: (CPL2, guest EIP tag21) to native word (target30).
+  val jt = new EpochTable(clock, 11, 53)
   // Guest return stack: (return EIP32, native30) rows.
   val ras = Module(new BlockRam(3, 62))
   val rasTop = RegInit(0.U(3.W))
@@ -408,7 +408,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
   io.d_addr := Mux(access.io.steer, access.io.d_addr,
     Cat(Mux(hold, mAddr(31, 2), address(31, 2)), 0.U(2.W)))
   l2.readIndex := Mux(hold, mLinear(21, 12), linear(21, 12))
-  jt.readIndex := Mux(hold, mA(9, 0), opA(9, 0))
+  jt.readIndex := Mux(hold, mA(10, 0), opA(10, 0))
 
   // First-level row and fetch-row answer, compared in M.
   val mL1Tag = Reg(UInt(18.W))
@@ -684,7 +684,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
     xSlow := slow
     xSplit := mSplit
     xTlbHit := mTlbHit
-    xJtHit := jt.live && jt.payload(51, 30) === mA(31, 10)
+    xJtHit := jt.live && jt.payload(52, 30) === Cat(guestCpl, mA(31, 11))
     xTarget := mTarget
     xTargetOk := mPredT === mTarget(31, 2)
     xRasMatch := mRasMatch
@@ -983,7 +983,7 @@ class Core(banks: Int, d: CacheShape) extends Module {
         is(6.U) {
           writeRD := true.B
           other := Mux(f7 === 1.U, MuxLookup(rs1, 0.U)(Seq(
-            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320004".U)), a)
+            0.U -> exitReason, 1.U -> guestReturn, 2.U -> "h42320005".U)), a)
         }
         is(7.U) { writeRD := true.B; writeBank := true.B; other := a }
       }
@@ -1110,8 +1110,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
   l1.io.write_data := Cat(l1Epoch, guestCpl, a(31, 16), b(31, 12), b(1, 0))
   l2.writeIndex := a(21, 12)
   l2.writePayload := Cat(guestCpl, a(31, 22), b(31, 12), b(1, 0))
-  jt.writeIndex := a(9, 0)
-  jt.writePayload := Cat(a(31, 10), b(31, 2))
+  jt.writeIndex := a(10, 0)
+  jt.writePayload := Cat(guestCpl, a(31, 11), b(31, 2))
   ras.io.write_enable := false.B
   ras.io.write_addr := rasTop + 1.U
   ras.io.write_data := Cat(b, xPC(31, 2) + X.immS(29, 0))
@@ -1169,8 +1169,6 @@ class Core(banks: Int, d: CacheShape) extends Module {
       rasTop := rasTop - 1.U
       rasCount := rasCount - 1.U
     }
-    // A dead translation must not be reachable through the return stack.
-    when(jtFlush || jtInvalidate) { rasCount := 0.U }
     when(tlbFill) {
       // The native aperture is checked when a mapping is published, so no
       // range check sits in the hit path.
@@ -1198,6 +1196,8 @@ class Core(banks: Int, d: CacheShape) extends Module {
     }
     val newSpace = !guestContextValid || guestIdentity =/= b || guestControl(3, 0) =/= a(3, 0)
     val changed = contextWrite && (newSpace || guestCpl =/= a(5, 4))
+    // The return stack carries no CPL tag.
+    when(jtFlush || jtInvalidate || changed) { rasCount := 0.U }
     when(contextWrite) {
       when(changed) { segmentRights.foreach(_ := 0.U) }
       guestContextValid := true.B

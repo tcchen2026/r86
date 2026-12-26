@@ -49,6 +49,55 @@ fn service_vector(c: &mut Core, m: &mut Memory) {
 }
 
 #[test]
+fn xjt_tags_the_full_eip_and_cpl_and_invalidates_inactive_rows() {
+    fn fill(c: &mut Core, m: &mut Memory, eip: u32, target: u32) {
+        c.x[3] = eip;
+        c.x[4] = target;
+        execute(c, m, r(0x6b, 1, 0, 3, 4, 0));
+    }
+    fn probe(c: &mut Core, m: &mut Memory, eip: u32, target: Option<u32>) {
+        c.x[3] = eip;
+        let fallthrough = c.pc + 4;
+        execute(c, m, r(0x6b, 0, 0, 3, 0, 0));
+        assert_eq!(c.pc, target.unwrap_or(fallthrough));
+        c.pc = fallthrough;
+    }
+    let (mut c, mut m) = setup();
+    fill(&mut c, &mut m, 0x401001, 0x8000);
+    fill(&mut c, &mut m, 0x401401, 0x9000);
+    probe(&mut c, &mut m, 0x401001, Some(0x8000));
+    probe(&mut c, &mut m, 0x401801, None);
+    for ctl in [7, 0x17, 0x27] {
+        configure(&mut c, &mut m, 5, 0, ctl, 17, 0);
+        probe(&mut c, &mut m, 0x401001, None);
+    }
+    fill(&mut c, &mut m, 0x401801, 0xa000);
+    configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+    probe(&mut c, &mut m, 0x401001, None);
+    probe(&mut c, &mut m, 0x401401, Some(0x9000));
+    c.x[3] = 0x401001;
+    execute(&mut c, &mut m, r(0x6b, 2, 0, 3, 0, 0));
+    configure(&mut c, &mut m, 5, 0, 0x27, 17, 0);
+    probe(&mut c, &mut m, 0x401801, None);
+    execute(&mut c, &mut m, r(0x6b, 3, 0, 0, 0, 0));
+    configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+    probe(&mut c, &mut m, 0x401401, None);
+}
+
+#[test]
+fn xjt_return_never_crosses_a_context_change() {
+    for (ctl, identity, keep) in [(0x37, 17, true), (7, 17, false), (0x37, 18, false)] {
+        let (mut c, mut m) = setup();
+        let target = c.pc + 8;
+        execute(&mut c, &mut m, r(0x77, 7, 2, 3, 4, 0));
+        configure(&mut c, &mut m, 5, 0, ctl, identity, 0);
+        let miss = c.pc + 4;
+        execute(&mut c, &mut m, r(0x6b, 0, 0, 4, 1, 0));
+        assert_eq!(c.pc, if keep { target } else { miss });
+    }
+}
+
+#[test]
 fn native_and_guest_addresses_are_distinct_and_widths_zero_extend() {
     let (mut c, mut m) = setup();
     m.write(0x4004, &0x12345678u32.to_le_bytes()).unwrap();

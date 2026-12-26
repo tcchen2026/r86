@@ -42,6 +42,7 @@ class CacheStoreIO(shape: CacheShape, lanes: Int) extends Bundle {
   val row_value = Input(UInt(shape.field.W))
   // One enable per byte lane (or one for the whole word when lanes is 1).
   val word_enable = Input(UInt(lanes.W))
+  // For instruction fills, present the way and row one cycle before data.
   val word_way = Input(UInt(shape.wayBits.W))
   val word_slot = Input(UInt(shape.slotBits.W))
   val word_data = Input(UInt(32.W))
@@ -95,12 +96,18 @@ class CacheStore(shape: CacheShape, lanes: Int) extends Module {
     Cat(!collision && shape.present(field), shape.tagOf(field))
   }
   val words = ways.map { w =>
+    // sChoose gives each I way a cycle to latch its own refill row.
+    // Keep the beat live for both D forwarding and external bursts.
+    val slot = if (lanes == 1) {
+      val row = RegEnable(io.word_slot(shape.slotBits - 1, 3), selected(w))
+      Cat(row, io.word_slot(2, 0))
+    } else io.word_slot
     Cat((0 until lanes).reverse.map { n =>
       val ram = Module(new BlockRam(shape.slotBits, width))
       ram.io.clk := clock
       ram.io.read_addr := shape.slot(io.read_addr)
       ram.io.write_enable := io.word_enable(n) && selected(w)
-      ram.io.write_addr := io.word_slot
+      ram.io.write_addr := slot
       ram.io.write_data := io.word_data(width * n + width - 1, width * n)
       ram.io.read_data
     })

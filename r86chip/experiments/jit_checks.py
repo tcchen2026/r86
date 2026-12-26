@@ -1043,6 +1043,76 @@ fault_handler:
 """
 
 
+# While the user jump is inactive, remap it, then write its code through
+# an alias. The last call must fault on a page warmed only by the kernel.
+CASES["cpl-jump"] = USER_SETUP + """
+    mov word [0x7180], service
+    mov dword [0x7182], 0xee000010
+    mov word [0x7186], 0
+    mov byte [0x9000], 0xb8
+    mov dword [0x9001], 1
+    mov byte [0x9005], 0xc3
+    mov byte [0xa000], 0xb8
+    mov dword [0xa001], 2
+    mov byte [0xa005], 0xc3
+    mov dword [0x5800], 0xc003
+    mov byte [0xc000], 0xc3
+    mov edx, 0x9000
+    mov edi, 1
+""" + ENTER_USER + """
+.next:
+    mov ecx, 96
+.warm:
+    call edx
+    cmp eax, edi
+    jne .bad
+    dec ecx
+    jnz .warm
+    int 0x30
+    jmp .next
+.bad:
+    xor edi, edi
+    int 0x30
+service:
+    cmp edi, 1
+    je .remap
+    cmp edi, 2
+    je .patch
+    cmp edi, 3
+    jne fail
+    mov edx, 0x600000
+    mov ecx, 96
+.supervisor:
+    call edx
+    dec ecx
+    jnz .supervisor
+    inc edi
+    iretd
+.remap:
+    mov dword [0x4024], 0xa007
+    invlpg [0x9000]
+    inc edi
+    iretd
+.patch:
+    mov dword [0xa001], 3
+    inc edi
+    iretd
+fault_handler:
+    cmp edi, 4
+    jne fail
+    cmp dword [esp], 5
+    jne fail
+    cmp dword [esp+4], 0x600000
+    jne fail
+    cmp dword [esp+8], 0x23
+    jne fail
+    mov eax, cr2
+    cmp eax, 0x600000
+    jne fail
+    jmp success
+"""
+
+
 # A 16-bit caller enters a 32-bit interrupt gate. Later the 32-bit
 # caller temporarily uses a 16-bit stack. The instruction after MOV SS
 # belongs to the interrupt shadow even when the JIT becomes eligible.

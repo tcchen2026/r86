@@ -13,7 +13,7 @@ core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 9,197 LUT1–4, 1,315 ALU, 2,913 FF, 322 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 9,290 LUT1–4, 1,316 ALU, 2,958 FF, 325 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -46,6 +46,8 @@ core, caches, prediction, all guest tables and the native ports.
 | Data CPL tags | 87 | 11,003 | 3,264 | 322 | 66.50 |
 | Carry rotates and double shifts | 86 | 11,201 | 3,269 | 322 | 79.97 |
 | Carry rotates and double shifts | 87 | 11,146 | 3,269 | 322 | 82.82 |
+| CPL-tagged jump table and local I refill rows | 86 | 11,175 | 3,314 | 325 | 77.66 |
+| CPL-tagged jump table and local I refill rows | 87 | 11,151 | 3,314 | 325 | 71.01 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -345,6 +347,15 @@ changes are +0.04%, −14.80% and −38.54%. The five later samples at
 550, 710, 830, 1,140 and 1,180M take 72,288,851 versus 72,936,148
 clocks (+0.90%) with 1.43% more external bursts. In Windows 2000 the
 950M window falls from 23,741,473 to 23,346,685 clocks (−1.66%).
+
+### Reusing jumps across privilege changes
+
+Compare `8ecfdb2` with the [2,048-row jump table](../design/RTL.md)
+and per-way instruction refill rows. The first 960M Windows 2000 steps
+retire 29,637,909,225 versus 29,333,498,963 native words (−1.03%).
+At 950M the matched RTL window falls from 23,346,685 to 22,181,428 clocks
+(−4.99%) with 81,420 versus 81,896 external bursts. Both runs complete
+524,287 x86 instructions under the 48+8 RAM model.
 
 ### 128 MiB guest reference
 

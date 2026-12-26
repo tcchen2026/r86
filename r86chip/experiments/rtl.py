@@ -500,7 +500,7 @@ def reference(image, banks, fault_pc=-1):
                     if f7 == 0:
                         value = reg(r1, 1)
                     elif f7 == 1 and r1 < 3:
-                        value = (reason, guest_return, 0x42320004)[r1]
+                        value = (reason, guest_return, 0x42320005)[r1]
                     else:
                         illegal()
                 elif f3 == 7 and bank == 0 and r2 == 0 and f7 == 0:

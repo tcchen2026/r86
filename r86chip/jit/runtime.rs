@@ -4,7 +4,8 @@
 //!
 //! A block is reusable at the same EIP, CS base, CS limit and executable byte.
 //! Jumps and the guest return stack lease those proofs for one context. A CR3
-//! change, CPL transition or watched write revokes that lease. Only arena
+//! change or watched write revokes that lease. An isolated CPL switch drops
+//! the return stack and selects jump entries for the new CPL. Only arena
 //! exhaustion or machine reset discards the actual compiled code.
 use super::{
     cache::{BLOCK_INSTRUCTIONS, Cache},
@@ -180,7 +181,17 @@ impl Engine {
         let mut changed = cpu.take_jit_changed_segments();
         let ac = cpu.eflags & cpu.cr0 & (1 << 18) != 0;
         if self.mapping != Some(next) {
-            self.revoke_jumps();
+            // XJT checks the CPL on every hit. Keep its rows only while
+            // the other fetch assumptions, including the CS span, agree.
+            let cpl_only = self.mapping.is_some_and(|old| {
+                old.epoch == next.epoch
+                    && old.cs_base == next.cs_base
+                    && old.cs_limit == next.cs_limit
+                    && (old.control ^ control) & 15 == 0
+            });
+            if !cpl_only {
+                self.revoke_jumps();
+            }
             if let Some(old) = self.mapping {
                 // XGCTX sees only the low word of the mapping epoch.
                 if old.epoch >> 32 != next.epoch >> 32 {

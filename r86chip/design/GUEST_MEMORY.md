@@ -23,9 +23,10 @@ can never serve as guest RAM.
 
 [Engine::sync](../jit/runtime.rs) publishes the low word of the mapping
 epoch as the address-space identity. A change in the high word forces a
-translation flush. At a protected-mode CPL change, revoke jump and fetch
-proofs, republish all segments and drop the limited write. The data
-table can retain page grants tagged with the original CPL. A fill or
+translation flush. At a protected-mode CPL change, revoke fetch rows,
+republish all segments and drop the limited write and return stack.
+The data table and [jump table](CODE_CACHE.md) can retain entries
+tagged with the original CPL. A data fill or
 INVLPG replaces or revokes the indexed row even when a different CPL is
 active. Consume pending invalidations independently of the CPL change.
 The [interpreter scope](../interp/native.rs) still flushes at entry.

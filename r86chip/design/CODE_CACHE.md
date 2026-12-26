@@ -42,8 +42,10 @@ index and release watches. Requalify the root before publishing it.
    A watch remains with the physical backing across address-space changes.
 2. A writer overlapping a covered range retires the page version. Before
    another chain starts, a changed code epoch invalidates jump and return
-   entries. A change to the mapping or CS assumptions also revokes
-   transfers. A targeted invalidation tests the published code range.
+   entries. An isolated CPL switch drops the return stack and selects
+   jump entries for the new CPL. Retain those rows only with the same
+   mapping epoch, mode, paging controls, CS base and CS limit. Targeted
+   invalidation tests the published range across all retained CPLs.
 3. A stale index hit compares the exact saved source bytes. Discard
    changed or negative entries without taking a new watch. Restore a
    matching caller's original exits before renewing its watch and version.

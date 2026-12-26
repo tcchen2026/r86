@@ -69,10 +69,11 @@ matching row with insufficient rights is final. A separate valid bit and
 in M. Check both the linear address and the access width. Reset and epoch
 wrap sweep both memories before issue resumes.
 
-The jump table and guest return stack are separate from prediction. Check
-the full guest return EIP before using a popped address. A push or pop
-suppresses speculative use of the synchronous RAM output until the new
-top is available.
+The jump table has 2,048 rows indexed by EIP bits 10:0. Match both CPL
+bits and the remaining EIP bits before using the target. A change of
+guest context empties the guest return stack. Check the full return EIP
+before using a popped address. A push or pop suppresses speculative use
+of the synchronous RAM output until the new top is available.
 
 [MulDiv](../rtl/src/main/scala/r86chip/MulDiv.scala) consumes one multiplier
 byte per round for four rounds. Restoring division takes 32 rounds for
@@ -103,9 +104,11 @@ for seven clocks on a multiply and 35 on a nonzero divide.
   Matches invalidate just those ways. Stale or aliased entries can cause
   extra invalidations. Fetch always checks the full tag and present bit
   and ignores a way with a simultaneous tag write to the same set.
-  Instruction refills can consume all eight words of a resident data line
-  locally, retaining dirty ownership in D. FENCE.I restarts fetch after
-  publication. It needs no global write-back or instruction-cache sweep.
+  In `sChoose` the selected instruction way latches its own refill row.
+  The beat index stays live. A refill can consume all eight words of a
+  resident data line locally, retaining dirty ownership in D. FENCE.I
+  restarts fetch after publication. It needs no global write-back or
+  instruction-cache sweep.
 - [RamPort](../rtl/src/main/scala/r86chip/Ram.scala) permits one outstanding
   request. The backend may stall the request, write beats or read responses.
   On a write-back the data RAM presents the next word only when the current

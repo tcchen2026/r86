@@ -455,9 +455,9 @@
 //! | XSH RCL/RCR | opcode 0x3b, funct3 5/6, immediate count 1 only, same lanes | Rotate that lane by one through committed CF. Other count encodings are illegal |
 //! | XSHD rd, rs1, rs2 | bank 1 only, opcode 0x3b, funct3 7, bit 25 zero, bit 26 right, bits 31:27 count | Shift dword rs1 left or right, shifting in bits from rs2. A zero count field selects bank-1 x9 bits 4:0 (CL). Zero effective count copies rs1 and preserves both status values |
 //! | XPUSHRET rs2, off(rs1) | opcode 0x77, funct3 7, S-type | Store dword rs2 at rs1-4 through SS; on success rs1 = rs1-4 and the return stack receives (rs2, PC + 4*off). The S-immediate is that signed word offset, not a displacement |
-//! | XJT rs1 | opcode 0x6b, funct3 0, rd=0, imm12=0 | Jump to the native target filled for guest EIP rs1; continue at PC+4 when there is none |
+//! | XJT rs1 | opcode 0x6b, funct3 0, rd=0, imm12=0 | Jump to the native target filled for guest EIP rs1 and the current CPL. Continue at PC+4 on a miss |
 //! | XJT.R rs1 | same, imm12=1 | Pop the return stack if it is not empty; when the popped EIP equals rs1 jump to its native address, otherwise behave as XJT |
-//! | XJTFILL rs1, rs2 | funct3 1, rd=0, funct7=0 | Fill the row of guest EIP rs1 with native target rs2 (four-byte aligned) |
+//! | XJTFILL rs1, rs2 | funct3 1, rd=0, funct7=0 | Replace the indexed row with guest EIP rs1, current CPL and native target rs2 (four-byte aligned) |
 //! | XJTINV rs1 | funct3 2, rd=0, imm12=0 | Empty the row rs1 indexes, whatever EIP it holds |
 //! | XJTFLUSH | funct3 3, rd=rs1=0, imm12=0 | Empty the jump table |
 //! | XTICK n | funct3 4, rd=rs1=0, imm12=n unsigned | Bank 1 only. If the guest budget is at least n, subtract n. Otherwise leave bank 1 as XLEAVE does, with reason 0xfff and THIS word's PC recorded; the budget is unchanged |
@@ -514,13 +514,14 @@
 //! the result. Preserve AF and, except for count one, OF. At count one
 //! OF reports a sign change. Nonzero counts publish both status values.
 //!
-//! The jump table has 1024 direct-mapped rows indexed by EIP bits 9:0 and
-//! tagged with the full EIP. It holds no context: software empties it when a
-//! translation it names dies or the meaning of an EIP changes (CS base, code
-//! size, address space). It is shared by both banks and resets empty.
+//! The jump table has 2048 direct-mapped rows indexed by EIP bits 10:0.
+//! Tags require the full EIP and exact published CPL (zero before XGCTX).
+//! It is shared by both banks and resets empty. XGCTX does not evict rows.
+//! Software must invalidate all affected rows, including inactive CPLs,
+//! when code is retired or CS, address space or backing assumptions change.
 //!
 //! The return stack holds the newest eight XPUSHRET records; a ninth drops the
-//! oldest. XJTINV and XJTFLUSH empty it. A record promises that its native
+//! oldest. XJTINV, XJTFLUSH and any changed XGCTX empty it. A record promises that its native
 //! address is an entry for its EIP for as long as the record can be popped:
 //! emit the return block (or a stub that leaves with that EIP) at the recorded
 //! address and empty the stack with the jump table. A serviced XPUSHRET
@@ -562,6 +563,7 @@ pub mod tlb_stats;
 const STATUS_MASK: u32 = 0x8d5;
 const DATA_ROWS: usize = 1024;
 const FETCH_ROWS: usize = 4;
+const JUMP_ROWS: usize = 2048;
 
 #[cfg(test)]
 #[path = "flags_tests.rs"]
@@ -733,8 +735,8 @@ pub struct Core {
     ea_regs: Option<u32>,
     /// Scratch result metadata; -1 means the latest legal XEA32 needs software.
     ea_info: u32,
-    /// XJT rows: (guest EIP, native target), indexed by EIP bits 9:0.
-    jump_table: Box<[Option<(u32, u32)>; 1024]>,
+    /// (guest EIP, native target, CPL).
+    jump_table: Box<[Option<(u32, u32, u32)>; JUMP_ROWS]>,
     /// Guest instruction budget consumed by XTICK and taken GLINK.
     tick: u32,
     /// XPUSHRET records, oldest first: (return EIP, native entry).
@@ -784,7 +786,7 @@ impl Core {
             guest_service_active: false,
             ea_regs: None,
             ea_info: u32::MAX,
-            jump_table: Box::new([None; 1024]),
+            jump_table: Box::new([None; JUMP_ROWS]),
             tick: 0,
             return_stack: Vec::new(),
             fetched: [None; 256],
@@ -797,6 +799,9 @@ impl Core {
             value,
         }
     }
+    fn guest_cpl(&self) -> u32 {
+        self.guest_context.unwrap_or_default().0 >> 4
+    }
     /// Return the indexed row with its rights for this span. The caller
     /// still checks tag, alignment and required rights.
     fn guest_mapping(&self, linear: u32, fetch: bool, bytes: u32) -> Option<GuestMapping> {
@@ -806,7 +811,7 @@ impl Core {
             &self.guest_dtlb[..]
         };
         let mut entry = table[(linear >> 12) as usize & (table.len() - 1)]?;
-        if !fetch && entry.cpl != self.guest_context.unwrap_or_default().0 >> 4 {
+        if !fetch && entry.cpl != self.guest_cpl() {
             return None;
         }
         if !fetch && self.guest_write_line == Some(linear >> 6) && (linear & 63) + bytes <= 64 {
@@ -1384,6 +1389,7 @@ impl Core {
                         } =>
                     {
                         let page = b & !0xfff;
+                        let cpl = self.guest_cpl();
                         let table: &mut [_] = if k == 0 {
                             &mut self.guest_dtlb[..]
                         } else {
@@ -1399,7 +1405,7 @@ impl Core {
                                 linear_page: a & !0xfff,
                                 native_page: page,
                                 rights: b & 7,
-                                cpl: self.guest_context.unwrap_or_default().0 >> 4,
+                                cpl,
                             });
                         if let Some(stats) = &mut self.tlb_stats {
                             stats.fill(table[slot], mapping, b & 7);
@@ -1437,6 +1443,7 @@ impl Core {
                                 identity == b && a & 9 == 1 && (control ^ a) & 15 == 0
                             });
                             self.invalidate_guest_mappings(3, cpl_only);
+                            self.return_stack.clear();
                             self.guest_segments.fill(GuestSegment::default());
                         }
                         self.guest_context = Some((a, b));
@@ -1638,7 +1645,7 @@ impl Core {
             }
             // Jump table and guest budget.
             0x6b => {
-                let row = (a & 1023) as usize;
+                let row = a as usize & (JUMP_ROWS - 1);
                 match f {
                     0 if d == 0 && word >> 21 == 0 => {
                         let popped = if word >> 20 == 1 {
@@ -1646,14 +1653,18 @@ impl Core {
                         } else {
                             None
                         };
-                        if let Some((_, native)) = popped
-                            .filter(|e| e.0 == a)
-                            .or(self.jump_table[row].filter(|e| e.0 == a))
+                        if let Some((_, native)) = popped.filter(|e| e.0 == a) {
+                            next = native;
+                        } else if let Some((eip, native, cpl)) = self.jump_table[row]
+                            && eip == a
+                            && cpl == self.guest_cpl()
                         {
                             next = native;
                         }
                     }
-                    1 if d == 0 && k == 0 && b & 3 == 0 => self.jump_table[row] = Some((a, b)),
+                    1 if d == 0 && k == 0 && b & 3 == 0 => {
+                        self.jump_table[row] = Some((a, b, self.guest_cpl()));
+                    }
                     2 if d == 0 && word >> 20 == 0 => {
                         self.jump_table[row] = None;
                         self.return_stack.clear();
@@ -1742,7 +1753,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0004,
+                            2 => 0x4232_0005,
                             _ => return Ok(Some(illegal)),
                         }
                     });
