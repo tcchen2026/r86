@@ -8137,8 +8137,7 @@ fn read_idt_gate<B: Bus>(
         });
     }
     let gate_addr = cpu.idtr.base.wrapping_add(gate_index);
-    let low = system_read_u32(cpu, bus, gate_addr)?;
-    let high = system_read_u32(cpu, bus, gate_addr.wrapping_add(4))?;
+    let (low, high) = mmu::read_system_descriptor(cpu, bus, LinearAddr(gate_addr))?;
     Ok(InterruptGate::from_raw(low, high))
 }
 
@@ -11563,8 +11562,7 @@ fn fetch_descriptor_raw<B: Bus>(
         return Ok(None);
     }
     let desc_addr = table.base.wrapping_add(index);
-    let low = system_read_u32(cpu, bus, desc_addr)?;
-    let high = system_read_u32(cpu, bus, desc_addr.wrapping_add(4))?;
+    let (low, high) = mmu::read_system_descriptor(cpu, bus, LinearAddr(desc_addr))?;
     Ok(Some(DescriptorRaw {
         selector,
         low,

@@ -1395,6 +1395,30 @@ pub fn read_linear_u32_at_priv<B: Bus>(
     read_linear_u32_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
+/// GDT, LDT and IDT entries are two ordered supervisor reads. A cached
+/// page can cover both dwords, but the descriptor bytes may change.
+pub(crate) fn read_system_descriptor<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+) -> Result<(u32, u32), Fault> {
+    let access = AccessKind::Read;
+    let priv_ = AccessPriv::ImplicitSupervisor;
+    let same = same_linear_page(linear, 4);
+    let low = if same && let Some(token) = cached_read_backing(cpu, bus, linear, access, priv_) {
+        let value = bus.read_backing_token_u32(token);
+        if same_linear_page(linear, 8) {
+            let high = bus.read_backing_token_u32(BackingToken(token.0.wrapping_add(4)));
+            return Ok((value, high));
+        }
+        value
+    } else {
+        read_linear_u32_slow(cpu, bus, linear, access, priv_, same)?
+    };
+    let next = LinearAddr(linear.0.wrapping_add(4));
+    Ok((low, read_linear_u32_at_priv(cpu, bus, next, access, priv_)?))
+}
+
 #[inline(never)]
 fn read_linear_u32_slow<B: Bus>(
     cpu: &mut Cpu,
@@ -2844,6 +2868,34 @@ mod tests {
         assert_eq!(translations_after_first, 1);
         assert_eq!(bus.translations, 1);
         assert_eq!(cpu.cache_stats.linear_translation_hits, 1);
+    }
+
+    #[test]
+    fn descriptor_reads_see_edits_and_fault_on_the_first_unmapped_byte() {
+        let mut bus = CacheBus::new();
+        install_non_pae_4k(&mut bus.ram, PTE_PRESENT, PTE_PRESENT, 0x4000);
+        let mut cpu = paging_cpu();
+        let last = LinearAddr(0xff8);
+        bus.ram.write_u32(0x4ff8, 0x1122_3344);
+        bus.ram.write_u32(0x4ffc, 0x5566_7788);
+        assert_eq!(
+            read_system_descriptor(&mut cpu, &mut bus, last).unwrap(),
+            (0x1122_3344, 0x5566_7788)
+        );
+        bus.ram.write_u32(0x4ffc, 0x9988_7766);
+        assert_eq!(
+            read_system_descriptor(&mut cpu, &mut bus, last).unwrap(),
+            (0x1122_3344, 0x9988_7766)
+        );
+        for start in [0xff9, 0xffc, 0xfff] {
+            let fault = expect_page_fault(read_system_descriptor(
+                &mut cpu,
+                &mut bus,
+                LinearAddr(start),
+            ));
+            assert_eq!(fault.linear, LinearAddr(0x1000));
+            assert_eq!(fault.code, 0);
+        }
     }
 
     #[test]
