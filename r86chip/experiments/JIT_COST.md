@@ -7,13 +7,13 @@ and a timing probe. Board throughput and ASIC timing remain unknown.
 
 ## Fit on GW5AST-138C
 
-Two register banks, 256 KiB instruction cache and 64 KiB data cache.
+Two register banks and 256 KiB each of instruction and data cache.
 Four instruction ways and two data ways use 32-byte lines. Synthesis includes the
 core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,050 LUT1–4, 1,236 ALU, 2,797 FF, 202 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,062 LUT1–4, 1,238 ALU, 2,795 FF, 304 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -26,8 +26,10 @@ core, caches, prediction, all guest tables and the native ports.
 | GLD, GLINK and per-set LRU | 87 | 9,877 | 3,182 | 196 | 75.69 |
 | LRU and 4,096 prediction rows | 86 | 9,978 | 3,183 | 204 | 77.53 |
 | LRU and 4,096 prediction rows | 87 | 9,987 | 3,183 | 204 | 75.26 |
-| Four instruction ways, 4,096 prediction rows | 86 | 9,862 | 3,153 | 202 | 75.37 |
-| Four instruction ways, 4,096 prediction rows | 87 | 9,856 | 3,153 | 202 | 75.06 |
+| Four instruction ways, 64 KiB D | 86 | 9,862 | 3,153 | 202 | 75.37 |
+| Four instruction ways, 64 KiB D | 87 | 9,856 | 3,153 | 202 | 75.06 |
+| Four instruction ways, 256 KiB D | 86 | 9,974 | 3,151 | 304 | 79.42 |
+| Four instruction ways, 256 KiB D | 87 | 9,951 | 3,151 | 304 | 83.23 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -174,6 +176,18 @@ and eight per 32-bit word.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Windows 98 | 248,043,950 | 230,253,374 | −7.17% | 688,200 | 545,773 |
 | Windows 2000 | 226,575,633 | 210,787,305 | −6.97% | 832,954 | 706,377 |
+
+### Data cache capacity
+
+Keep the same images, model and instruction cache. Increasing D from
+1,024 to 4,096 sets costs 102 additional BSRAMs. The registered probe
+uses 304 of the device's 340 blocks. Use `--sets 11 10` to measure the
+smaller D cache when budgeting board peripherals.
+
+| Workload | 64 KiB D, clocks | 256 KiB D, clocks | Change | 64 KiB D, bursts | 256 KiB D, bursts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 230,253,374 | 211,219,035 | −8.27% | 545,773 | 391,134 |
+| Windows 2000 | 210,787,305 | 188,545,779 | −10.55% | 706,377 | 525,536 |
 
 ### 128 MiB guest reference
 

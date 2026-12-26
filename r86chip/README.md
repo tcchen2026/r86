@@ -23,8 +23,8 @@ Count block RAM and the board interfaces separately.
   in the shared interpreter.
 - [System.scala](rtl/src/main/scala/r86chip/System.scala) connects the
   [six-stage pipeline and caches](design/RTL.md) to a single burst
-  RAM port and an uncached word port. The default system has two banks,
-  256 KiB I and 64 KiB D.
+  RAM port and an uncached word port. The default system has two banks
+  and 256 KiB each of instruction and data cache.
 - [Windows validation](experiments/B1_JIT.md) distinguishes uninterrupted
   firmware execution on the ISS from individual RTL windows.
   [Cost and fit](experiments/JIT_COST.md) covers routed occupancy and
