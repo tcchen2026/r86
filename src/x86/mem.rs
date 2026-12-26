@@ -635,6 +635,19 @@ pub trait Bus {
         false
     }
 
+    /// Transfer a page-bounded run of REP OUTS from a current read token.
+    /// Accept only a stable data port with no intermediate mapping changes.
+    /// Returning false consumes no bytes and has no device effects.
+    fn io_write_from_ram(
+        &mut self,
+        _port: u16,
+        _width: u8,
+        _src: BackingToken,
+        _units: u32,
+    ) -> bool {
+        false
+    }
+
     /// Consume a physical decoder change caused by I/O (for example a PCI BAR
     /// relocation). Cached RAM tokens, fetches and native links depend on the
     /// old decoder. The CPU calls this after each completed I/O write, including

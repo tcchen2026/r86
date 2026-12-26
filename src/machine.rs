@@ -4747,6 +4747,30 @@ impl Bus for HostBus {
         Ok(())
     }
 
+    fn io_write_from_ram(&mut self, port: u16, width: u8, src: BackingToken, units: u32) -> bool {
+        // Preserve wide-port decode priority, including relocated PCI BARs.
+        if !matches!(width, 2 | 4)
+            || !self.pci.ide_port_enabled(port)
+            || self.pci.usb_port(port, width).is_some()
+            || self.pci.net_port(port).is_some()
+        {
+            return false;
+        }
+        // The token already incorporates A20. Exclude direct device pages.
+        let offset = src.0.wrapping_sub(self.ram.as_ptr() as u64);
+        let len = u64::from(width) * u64::from(units);
+        if offset >= self.ram.len() as u64 || len > self.ram.len() as u64 - offset {
+            return false;
+        }
+        let data = &self.ram[offset as usize..(offset + len) as usize];
+        if !self.ide.write_from_slice(port, data) {
+            return false;
+        }
+        self.sync_ide_irqs();
+        self.lower_poll(self.ide.next_event_step());
+        true
+    }
+
     fn io_read_to_ram_supported(&self, port: u16, width: u8, dst: PhysAddr, units: u32) -> bool {
         let Some(len) = Self::repeat_write_len(width, units) else {
             return false;
@@ -15597,6 +15621,66 @@ mod host_bus_tests {
         assert_eq!(perf.full_device_scans, 1);
         poll_pending_external_irq(HARDWARE_POLL_TICKS, &cpu, &mut bus, &mut perf);
         assert_eq!(perf.full_device_scans, 2);
+    }
+
+    #[test]
+    fn rep_outs_to_ide_resumes_a_partial_sector_after_source_page_fault() {
+        for width in [2, 4] {
+            let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+            bus.attach_hdd(vec![0; 512], true);
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x1000, 0);
+            cpu.cr3 = 0x5000;
+            cpu.cr0 |= CR0_PG;
+            write_ram_u32(&mut bus, 0x5000, 0x6003);
+            write_ram_u32(&mut bus, 0x6004, 0x1003);
+            write_ram_u32(&mut bus, 0x600c, 0x3003);
+            let code: &[u8] = if width == 2 {
+                &[0xf3, 0x66, 0x6f]
+            } else {
+                &[0xf3, 0x6f]
+            };
+            bus.ram[0x1000..0x1000 + code.len()].copy_from_slice(code);
+            let bytes = core::array::from_fn::<_, 512, _>(|i| (i ^ (i >> 2)) as u8);
+            bus.ram[0x3f00..0x4100].copy_from_slice(&bytes);
+            cpu.set_reg(Reg32::Esi, 0x3f00);
+            cpu.set_reg(Reg32::Ecx, 512 / width);
+            cpu.set_reg(Reg32::Edx, 0x1f0);
+            for (port, value) in [(0x1f6, 0xe0), (0x1f2, 1), (0x1f3, 0), (0x1f7, 0x30)] {
+                bus.io_write_u8(port, value).unwrap();
+            }
+            assert_eq!(
+                Interpreter::step(&mut cpu, &mut bus),
+                Err(StepError::PageFault(mmu::PageFault {
+                    linear: LinearAddr(0x4000),
+                    code: 0,
+                }))
+            );
+            assert_eq!(cpu.reg(Reg32::Esi), 0x4000);
+            assert_eq!(cpu.reg(Reg32::Ecx), 256 / width);
+            assert_ne!(bus.io_read_u8(0x3f6).unwrap() & 8, 0); // DRQ
+            assert_eq!(bus.ide.next_event_step(), u64::MAX);
+
+            bus.ram[0x3f00..0x4000].fill(0xee);
+            write_ram_u32(&mut bus, 0x6010, 0x4003);
+            cpu.invalidate_translation_context();
+            cpu.eip = 0x1000;
+            assert_eq!(
+                Interpreter::step(&mut cpu, &mut bus),
+                Ok(StepOutcome::Running)
+            );
+            assert_eq!(cpu.reg(Reg32::Esi), 0x4100);
+            assert_eq!(cpu.reg(Reg32::Ecx), 0);
+            assert_eq!(bus.io_read_u8(0x3f6).unwrap() & 0x88, 0x80); // busy
+            assert_ne!(bus.ide.next_event_step(), u64::MAX);
+            let mut sector = [0; 512];
+            bus.ide
+                .first_hdd_mut()
+                .unwrap()
+                .read(0, &mut sector)
+                .unwrap();
+            assert_eq!(sector, bytes);
+        }
     }
 
     #[test]

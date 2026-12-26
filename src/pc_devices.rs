@@ -1002,6 +1002,27 @@ impl IdeBus {
         channel.read_data_to_slice(dst)
     }
 
+    pub fn write_from_slice(&mut self, port: u16, src: &[u8]) -> bool {
+        if !self.enabled || src.is_empty() {
+            return false;
+        }
+        let Some(channel) = self.data_channel_for_port_mut(port) else {
+            return false;
+        };
+        // Only the last byte of an HDD sector can change DRQ, IRQ or
+        // the completion deadline. Leave ATAPI packets to byte dispatch.
+        if channel.transfer_kind != IdeTransferKind::HddWrite
+            || channel.status & ATA_STATUS_DRQ == 0
+            || channel.selected != channel.hdd_drive
+            || src.len() > 512 - channel.write_buf.len()
+        {
+            return false;
+        }
+        channel.write_buf.extend_from_slice(src);
+        channel.commit_hdd_write_if_ready();
+        true
+    }
+
     pub fn write_u8(&mut self, port: u16, value: u8) -> bool {
         if !self.enabled {
             return false;

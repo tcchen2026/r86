@@ -431,7 +431,7 @@ pub fn validate_legacy_pae_pdptrs<B: Bus>(bus: &mut B, cr3: u32) -> Result<bool,
 // Ordinary data references use the prebuilt current CPL tag. Descriptor,
 // interrupt and task accesses can request a different privilege explicitly.
 #[inline(always)]
-fn current_read_backing<B: Bus>(
+pub(super) fn current_read_backing<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
     linear: LinearAddr,

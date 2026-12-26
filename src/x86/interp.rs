@@ -6078,23 +6078,44 @@ fn outs_string<B: Bus>(
         check_io_permission(cpu, bus, port, width, eip)?;
         let esi = string_index(cpu, Reg32::Esi, address16);
         let src = source_string_mem(cpu, esi);
-        match width {
-            1 => {
-                let linear = mem_linear_checked(cpu, src, 1, false, eip)?;
-                let value = mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?;
-                bus.io_write_u8(port, value)?;
+        let size = u32::from(width);
+        let linear = mem_linear_checked(cpu, src, size, false, eip)?;
+        // A cold source executes one ordinary element to fill the read
+        // translation. Never walk ahead or skip a TSS bitmap read.
+        let mut done = 1;
+        if repeat
+            && !address16
+            && width != 1
+            && !cpu.flag(EFLAGS_DF)
+            && !io_permission_checks_active(cpu)
+            && let Some(token) = mmu::current_read_backing(cpu, bus, linear, AccessKind::Read)
+        {
+            let n = string_count(cpu, false)
+                .min(MAX_STRING_REPEAT_UNITS_PER_STEP - units)
+                .min((4096 - (linear.0 & 4095)) / size);
+            if n >= 2
+                && data_segment_range_contains(cpu.seg(src.seg), src.offset, n * size)
+                && bus.io_write_from_ram(port, width, token, n)
+            {
+                done = n;
             }
-            2 => {
-                let linear = mem_linear_checked(cpu, src, 2, false, eip)?;
-                let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
-                bus.io_write_u16(port, value)?;
+        }
+        if done == 1 {
+            match width {
+                1 => {
+                    let value = mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?;
+                    bus.io_write_u8(port, value)?;
+                }
+                2 => {
+                    let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
+                    bus.io_write_u16(port, value)?;
+                }
+                4 => {
+                    let value = read_linear_u32_data(cpu, bus, linear)?;
+                    bus.io_write_u32(port, value)?;
+                }
+                _ => unreachable!(),
             }
-            4 => {
-                let linear = mem_linear_checked(cpu, src, 4, false, eip)?;
-                let value = read_linear_u32_data(cpu, bus, linear)?;
-                bus.io_write_u32(port, value)?;
-            }
-            _ => unreachable!(),
         }
         // A decoder write can change the source of the next REP element.
         if bus.take_physical_mapping_change() {
@@ -6105,12 +6126,12 @@ fn outs_string<B: Bus>(
             cpu,
             Reg32::Esi,
             address16,
-            esi.wrapping_add(string_delta(cpu, width)),
+            esi.wrapping_add(string_delta(cpu, width).wrapping_mul(done)),
         );
-        units = units.wrapping_add(1);
+        units += done;
 
         if repeat {
-            let count = string_count(cpu, address16).wrapping_sub(1);
+            let count = string_count(cpu, address16) - done;
             set_string_count(cpu, address16, count);
             if count != 0 {
                 if string_repeat_chunk_exhausted(cpu, eip, units) {
