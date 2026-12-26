@@ -211,8 +211,11 @@ impl Counter {
     }
 
     fn decrement(&mut self, clocks: u64) {
-        let modulus = self.modulus();
-        self.count = (self.count + modulus - (clocks % u64::from(modulus)) as u32) % modulus;
+        self.count = if self.control & 1 == 0 {
+            self.count.wrapping_sub(clocks as u32) & 0xffff
+        } else {
+            (self.count + 10_000 - (clocks % 10_000) as u32) % 10_000
+        };
     }
 
     fn counting_enabled(&self) -> bool {
@@ -242,7 +245,12 @@ impl Counter {
                     self.decrement(clocks);
                     break;
                 }
-                if matches!(self.mode(), 2 | 3) && !self.null_count {
+                // A short read interval cannot cross a whole period before
+                // the next edge. Avoid a wide divide in the latch/read loop.
+                if clocks >= u64::from(self.remaining)
+                    && matches!(self.mode(), 2 | 3)
+                    && !self.null_count
+                {
                     let period = u64::from(self.reload_count());
                     rises += clocks / period;
                     clocks %= period;
@@ -335,6 +343,9 @@ impl Pit {
     /// drives IRQ0 to the final OUT level, replaying an edge if one was missed.
     pub fn advance(&mut self, ticks: u64) -> bool {
         let clocks = ticks.saturating_sub(self.last_tick) / CLOCK_DIVISOR;
+        if clocks == 0 {
+            return false;
+        }
         self.last_tick += clocks * CLOCK_DIVISOR;
         let irq = self.counters[0].advance(clocks) != 0;
         self.refresh ^= self.counters[1].advance(clocks) & 1 != 0;
