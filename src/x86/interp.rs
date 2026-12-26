@@ -13807,7 +13807,7 @@ mod tests {
         CR0_EM, CR0_MP, CR0_WP, CR4_MCE, CR4_OSFXSR, CR4_PAE, CR4_PCE, CR4_PGE, CR4_PSE, CR4_PVI,
         CR4_TSD, CR4_VME, EFLAGS_SF, EFLAGS_ZF,
     };
-    use std::vec::Vec;
+    use std::{vec, vec::Vec};
 
     const TEST_PTE_PRESENT: u32 = 1 << 0;
     const TEST_PTE_WRITE: u32 = 1 << 1;

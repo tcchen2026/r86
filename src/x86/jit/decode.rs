@@ -1499,6 +1499,7 @@ fn read_block<const ARM11: bool, const CHIP: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn mmx_rejects_sse_prefixes_lock_and_invalid_shift_groups() {
