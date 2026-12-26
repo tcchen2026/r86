@@ -14,8 +14,8 @@ class MulDivIO extends Bundle {
   val result = Output(UInt(32.W))
 }
 
-// Fixed 32-round shift/add multiplication and restoring division. No DSPs,
-// combinational divide, instruction expansion, or microcode storage.
+// Radix-256 multiplication and binary restoring division share a 64-bit
+// partial result and the final sign correction.
 class MulDiv extends Module {
   val io = IO(new MulDivIO)
   val busy = RegInit(false.B)
@@ -35,19 +35,22 @@ class MulDiv extends Module {
   val magnitudeA = Mux(signA, 0.U(32.W) - io.a, io.a)
   val magnitudeB = Mux(signB, 0.U(32.W) - io.b, io.b)
 
-  // One add/subtract per round. Before the last division round at most
-  // 31 dividend bits have entered the remainder. The carry is no-borrow.
+  // Before the last division round at most 31 dividend bits have
+  // entered the remainder. The extra subtraction bit records borrow.
   val divide = op(2)
-  val input = Mux(divide, pair(62, 31), pair(63, 32))
-  val delta = Mux(divide, ~operand, Mux(pair(0), operand, 0.U))
-  val sum = (input +& delta) + divide.asUInt
-  val nextDivision = Cat(Mux(sum(32), sum(31, 0), input), pair(30, 0), sum(32))
-  val nextProduct = Cat(sum, pair(31, 1))
+  val trial = pair(62, 31)
+  val diff = trial -& operand
+  val nextDivision = Cat(Mux(diff(32), trial, diff(31, 0)), pair(30, 0), !diff(32))
+
+  // Consume one byte per round. Even 255 times the largest operand
+  // plus the largest high half fits in 40 bits.
+  val sum = operand * pair(7, 0) + pair(63, 32)
+  val nextProduct = Cat(sum, pair(31, 8))
 
   finish := false.B
   when(io.start && !busy) {
     op := io.operation
-    count := 0.U
+    count := Mux(io.operation(2), 0.U, (32 - 4).U)
     negative := Mux(io.operation(2, 1) === 3.U, signA, signA ^ signB)
     when(io.operation(2) && io.b === 0.U) {
       pair := Cat(io.a, "hffffffff".U(32.W))

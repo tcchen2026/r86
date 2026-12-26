@@ -61,8 +61,13 @@ both memories before issue resumes.
 The jump table and guest return stack are separate from prediction. Check
 the full guest return EIP before using a popped address. A push or pop
 suppresses speculative use of the synchronous RAM output until the new
-top is available. The multiply/divide unit shares a 64-bit working register
-and adder across 32 rounds and handles the final sign separately.
+top is available.
+
+[MulDiv](../rtl/src/main/scala/r86chip/MulDiv.scala) consumes one multiplier
+byte per round for four rounds. Restoring division takes 32 rounds for
+a nonzero divisor. Both paths share the 64-bit working register and
+final sign correction. Including issue and result handling, X is occupied
+for seven clocks on a multiply and 35 on a nonzero divide.
 
 ## Native memory
 
