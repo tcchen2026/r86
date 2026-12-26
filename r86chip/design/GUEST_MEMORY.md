@@ -52,11 +52,12 @@ before a later write. The write must still qualify independently.
 
 A read-modify-write requires both rights before the first read. With a
 live read-only grant a newer PTE may name another page. Leave that
-operation to the interpreter. For plain scalar stores, software can
-perform one qualified write to a disjoint watched range or the existing
-VGA device without granting direct page access. Preserve the usual
-write notifications. String instructions follow the [paired access
-rule](RUNTIME.md).
+operation to the interpreter. [`probe_resident_data`](../../src/x86/mmu.rs)
+returns a checked physical address and an optional page grant. A failed
+walk returns neither. A plain scalar store can use the checked address
+once for a disjoint watched range or a VGA write. The bus still checks
+the exact range and records the write. No writable page grant survives
+that operation. String instructions follow the [paired access rule](RUNTIME.md).
 
 See [memory tests](../sim/guest_memory_tests.rs),
 [translation tests](../sim/tlb_tests.rs), [fresh-byte tests](../sim/ea_tests.rs)

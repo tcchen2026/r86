@@ -10300,12 +10300,19 @@ mod host_bus_tests {
                             8 | 9 => !user,
                             _ => true,
                         };
-                        let token = mmu::try_resident_data_translation(
-                            &mut cpu,
-                            &mut bus,
-                            LinearAddr(0x7004),
-                            write,
-                        );
+                        let probe =
+                            mmu::probe_resident_data(&mut cpu, &mut bus, LinearAddr(0x7004), write);
+                        // A watched page or VGA aperture can deny a full
+                        // grant after a successful walk. A failed walk must
+                        // never supply an address for a one-time store.
+                        let checked = match case {
+                            11 => Some(PhysAddr(0xa0004)),
+                            10 => Some(PhysAddr(0xc004)),
+                            _ if expected => Some(PhysAddr(0xc004)),
+                            _ => None,
+                        };
+                        assert_eq!(probe.map(|(phys, _)| phys), checked);
+                        let token = probe.and_then(|(_, grant)| grant);
                         assert_eq!(
                             token.is_some(),
                             expected,

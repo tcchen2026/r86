@@ -493,19 +493,27 @@ fn translation_cache_target_is_ram<B: Bus>(bus: &B, phys: PhysAddr) -> bool {
     matches!(bus.classify_phys(page, 4096), mem::PhysRegionKind::Ram)
 }
 
-/// Resolve a native data miss without executing an x86 instruction. Ordinary
-/// RAM can populate the shared cache. A64 also uses the device owner's
-/// revocable page grants for paged data. Other native-only device pointers
-/// expire on interpretation or device/event handling. This performs
-/// no paging writes or fault delivery: missing A/D bits, PAE/large pages and
-/// permission failures remain the shared walker's responsibility. Paging-off
-/// accesses use the same physical backing proof, including A20/overlay
-/// exclusions. No device callback with guest-visible side effects runs here.
-///
-/// Consulted tiny386's tlb_refill. Unlike an ordinary walker this probe may run
-/// while GPRs/EFLAGS remain in ARM registers; it reads only the control/segment
-/// state native execution cannot change. v86 cpu.rs's side-effect-free walker
-/// instead handles PAE/large pages itself and leaves the TLB unchanged.
+/// Callers that can only retry a full-page grant leave other accesses
+/// to the shared interpreter.
+#[cfg(all(
+    feature = "jit",
+    any(test, a64_jit, all(feature = "wasm-jit", target_arch = "wasm32"))
+))]
+pub(crate) fn try_resident_data_translation<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    write: bool,
+) -> Option<BackingToken> {
+    let (_, grant) = probe_resident_data(cpu, bus, linear, write)?;
+    grant
+}
+
+/// Return the checked physical address and an optional page grant. Without
+/// a grant the chip can still qualify one scalar store at this address.
+/// A failed walk returns neither. Only the ordinary walker sets A/D bits,
+/// handles PAE or large pages and delivers faults. No device access or
+/// guest-visible write occurs here. Native GPRs and flags may be resident.
 #[cfg(all(
     feature = "jit",
     any(
@@ -515,78 +523,59 @@ fn translation_cache_target_is_ram<B: Bus>(bus: &B, phys: PhysAddr) -> bool {
         a64_jit
     )
 ))]
-pub(crate) fn try_resident_data_translation<B: Bus>(
+pub(crate) fn probe_resident_data<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     linear: LinearAddr,
     write: bool,
-) -> Option<mem::BackingToken> {
-    if cpu.cr0 & CR0_PG == 0 {
-        let phys = PhysAddr(u64::from(linear.0));
-        let Some(token) = bus.jit_page_table_source(phys) else {
-            #[cfg(chip_jit)]
-            return cache_ioram_translation(
-                cpu,
-                bus,
-                linear,
-                AccessPriv::from_cpl(cpu.cpl()),
-                phys,
-                false,
-                write,
-            );
-            #[cfg(not(chip_jit))]
-            return bus.jit_uncached_data_source(phys, write);
-        };
-        let writable = bus.cached_write_translation_allowed(phys);
-        if write && !writable {
-            return None;
-        }
-        if writable {
-            fill_cached_write_translation(cpu, bus, linear, token, cpu.cpl() == 3);
-        } else {
-            cpu.fill_cached_read_translation(linear, token, cpu.cpl() == 3);
-        }
-        return Some(token);
-    }
-    let ResidentPage {
-        root,
-        leaf,
-        pde,
-        pte,
-        phys,
-    } = resident_page(cpu, bus, linear, write)?;
-    let priv_ = AccessPriv::from_cpl(cpu.cpl());
-    let global = cpu.cr4 & CR4_PGE != 0 && pte & (1 << 8) != 0;
-    let Some(token) = bus.jit_page_table_source(phys) else {
-        // resident_page checked permissions and A/D bits for this access.
-        // Ask the owner for a full page and track its mapping lifetime.
-        // Never install a RAM recheck witness for a device-owned row.
-        #[cfg(any(a64_jit, chip_jit))]
-        return cache_ioram_translation(cpu, bus, linear, priv_, phys, global, write);
-        #[cfg(not(any(a64_jit, chip_jit)))]
-        return bus.jit_uncached_data_source(phys, write);
+) -> Option<(PhysAddr, Option<BackingToken>)> {
+    let page = if cpu.cr0 & CR0_PG != 0 {
+        Some(resident_page(cpu, bus, linear, write)?)
+    } else {
+        None
     };
-    // On the chip a read fills only R, just as in the reference machine.
-    // If the guest clears A on a dirty page, the first write must still
-    // perform its own qualification, even with a live read grant.
-    let writable = (!cfg!(chip_jit) || write)
-        && pte & PTE_DIRTY != 0
-        && permits_write(cpu.cr0, priv_, pde & pte)
+    let phys = page
+        .as_ref()
+        .map_or(PhysAddr(u64::from(linear.0)), |p| p.phys);
+    let priv_ = AccessPriv::from_cpl(cpu.cpl());
+    let global = page
+        .as_ref()
+        .is_some_and(|p| cpu.cr4 & CR4_PGE != 0 && p.pte & (1 << 8) != 0);
+    let Some(token) = bus.jit_page_table_source(phys) else {
+        // Only the device owner can grant a page. Never attach a RAM
+        // recheck witness to a device pointer.
+        let grant = if cfg!(chip_jit) || cfg!(a64_jit) && page.is_some() {
+            cache_ioram_translation(cpu, bus, linear, priv_, phys, global, write)
+        } else {
+            bus.jit_uncached_data_source(phys, write)
+        };
+        return Some((phys, grant));
+    };
+    // A write probe already checked permissions and D. On the chip a
+    // paged read must leave the first write to qualify independently,
+    // even when the leaf was dirty before the guest cleared A.
+    let writable = (write
+        || page.as_ref().is_none_or(|p| {
+            !cfg!(chip_jit)
+                && p.pte & PTE_DIRTY != 0
+                && permits_write(cpu.cr0, priv_, p.pde & p.pte)
+        }))
         && bus.cached_write_translation_allowed(phys);
-    if write && !writable {
-        return None;
-    }
     if writable {
         fill_cached_write_translation(cpu, bus, linear, token, priv_.is_user());
+    } else if write {
+        return Some((phys, None));
     } else {
         cpu.fill_cached_read_translation(linear, token, priv_.is_user());
     }
-    cpu.mark_cached_translation_global(linear, global);
-    if !cfg!(chip_jit) {
-        cpu.record_translation_recheck(linear, leaf, [pde, pte]);
-        cpu.translation_cache.walk_root = root.0 - u64::from(linear.0 >> 22) * 4;
+    if let Some(page) = page {
+        cpu.mark_cached_translation_global(linear, global);
+        if !cfg!(chip_jit) {
+            cpu.record_translation_recheck(linear, page.leaf, [page.pde, page.pte]);
+            cpu.translation_cache.walk_root = page.root.0 - u64::from(linear.0 >> 22) * 4;
+        }
     }
-    Some(token)
+    Some((phys, Some(token)))
 }
 
 #[cfg(all(
@@ -627,17 +616,6 @@ pub(crate) fn resident_write_phys(
     {
         return None;
     }
-    resident_store_phys(cpu, bus, linear)
-}
-
-/// A store without a cached W grant may use a resident write translation
-/// once. The caller still has to qualify the backing and the exact range.
-#[cfg(any(chip_jit, all(arm32_pm16, feature = "machine")))]
-pub(crate) fn resident_store_phys(
-    cpu: &Cpu,
-    bus: &mut impl Bus,
-    linear: LinearAddr,
-) -> Option<PhysAddr> {
     if cpu.cr0 & CR0_PG == 0 {
         Some(PhysAddr(u64::from(linear.0)))
     } else {

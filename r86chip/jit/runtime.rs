@@ -444,7 +444,7 @@ impl Engine {
         };
         let linear = LinearAddr(cpu.seg(seg).base.wrapping_add(offset));
         let fetch = word & 127 == 0x5b && word & (1 << 29) != 0;
-        let token = if fetch {
+        let cached = if fetch {
             cpu.fetch_cache_lookup(linear)
                 .or_else(|| mmu::try_resident_fetch_translation(cpu, bus, linear))
                 .map(|hit| hit.backing)
@@ -452,38 +452,38 @@ impl Engine {
             cpu.cached_current_write_translation(linear)
         } else {
             cpu.cached_current_read_translation(linear)
-        }
-        .or_else(|| {
-            if fetch {
-                return None;
+        };
+        let token = match cached {
+            Some(token) => token,
+            None if fetch => return None,
+            None => {
+                // An RMW reads through any live read-only translation first.
+                // A later write walk may see a different guest PTE.
+                if write
+                    && (matches!(word & 127, 0x07 | 0x47) || word & 127 == 0x5b && f < 4)
+                    && cpu.cached_current_read_translation(linear).is_some()
+                {
+                    return None;
+                }
+                let (phys, grant) = mmu::probe_resident_data(cpu, bus, linear, write)?;
+                let Some(token) = grant else {
+                    // Reason 4 establishes segment bounds and a single linear
+                    // page. Only a plain store may consume this address once.
+                    let plain = match word & 127 {
+                        0x27 | 0x77 => f < 3,
+                        0x5b => f >= 4 && word & (1 << 30) == 0,
+                        _ => false,
+                    };
+                    if !plain {
+                        return None;
+                    }
+                    let bytes = native::store_value(word).to_le_bytes();
+                    return bus
+                        .chip_store_once(phys, &bytes[..1 << (f & 3)])
+                        .then_some(retry + 4);
+                };
+                token
             }
-            // An RMW reads through any live read-only translation first.
-            // A later write walk may see a different guest PTE.
-            if write
-                && (matches!(word & 127, 0x07 | 0x47) || word & 127 == 0x5b && f < 4)
-                && cpu.cached_current_read_translation(linear).is_some()
-            {
-                return None;
-            }
-            mmu::try_resident_data_translation(cpu, bus, linear, write)
-        });
-        let Some(token) = token else {
-            // Reason 4 establishes segment bounds and a single linear page.
-            // Only plain stores can finish here. PUSH updates its base and
-            // RMW must acquire both rights before changing any guest state.
-            let plain = match word & 127 {
-                0x27 | 0x77 => f < 3,
-                0x5b => f >= 4 && word & (1 << 30) == 0,
-                _ => false,
-            };
-            if !plain {
-                return None;
-            }
-            let phys = mmu::resident_store_phys(cpu, bus, linear)?;
-            let bytes = native::store_value(word).to_le_bytes();
-            return bus
-                .chip_store_once(phys, &bytes[..1 << (f & 3)])
-                .then_some(retry + 4);
         };
         let (start, end) = if fetch {
             bus.chip_ram_bounds()
