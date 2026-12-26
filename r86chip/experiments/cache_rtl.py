@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Run native fixtures on core + caches + a slow burst RAM; compare with the ISS.
+"""Compare the cached system and a slow burst RAM with the ISS.
 
 Builds `r86_system` (Cache.scala) with rtl/tests/system_tb.sv and runs the
 xlate_rtl.py fixtures and benchmarks plus rtl.py's programs. Each
-run must end with the ISS's trap, retired count, written registers and RAM;
-the RAM is the back-end model's content after the cache wrote its dirty lines
-back. Three set bits (16 lines of 32 bytes per cache, two ways) force
-evictions and write-backs in these small programs; the full system has 256 KiB I and 64 KiB D.
+run must match the ISS trap, retired count, written registers and RAM after
+dirty write-back. Eight sets (32 instruction and 16 data lines) force
+evictions in the small system. system_rtl.py defines the full geometry.
 
 Usage: cache_rtl.py --out DIR --simulator r86chip-sim
 """
@@ -68,7 +67,7 @@ def publication_cases():
     """Published code must see dirty D lines and preserve later write-back."""
     from xlate_rtl import Program, b as branch, i, jal, s
 
-    # These addresses alias in the small I cache and both D caches. Warm
+    # These addresses alias in the small I and D caches. Warm
     # both lines, edit them back-to-back and immediately execute them.
     p = Program()
     a, b = 0x1200, 0x9200
@@ -131,6 +130,22 @@ def publication_cases():
         p.li(5, target)
         p.emit(jal(1, a - p.pc))
     yield "publish-changing-branches", p.finish()
+
+    # Fill all four I ways of a small set. Rewrite the fourth target while
+    # its old bytes are resident, then exceed the set's capacity.
+    p = Program()
+    p.li(20, 0)
+    targets = [0x20e0 + k * 4096 for k in range(5)]
+    for k, target in enumerate(targets):
+        p.at(target, i(0x13, 0, 20, 20, k + 1), i(0x67, 0, 0, 1, 0))
+    for target in targets[:4]:
+        p.emit(jal(1, target - p.pc))
+    p.li(3, targets[3])
+    p.li(4, i(0x13, 0, 20, 20, 32))
+    p.emit(s(0x23, 2, 3, 4, 0), 0x100f)
+    for k in (3, 1, 2, 0, 3, 2, 4, 1, 0, 3):
+        p.emit(jal(1, targets[k] - p.pc))
+    yield "publish-four-ways", p.finish()
 
     # Dirty both ways of one D set. Reload the first line before bringing
     # in a third tag. Check the evicted word and a later byte write on sync.

@@ -39,8 +39,8 @@ class CacheIO(d: CacheShape) extends Bundle {
   val synced = Output(Bool())
 }
 
-// Instruction and data caches in front of one RamPort: two-way set
-// associative, 32-byte lines, tags and data in block RAM. The data cache is
+// One RamPort serves four instruction ways and two data ways. Both use
+// 32-byte lines with tags and data in block RAM. The data cache is
 // write-back, with one RAM per byte lane so a store needs no read, and one
 // "changed" bit per line in its own RAM, set at commit. The instruction cache
 // snoops committed writes and can fill directly from the data RAM.
@@ -49,8 +49,8 @@ class CacheIO(d: CacheShape) extends Bundle {
 // commit into a line that is being written back or replaced. No hit is
 // reported while it runs.
 class Cache(iSetBits: Int, dSetBits: Int) extends Module {
-  val iShape = CacheShape(iSetBits)
-  val dShape = CacheShape(dSetBits)
+  val iShape = CacheShape(iSetBits, 4)
+  val dShape = CacheShape(dSetBits, 2)
   val io = IO(new CacheIO(dShape))
   val ic = Module(new CacheStore(iShape, 1))
   val dc = Module(new CacheStore(dShape, 4))
@@ -73,7 +73,9 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   seq.io.want_sync := start && io.sync && !syncSeen
   seq.io.i_line := iLine
   seq.io.d_line := dLine
-  seq.io.i_row := ic.io.row
+  seq.io.i_hit := ic.io.hit
+  seq.io.d_hit := dc.io.hit
+  seq.io.d_way := dc.io.way(0)
   seq.io.d_row := dc.io.row
   seq.io.d_words := dc.io.words
   seq.io.changed_data := changed.io.read_data(0)
@@ -89,7 +91,9 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   ic.io.row_value := seq.io.i_row_value
   ic.io.word_enable := seq.io.word_write_i
   ic.io.word_way := seq.io.word_way
-  ic.io.word_slot := Cat(seq.io.line(iSetBits - 1, 0), seq.io.word_beat)
+  // Keep the wide I RAM write address off the burst request address nets.
+  // The accepted line stays in iLine for the entire fill or D transfer.
+  ic.io.word_slot := Cat(iLine(iSetBits - 1, 0), seq.io.word_beat)
   ic.io.word_data := seq.io.i_word_data
 
   dc.io.read_addr := Mux(seq.io.steer, seq.io.read_addr, io.d_addr)
@@ -99,7 +103,7 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   dc.io.row_index := seq.io.line(dSetBits - 1, 0)
   dc.io.row_value := seq.io.d_row_value
   dc.io.word_enable := Mux(seq.io.word_write_d, 15.U, Mux(io.s_valid, io.s_strb, 0.U))
-  dc.io.word_way := Mux(seq.io.word_write_d, seq.io.word_way, io.s_way)
+  dc.io.word_way := Mux(seq.io.active, seq.io.word_way(0), io.s_way)
   dc.io.word_slot := Mux(seq.io.word_write_d,
     Cat(seq.io.line(dSetBits - 1, 0), seq.io.word_beat), io.s_word(dShape.slotBits - 1, 0))
   dc.io.word_data := Mux(seq.io.word_write_d, io.ram.rsp.bits.data, io.s_data)
@@ -119,27 +123,16 @@ class Cache(iSetBits: Int, dSetBits: Int) extends Module {
   io.i_word := ic.io.word
   io.i_error := ready && iErr
   io.d_hit := ready && !dAddr(31) && dc.io.hit && !dErr
-  io.d_way := dc.io.way
+  io.d_way := dc.io.way(0)
   io.d_word := dc.io.word
   io.d_error := ready && dErr
 
-  // A hit or fill makes the other way the next victim. The sequencer
-  // uses this bit only after both ways have been filled and the core
-  // has drained. No reset sweep or read-during-write value is needed.
-  def victim(shape: CacheShape, cache: CacheStore, hit: Bool): Bool = {
-    val bits = Module(new BlockRam(shape.setBits, 1))
-    val index = seq.io.line(shape.setBits - 1, 0)
-    bits.io.clk := clock
-    bits.io.read_addr := index
-    bits.io.write_enable := hit || cache.io.row_write
-    bits.io.write_addr := Mux(hit, shape.index(cache.io.addr), index)
-    bits.io.write_data := !Mux(hit, cache.io.way, seq.io.word_way)
-    bits.io.read_data(0)
-  }
-  seq.io.i_victim := victim(iShape, ic, io.i_check && io.i_hit)
-  seq.io.d_victim := victim(dShape, dc, io.d_take && io.d_hit)
+  ic.io.use := io.i_check && io.i_hit
+  dc.io.use := io.d_take && io.d_hit
+  seq.io.i_victim := ic.io.victim
+  seq.io.d_victim := dc.io.victim(0)
 
-  when(io.i_check && ready && !io.i_hit && !io.i_error) {
+  when(io.i_check && ready && !seq.io.take_i && !io.i_hit && !io.i_error) {
     wantI := true.B
     iLine := iAddr(31, 5)
   }

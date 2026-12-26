@@ -65,15 +65,17 @@ and adder across 32 rounds and handles the final sign separately.
 
 - Bit 31 clear selects cacheable RAM. Bit 31 set selects the single-word
   device handshake. Speculative fetch never touches devices.
-- Both caches have two ways and 32-byte lines. The data cache has byte
-  enables and one dirty bit per line. The sequencer waits for pending
-  stores before taking over the RAM ports. Data fills have priority.
-- Each cache keeps one replacement bit per set. An accepted hit or a
-  fill selects the opposite way for eviction. An empty way takes priority.
-  The sequencer reads the bit after draining hits and uses it only when
-  both ways are present. No reset sweep is needed for these bits.
-- A committed store probes a second copy of the instruction tags. A match
-  invalidates the set. A stale mirror can cause an extra invalidation.
+- Both caches use 32-byte lines. I has four ways and D has two, with
+  byte enables and one dirty bit per data line. The sequencer waits for
+  pending stores before taking over the RAM ports. Data fills have priority.
+- Prefer an empty way. For full sets use tree PLRU on I and LRU on D.
+  An accepted hit or fill points each bit on its path away from the
+  touched way. Independent bit RAMs allow consecutive hits with no
+  read-modify-write. Filling the set initializes all replacement bits.
+- A committed store probes a nine-bit tag mirror per instruction way.
+  Matches invalidate just those ways. Stale or aliased entries can cause
+  extra invalidations. Fetch always checks the full tag and present bit
+  and ignores a way with a simultaneous tag write to the same set.
   Instruction refills can consume all eight words of a resident data line
   locally, retaining dirty ownership in D. FENCE.I restarts fetch after
   publication. It needs no global write-back or instruction-cache sweep.

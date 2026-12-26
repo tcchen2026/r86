@@ -23,19 +23,21 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
   val failed_line = Output(UInt(27.W))
   // Storage access while active.
   val read_addr = Output(UInt(32.W))
-  val i_row = Input(UInt(i.rowBits.W))
+  val i_hit = Input(Bool())
+  val d_hit = Input(Bool())
+  val d_way = Input(Bool())
   val d_row = Input(UInt(d.rowBits.W))
-  val i_victim = Input(Bool())
+  val i_victim = Input(UInt(i.wayBits.W))
   val d_victim = Input(Bool())
   val d_words = Input(Vec(2, UInt(32.W)))
   val i_row_write = Output(Bool())
-  val i_row_value = Output(UInt(i.rowBits.W))
+  val i_row_value = Output(UInt(i.field.W))
   val d_row_write = Output(Bool())
-  val d_row_value = Output(UInt(d.rowBits.W))
+  val d_row_value = Output(UInt(d.field.W))
   val word_write_i = Output(Bool())
   val i_word_data = Output(UInt(32.W))
   val word_write_d = Output(Bool())
-  val word_way = Output(Bool())
+  val word_way = Output(UInt(i.wayBits.W))
   val word_beat = Output(UInt(3.W))
   val line = Output(UInt(27.W))
   val changed_read = Output(UInt((d.setBits + 1).W))
@@ -49,7 +51,7 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
 // line, an instruction line, or a pass over every data set (sync). The owner
 // starts a job only when no store can commit meanwhile. An instruction miss
 // can consume the latest line directly from D. D keeps write-back ownership.
-// Prefer an absent way, then the least recently used way of this set.
+// Prefer an absent way, then use the replacement bits for this set.
 class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   val io = IO(new CacheSequencerIO(i, d))
   val sIdle :: sLook0 :: sLook1 :: sLook2 :: sChoose :: sBackReq :: sBackData :: sBackRsp :: sFillReq :: sFill :: sFillRow :: sSettle :: sScanStep :: sForward :: Nil = Enum(14)
@@ -57,9 +59,10 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   val forI = Reg(Bool())
   val scanning = RegInit(false.B)
   val line = Reg(UInt(27.W))
-  val way = Reg(Bool())
+  val way = Reg(UInt(i.wayBits.W))
   val bad = Reg(Bool())
-  val iHold = Reg(UInt(i.rowBits.W))
+  val iHit = Reg(Bool())
+  val dHit = Reg(Bool())
   val dHold = Reg(UInt(d.rowBits.W))
   val changed = Reg(UInt(2.W))
   val backWay = Reg(Bool())
@@ -67,7 +70,6 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
 
   val dIndex = line(d.setBits - 1, 0)
   val dTag = line(25, d.setBits)
-  val iIndex = line(i.setBits - 1, 0)
   val iTag = line(25, i.setBits)
   val backField = Mux(backWay, d.way(dHold, 1), d.way(dHold, 0))
 
@@ -82,9 +84,9 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   io.failed_line := line
   io.read_addr := Cat(line, 0.U(5.W))
   io.i_row_write := false.B
-  io.i_row_value := i.put(iHold, way, Cat(!bad, iTag))
+  io.i_row_value := Cat(!bad, iTag)
   io.d_row_write := false.B
-  io.d_row_value := d.put(dHold, way, Cat(!bad, dTag))
+  io.d_row_value := Cat(!bad, dTag)
   io.word_write_i := false.B
   io.i_word_data := io.ram.rsp.bits.data
   io.word_write_d := false.B
@@ -129,7 +131,12 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
     // Rows of the line's two sets, then the data set's two changed bits.
     is(sLook0) { state := sLook1 }
     is(sLook1) {
-      iHold := io.i_row
+      // Both read ports have addressed line for a clock. Use the same
+      // comparators as the pipeline, including the D source for forwarding.
+      iHit := io.i_hit
+      dHit := io.d_hit
+      backWay := io.d_way
+      way := Mux(forI, io.i_victim, io.d_victim)
       dHold := io.d_row
       changed := Cat(0.U(1.W), io.changed_data)
       io.changed_read := Cat(dIndex, 1.U(1.W))
@@ -140,25 +147,18 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       state := sChoose
     }
     is(sChoose) {
-      val dHas = (0 until 2).map(w => d.holds(dHold, w, dTag))
-      val iHas = (0 until 2).map(w => i.holds(iHold, w, iTag))
       val dLive = (0 until 2).map(w => d.present(d.way(dHold, w)))
       when(scanning) {
         // Write back each changed way of this set, lower way first.
         backWay := !(dLive(0) && changed(0))
         state := Mux((dLive(0) && changed(0)) || (dLive(1) && changed(1)), sBackReq, sScanStep)
       }.elsewhen(forI) {
-        way := i.present(i.way(iHold, 0)) && (!i.present(i.way(iHold, 1)) || io.i_victim)
-        backWay := dHas(1)
         beat := 0.U
-        state := Mux(iHas(0) || iHas(1), sSettle,
-          Mux(dHas(0) || dHas(1), sForward, sFillReq))
+        state := Mux(iHit, sSettle, Mux(dHit, sForward, sFillReq))
       }.otherwise {
-        val w = dLive(0) && (!dLive(1) || io.d_victim)
-        way := w
-        backWay := w
-        state := Mux(dHas(0) || dHas(1), sSettle,
-          Mux(Mux(w, dLive(1) && changed(1), dLive(0) && changed(0)), sBackReq, sFillReq))
+        backWay := way(0)
+        state := Mux(dHit, sSettle,
+          Mux(Mux(way(0), dLive(1) && changed(1), dLive(0) && changed(0)), sBackReq, sFillReq))
       }
     }
     // sChoose already presented word zero. Supply the next read address
@@ -215,7 +215,7 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       io.i_row_write := forI
       io.d_row_write := !forI
       io.changed_write := !forI
-      io.changed_addr := Cat(dIndex, way)
+      io.changed_addr := Cat(dIndex, way(0))
       io.failed := bad
       state := sSettle
     }

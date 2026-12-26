@@ -8,12 +8,12 @@ and a timing probe. Board throughput and ASIC timing remain unknown.
 ## Fit on GW5AST-138C
 
 Two register banks, 256 KiB instruction cache and 64 KiB data cache.
-Both caches have two ways and 32-byte lines. Synthesis includes the
+Four instruction ways and two data ways use 32-byte lines. Synthesis includes the
 core, caches, prediction, all guest tables and the native ports.
 
 | Stage | Result |
 | --- | --- |
-| Yosys 0.52, GW5A, no wide LUTs | 8,064 LUT1–4, 1,237 ALU, 2,827 FF, 204 BSRAM, 63 RAM16SDP4, zero DSP |
+| Yosys 0.52, GW5A, no wide LUTs | 8,050 LUT1–4, 1,236 ALU, 2,797 FF, 202 BSRAM, 63 RAM16SDP4, zero DSP |
 | Target | GW5AST-LV138PG484AC1/I0, 60 MHz constraint, router2, registered three-pin probe |
 
 | Core | Seed | Routed LUT4 sites | FF | BSRAM | Estimated MHz |
@@ -26,6 +26,8 @@ core, caches, prediction, all guest tables and the native ports.
 | GLD, GLINK and per-set LRU | 87 | 9,877 | 3,182 | 196 | 75.69 |
 | LRU and 4,096 prediction rows | 86 | 9,978 | 3,183 | 204 | 77.53 |
 | LRU and 4,096 prediction rows | 87 | 9,987 | 3,183 | 204 | 75.26 |
+| Four instruction ways, 4,096 prediction rows | 86 | 9,862 | 3,153 | 202 | 75.37 |
+| Four instruction ways, 4,096 prediction rows | 87 | 9,856 | 3,153 | 202 | 75.06 |
 
 Compare routed LUT4 occupancy with the [core budget](../README.md). Mapped
 logic primitives alone omit packing and the timing fixture. The probe
@@ -93,9 +95,10 @@ python3 -B r86chip/experiments/jit_cost.py --template "$D" \
 prefix with `--prefix`. Use `--engine rtl` to check the generated
 image on hardware simulation. Use a separate output directory per endpoint.
 [jit_cost.py](jit_cost.py) enables the histogram for both endpoints.
-Its `cache_estimate` is a host-only traffic heuristic. Use
-[system_rtl.py](system_rtl.py) for actual RTL clocks, with `--sets 10 10`
-for the smaller pair. Subtract cumulative endpoints before division.
+Its `cache_estimate` is a fixed two-way host traffic heuristic. Use
+[system_rtl.py](system_rtl.py) for actual RTL clocks. The current
+four-way I cache takes `--sets 9 10` for the 64 KiB pair. Subtract
+cumulative endpoints before division.
 
 ## Windows
 
@@ -158,6 +161,19 @@ with the larger table at the cost of eight more BSRAMs.
 | --- | ---: | ---: | ---: | ---: |
 | Windows 98 | 2,336,622 | 253,416,445 | 248,043,950 | −2.12% |
 | Windows 2000 | 2,100,494 | 231,341,446 | 226,575,633 | −2.06% |
+
+### Instruction cache associativity
+
+Keep those nine images and 4,096 prediction rows. At 256 KiB I and
+64 KiB D, each replay takes fewer clocks with four instruction ways,
+tree PLRU and per-way invalidation. Bursts include fills and dirty
+evictions during execution. The RAM model charges 48 clocks per request
+and eight per 32-bit word.
+
+| Workload | Two ways, clocks | Four ways, clocks | Change | Two ways, bursts | Four ways, bursts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 248,043,950 | 230,253,374 | −7.17% | 688,200 | 545,773 |
+| Windows 2000 | 226,575,633 | 210,787,305 | −6.97% | 832,954 | 706,377 |
 
 ### 128 MiB guest reference
 

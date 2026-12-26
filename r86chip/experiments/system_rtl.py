@@ -19,7 +19,7 @@ from rf_probe import prepare_library
 RTL = Path(__file__).resolve().parents[1] / "rtl"
 
 
-I_BITS, D_BITS = 12, 10
+I_BITS, D_BITS = 11, 10
 
 
 def generate(out, bits=I_BITS, banks=2, data_bits=D_BITS):
@@ -163,7 +163,7 @@ def main():
     output.add_argument("--system", type=Path, help="use a previously built Vr86_system")
     parser.add_argument("--gowin", action="store_true")
     parser.add_argument("--sets", type=int, nargs=2, metavar=("I_BITS", "D_BITS"),
-                        help="log2 sets per cache at generation time (default 12 10, 256 and 64 KiB)")
+                        help="log2 sets per cache at generation time (default 11 10, 256 and 64 KiB)")
     parser.add_argument("--pnr", metavar="NEXTPNR", help="map and route the Tang Console 138K timing probe")
     parser.add_argument("--seed", type=int, help="nextpnr seed (default 86)")
     parser.add_argument("--yosys-data", type=Path, default=Path(shutil.which("yosys") or "/usr/bin/yosys")
