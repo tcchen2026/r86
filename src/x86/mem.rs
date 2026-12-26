@@ -447,6 +447,14 @@ pub trait Bus {
         None
     }
 
+    /// Approve exactly one page-bounded scalar store to watched RAM.
+    /// Notify code dependencies before returning its backing. Never cache
+    /// this token or use it for a read, even at the same address.
+    #[cfg(feature = "jit")]
+    fn prepare_watched_write(&mut self, _addr: PhysAddr, _len: usize) -> Option<BackingToken> {
+        None
+    }
+
     fn cached_backing_phys(&self, token: BackingToken) -> PhysAddr {
         PhysAddr(token.0)
     }

@@ -4302,6 +4302,31 @@ impl Bus for HostBus {
         Some(BackingToken(page.0 + (addr.0 & 4095)))
     }
 
+    #[cfg(feature = "jit")]
+    fn prepare_watched_write(&mut self, addr: PhysAddr, len: usize) -> Option<BackingToken> {
+        let addr = self.cpu_phys_addr(addr);
+        let start = usize::try_from(addr.0).ok()?;
+        if start >= self.ram.len() || !self.jit_code_pages.as_ref()?.watched(start >> 12) {
+            return None;
+        }
+        // A firmware stack can share a page with translated BIOS code.
+        // The page-bounded store uses only the current PAM write direction.
+        if self.vga.contains_memory(addr.0, len as u32)
+            || (self.fast_ram_index_for_len(addr, len).is_none()
+                && !self.pci.firmware.shadow_writes(addr.0, len))
+        {
+            return None;
+        }
+        let token = self.cached_backing_token(addr);
+        let pages = self.jit_code_pages.as_mut().unwrap();
+        #[cfg(chip_jit)]
+        if pages.disjoint(start, start + len) {
+            return Some(token);
+        }
+        pages.write(start, len);
+        Some(token)
+    }
+
     #[inline(always)]
     fn cached_backing_phys(&self, token: BackingToken) -> PhysAddr {
         let base = self.ram.as_ptr() as u64;
@@ -13875,6 +13900,33 @@ mod host_bus_tests {
                 0x3003 | if ad { 0x60 } else { 0 }
             );
             assert_eq!(bus.read_phys_u32(PhysAddr(0xfffe9008)).unwrap(), 0x3003);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn firmware_pam_watched_stack_uses_only_the_write_direction() {
+        for state in 0..=3 {
+            let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+            bus.pci.firmware.write_pam(0x5f, state);
+            let mut pages = crate::x86::jit::validity::CodePages::new(bus.ram.len());
+            pages.watch(0xea);
+            bus.jit_code_pages = Some(pages);
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x1000, 0);
+            let sp = LinearAddr(0xea3fd);
+            mmu::write_linear_u32(&mut cpu, &mut bus, sp, 0x12345678).unwrap();
+            let stored = state & 2 != 0;
+            assert_eq!(
+                bus.read_backing_u32(0xea3fd),
+                if stored { 0x12345678 } else { 0 }
+            );
+            assert_eq!(bus.jit_code_pages.as_ref().unwrap().watched(0xea), !stored);
+            assert!(cpu.cached_write_translation(sp, false).is_none());
+            assert_eq!(
+                mmu::read_linear_u32(&mut cpu, &mut bus, sp, AccessKind::Read).unwrap(),
+                if state == 3 { 0x12345678 } else { 0 }
+            );
         }
     }
 

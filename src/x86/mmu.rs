@@ -1484,6 +1484,10 @@ fn write_linear_u8_miss<B: Bus>(
 ) -> Result<(), Fault> {
     let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
+    #[cfg(feature = "jit")]
+    if let Some(backing) = bus.prepare_watched_write(phys, 1) {
+        return write_probed_cached_ram_u8(cpu, bus, backing, value);
+    }
     bus.probe_phys_write_u8(phys)?;
     if translation_cache_target_is_ram(bus, phys) && bus.cached_write_translation_allowed(phys) {
         let backing = bus.cached_backing_token(phys);
@@ -1581,6 +1585,10 @@ fn write_linear_u16_slow<B: Bus>(
     if same_page {
         let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
+        #[cfg(feature = "jit")]
+        if let Some(backing) = bus.prepare_watched_write(phys, 2) {
+            return write_probed_cached_ram_u16(cpu, bus, backing, value);
+        }
         if contiguous_ram_commit(bus, phys, 2) {
             if bus.cached_write_translation_allowed(phys) {
                 let backing = bus.cached_backing_token(phys);
@@ -1709,6 +1717,10 @@ fn write_linear_u32_slow<B: Bus>(
     if same_page {
         let translation = translate_detailed_with_priv(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
+        #[cfg(feature = "jit")]
+        if let Some(backing) = bus.prepare_watched_write(phys, 4) {
+            return write_probed_cached_ram_u32(cpu, bus, backing, value);
+        }
         if contiguous_ram_commit(bus, phys, 4) {
             if bus.cached_write_translation_allowed(phys) {
                 let backing = bus.cached_backing_token(phys);
