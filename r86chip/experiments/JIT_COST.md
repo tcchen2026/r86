@@ -3,7 +3,9 @@
 Run the [native checks](../README.md#checks) and
 [Windows workloads](B1_JIT.md) on identical binaries before interpreting
 clocks. Report both logic and memory. The current data is simulation
-and a timing probe. Board throughput and ASIC timing remain unknown.
+and a timing probe. See the [paired Windows results](#paired-32-mib-results)
+and [framebuffer measurements](#framebuffer-visibility). Board throughput
+and ASIC timing remain unknown.
 
 ## Fit on GW5AST-138C
 
@@ -434,6 +436,88 @@ and 6.72%. At 1,360M Windows 2000 uses 104,233 bursts, up from 103,546
 despite a 9.34% clock reduction. Both OS runs reach the same peak heap
 of 4,298,216 out of 4,653,056 bytes. The two configurations match on
 guest observations, RAM and final frames.
+
+### Paired 32 MiB results
+
+Use [the frozen PC commands](B1_JIT.md#reproduce) with 24 MiB for
+Windows. Compare `de98ef5` with firmware `bc9b615` and RTL `fbc6f0a`.
+The measured firmware ELF has SHA-256
+`f2112eabb3c866e22044d7d67f6d565aa3b0056768f4eae278d6c8968247797d`.
+The full ISS runs match the interpreter at the step and observation
+counts [above](#32-mib-system), including guest RAM and final frames.
+Translated counts are completed x86 instructions. RV32 totals include
+the interpreter, compiler, services and device work.
+
+| Run | Completed x86 | Translated x86 | Baseline RV32 words | New RV32 words | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows 98 | 1,022,016,391 | 922,975,619 | 63,681,924,583 | 34,672,469,591 | −45.55% |
+| Windows 2000 | 6,150,667,127 | 5,830,356,678 | 228,763,487,837 | 129,348,006,902 | −43.46% |
+
+Both runs use 4,298,216 of 4,653,056 heap bytes at peak and touch
+559,636 bytes of stack. The [linked size](native_size.py) is 334,632
+bytes for the interpreter, including its 74,432-byte main loop. CPU
+helpers add 7,000 bytes. At 341,632 bytes this exceeds the independent
+[256 KiB target](../design/INTERPRETER.md#performance-objective-and-acceptance).
+Separate MMU text is 22,584 bytes. Total firmware text and read-only
+data are 835,760 and 352,396 bytes.
+
+The [paired replays](B1_JIT.md#from-a-pc-observation-to-rtl) below
+start with cold hardware caches. Each burst costs 48 clocks per request
+plus eight per 32-bit beat. Count line fills and dirty write-backs
+before the diagnostic sync. Clocks cover only the sampled intervals.
+
+| Windows | Start (M steps) | Completed x86 | Baseline clocks | New clocks | Change | Baseline bursts | New bursts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 98 | 620 | 524,288 | 3,592,250 | 1,867,503 | −48.01% | 10,906 | 6,323 |
+| 98 | 710 | 524,288 | 4,572,765 | 2,221,438 | −51.42% | 18,313 | 6,758 |
+| 98 | 960 | 524,220 | 203,361,913 | 98,631,099 | −51.50% | 581,243 | 127,279 |
+| 98 | 1,140 | 239,551 | 59,439,065 | 22,331,471 | −62.43% | 184,713 | 32,581 |
+| 98 | 1,180 | 524,275 | 35,340,409 | 15,764,730 | −55.39% | 115,502 | 35,421 |
+| **98** | **All five** | **2,336,622** | **306,306,402** | **140,816,241** | **−54.03%** | **910,677** | **208,362** |
+| 2000 | 950 | 524,287 | 46,518,827 | 17,773,900 | −61.79% | 222,930 | 58,032 |
+| 2000 | 1,360 | 524,267 | 162,111,070 | 53,713,314 | −66.87% | 555,399 | 103,113 |
+| 2000 | 3,800 | 527,655 | 80,731,978 | 33,963,532 | −57.93% | 311,212 | 80,115 |
+| 2000 | 4,520 | 524,285 | 23,896,578 | 11,986,676 | −49.84% | 83,542 | 28,091 |
+| 2000 | 6,260 | 524,283 | 80,759,775 | 34,383,735 | −57.42% | 370,384 | 99,923 |
+| **2000** | **All five** | **2,624,777** | **394,018,228** | **151,821,157** | **−61.47%** | **1,543,467** | **369,274** |
+
+The five-window totals give 60.265 clocks per completed x86 on
+Windows 98 and 57.842 on Windows 2000. The two Windows 98 loops
+alone take 3.900 clocks per instruction. With unchanged firmware,
+checking JR targets in A (`1d1e832`) saves 0.71% and 0.42% against
+`6fd504f`. Delaying promotion of a newly filled I line (`cdcfe8e`)
+then saves 2,923 and 9,947 bursts, reducing clocks by 0.26% and 0.82%.
+Moving JAL training to commit saves 11,175 clocks over all ten windows.
+It adds 43 bursts and costs 14, 4 and 324 clocks in the two Windows 98
+loops and the 1,360M Windows 2000 sample, respectively.
+
+The totals exclude a separate Windows 2000 reset window. The first
+527,241 completed instructions cost 4.08% more RV32 words with the RAM
+range shortcut in `bc9b615` than with `cd555cd`. On `cdcfe8e` RTL
+the cost rises from 93,428,607 to 95,791,097 clocks (+2.53%). This is
+12.38% below the original `de98ef5` system's 109,323,719 clocks.
+
+### Framebuffer visibility
+
+Use [the RGB565 monitor](B1_JIT.md#timing-framebuffer-stores) on the
+same windows. The final digit or the first mouse movement of the drag
+is queued at the start. Ranges give first and last changed stores in
+clocks from reset release, including cold resume. The 24+1 column
+uses the new image with a 24-clock request and one clock per beat.
+
+| Event | Start (M steps) | X Y W H | Baseline 48+8 | New 48+8 | Last at 24+1 | Net changed pixels | Stale pixels before sync |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 98 key | 1,140 | `116 70 6 9` | 20,277,590–20,383,786 | 9,715,767–9,794,804 | 8,291,766 | 31 | 0 → 15 |
+| 98 drag | 1,180 | `82 22 208 200` | 18,644,550–35,332,044 | 8,599,997–15,758,594 | 12,926,356 | 40,574 | 3,988 → 21,387 |
+| 2000 key | 6,260 | `220 178 5 9` | 28,220,391–28,586,863 | 15,984,908–16,029,254 | 14,307,415 | 17 | 0 → 1 |
+
+At 60 MHz the final digit's last change falls from 340 to 163 ms
+on Windows 98 and from 476 to 267 ms on Windows 2000. The drag
+rectangle covers part of the moving window. The replay ends before
+the next movement or button release. External RAM still differs from
+the CPU view at the stale pixels. Scanout needs a coherent source.
+These timings exclude display transfer, physical storage latency and
+input delivery to a board.
 
 ### 128 MiB guest reference
 

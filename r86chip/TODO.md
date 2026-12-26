@@ -10,8 +10,9 @@ Intern handoff.
 
 1. Bring up [RamPort](rtl/src/main/scala/r86chip/Ram.scala) with an actual
    board backend. Check burst ordering, calibration, failed accesses,
-   dirty eviction and cache coherence with native firmware. Measure
-   latency under competing display traffic.
+   dirty eviction and cache coherence with native firmware. Ensure
+   scanout sees [pixels still dirty in D](experiments/JIT_COST.md#framebuffer-visibility).
+   Measure latency under competing display traffic.
 2. Use the [PC firmware](firmware/pc_runtime.rs) with persistent board I/O.
    Provide a loader, an observable terminal trap, storage error reporting,
    timed scanout and input. Keep all guest state on one core. The disk
