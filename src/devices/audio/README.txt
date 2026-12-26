@@ -32,10 +32,12 @@ VxD's startup probe; it does not model DSP firmware or RAM writes. No MPU-401,
 PC speaker, CSP, tone filters, recording, DMA identification or OPL3 is provided.
 
 DMA and block IRQs advance on the machine's guest oscillator. Transfers copy
-bounded chunks and retain each sample's guest timestamp. PCM uses a hold
-resampler into 48 kHz signed 16-bit stereo. A bounded 16,384-frame queue drops
-oldest frames if the frontend is late; queue occupancy never alters guest time,
-DMA counts or IRQ scheduling. Audio writes and DMA port accesses synchronize
+bounded chunks. Enabled output retains each sample's guest timestamp. With
+output disabled, keep only the last complete DAC frame and any pending left
+channel per chunk. FM and DMA still advance to the same guest time. PCM uses a
+hold resampler into 48 kHz signed 16-bit stereo. A bounded 16,384-frame queue
+drops oldest frames if the frontend is late. Queue occupancy never alters guest
+time, DMA counts or IRQ scheduling. Audio writes and DMA port accesses synchronize
 the devices first. Device reset retains the frontend subscription.
 
 `Machine::enable_audio` enables output; `drain_audio` supplies interleaved

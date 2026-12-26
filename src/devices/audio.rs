@@ -204,10 +204,12 @@ impl Sound {
 
     pub fn advance(&mut self, now: u64, ram: &[u8]) {
         let mixer = &mut self.mixer;
-        self.sb.advance(now, &mut self.dma, ram, |tick, sample| {
+        let output = mixer.enabled.then_some(|tick: u64, sample| {
             mixer.render(tick.saturating_sub(1));
             mixer.pcm = sample;
         });
+        self.sb.advance(now, &mut self.dma, ram, output);
+        mixer.pcm = self.sb.dac;
         mixer.render(now);
         self.now = now;
     }

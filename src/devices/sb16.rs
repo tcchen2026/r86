@@ -133,7 +133,7 @@ impl Sb16 {
         now: u64,
         dma: &mut Dma,
         ram: &[u8],
-        mut sample: impl FnMut(u64, [i16; 2]),
+        mut sample: Option<impl FnMut(u64, [i16; 2])>,
     ) {
         let Some(mut p) = self.playback.take() else {
             self.last_tick = now;
@@ -174,7 +174,22 @@ impl Sb16 {
                 p.units = 0;
                 break;
             }
-            for i in 0..count {
+            // Without a sink only the last complete frame and a possible
+            // trailing left channel survive the chunk. A skipped prefix
+            // always ends on a frame boundary, even with a pending left.
+            let first = if sample.is_some() {
+                0
+            } else if p.stereo {
+                let trailing = (count + usize::from(p.left.is_some())) & 1;
+                count.saturating_sub(2 + trailing)
+            } else {
+                count - 1
+            };
+            if first != 0 {
+                p.left = None;
+                p.units += first as u64;
+            }
+            for i in first..count {
                 p.units += 1;
                 let value = if p.wide {
                     let raw = u16::from_le_bytes([scratch[2 * i], scratch[2 * i + 1]]);
@@ -182,14 +197,17 @@ impl Sb16 {
                 } else {
                     i16::from((scratch[i] ^ if p.signed { 0 } else { 0x80 }) as i8) << 8
                 };
-                if !p.stereo {
-                    self.dac = [value; 2];
-                    sample(p.tick(p.units), self.dac);
-                } else if let Some(left) = p.left.take() {
+                if p.stereo {
+                    let Some(left) = p.left.take() else {
+                        p.left = Some(value);
+                        continue;
+                    };
                     self.dac = [left, value];
-                    sample(p.tick(p.units), self.dac);
                 } else {
-                    p.left = Some(value);
+                    self.dac = [value; 2];
+                }
+                if let Some(emit) = &mut sample {
+                    emit(p.tick(p.units), self.dac);
                 }
             }
             p.remaining -= count as u32;

@@ -301,6 +301,50 @@ fn sound_queue_drain_and_overflow_never_change_dma_or_irq_time() {
 }
 
 #[test]
+fn sound_disabled_output_keeps_dma_irq_and_partial_stereo_frames() {
+    let ram: Vec<_> = (0..8192).map(|n| (n * 37 + n / 256) as u8).collect();
+    for (wide, mode) in [(false, 0), (false, 0x20), (true, 0x10), (true, 0x30)] {
+        let rate = if mode & 0x20 == 0 { 8000 } else { 16000 };
+        let mut live = Sound::default();
+        let mut muted = Sound::default();
+        live.enable(0);
+        muted.enable(0);
+        for s in [&mut live, &mut muted] {
+            full_volume(s);
+            dma(s, wide, true, 0, 2053);
+            let play = if wide { 0xb6 } else { 0xc6 };
+            command(s, &[0x41, 0x1f, 0x40, play, mode, 0x02, 0x08]);
+        }
+        // Split a stereo pair, cross the scratch limit, then an odd DSP
+        // block and DMA reload. Resume with one left sample pending.
+        for units in [1, 2, 7, 15, 2061] {
+            let now = tick(units, rate);
+            live.advance(now, &ram);
+            muted.advance(now, &ram);
+            if units == 1 {
+                muted.disable();
+            }
+            assert_eq!(muted.mixer.pcm, live.mixer.pcm);
+            assert_eq!(count(&mut muted, wide), count(&mut live, wide));
+            assert_eq!(irq(&mut muted), irq(&mut live));
+            assert_eq!(muted.next_event(), live.next_event());
+        }
+        assert!(muted.irq());
+        let resume = tick(2061, rate);
+        let output = |s: &mut Sound| {
+            s.enable(resume);
+            s.advance(tick(2068, rate), &ram);
+            let mut pcm = Vec::new();
+            s.drain(&mut pcm);
+            pcm
+        };
+        let expected = output(&mut live);
+        assert!(!expected.is_empty());
+        assert_eq!(output(&mut muted), expected);
+    }
+}
+
+#[test]
 fn sound_pause_rate_change_and_reset_keep_the_output_timeline() {
     let mut s = Sound::default();
     s.enable(0);
