@@ -9,6 +9,7 @@ SECTIONS {
   .fast : ALIGN(4) {
     __fast_start = .;
     *(.text.*Interpreter*run_batch_inner*)
+    ASSERT(. > __fast_start, "the interpreter is missing from .fast")
     *(.text.*rv32*runtime*Engine*run_batch* .text.*rv32*runtime*Engine*invoke*)
     *(.text.*rv32*runtime*Engine*lookup* .text.*rv32*runtime*Engine*probe*)
     *(.text.*rv32*runtime*Engine*publish* .text.*rv32*runtime*Engine*sync*)
@@ -30,10 +31,9 @@ SECTIONS {
     *(.text.*x86*cpu*Cpu*update_flat* .text.*x86*cpu*Cpu*materialize_flags* .text.*x86*cpu*Cpu*set_flag*)
     *(.text.memcpy .text.memset .text.*compiler_builtins*memcpy* .text.*compiler_builtins*memset*)
     . = ALIGN(4);
-    __fast_end = .;
-  } > SRAM AT > PSRAM
+    PROVIDE(__fast_end = .);
+  } > SRAM AT > FAST_IMAGE
   __fast_load = LOADADDR(.fast);
-  ASSERT(SIZEOF(.fast) > 128K, "the interpreter is missing from .fast")
   .text : { *(.text .text.*) } > PSRAM
   .rodata : { *(.rodata .rodata.* .srodata .srodata.*) } > PSRAM
   .data : { *(.data .data.* .sdata .sdata.*) . = ALIGN(4); } > PSRAM

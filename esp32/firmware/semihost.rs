@@ -58,11 +58,12 @@ pub fn disk_sectors() -> u64 {
     (semihost(SYS_FLEN, &[disk]) / SECTOR_SIZE) as u64
 }
 
-pub fn save(name: &[u8], parts: &[&[u8]]) {
+pub fn save(name: &[u8], emit: impl FnOnce(&mut dyn FnMut(&[u8]))) {
     let file = open(name, 5).expect("output file");
-    for part in parts {
-        semihost(SYS_WRITE, &[file, part.as_ptr() as usize, part.len()]);
-    }
+    emit(&mut |part| {
+        let left = semihost(SYS_WRITE, &[file, part.as_ptr() as usize, part.len()]);
+        assert_eq!(left, 0, "short write");
+    });
 }
 
 /// The image is opened read-only; `Disk::frozen` keeps guest writes in RAM.

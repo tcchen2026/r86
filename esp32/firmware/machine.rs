@@ -17,7 +17,7 @@ mod pc;
 #[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 extern "C" fn firmware_main() -> ! {
-    pc::run()
+    pc::run(|_, _| {})
 }
 
 #[cfg(not(target_os = "none"))]

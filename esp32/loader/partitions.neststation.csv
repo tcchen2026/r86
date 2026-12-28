@@ -1,0 +1,5 @@
+# P4 v3.2 with 16 MiB flash. Preserve the factory layout for app-only updates.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  24K,
+phy_init, data, phy,     0xf000,  4K,
+factory,  app,  factory, 0x10000, 6M,

@@ -74,6 +74,11 @@ impl VgaRows<'_> {
         &data[..self.row_bytes.min(data.len())]
     }
 
+    #[inline]
+    pub fn rgba(&self, y: u16, row: &mut [[u8; 4]]) {
+        self.decoder.decode(self.row(y), row, |rgba| rgba);
+    }
+
     /// Visible rows as one byte range, including any inter-row pitch.
     /// Return the pitch and visible bytes per row for a detached snapshot.
     pub fn span(&self, rows: core::ops::Range<u16>) -> (&[u8], usize, usize) {
@@ -119,6 +124,13 @@ impl RowDecoder {
                 out[n..].fill(pack(palette[0]));
             }
             Self::Planar(palette) => {
+                let color = |i: usize| pack(palette[i]);
+                #[cfg(feature = "neststation")]
+                let color = {
+                    // Pack 16 RGB565 entries per line on the LCD worker.
+                    let table: [P; 16] = core::array::from_fn(color);
+                    move |i: usize| table[i]
+                };
                 // Spread each plane byte across eight nibbles, MSB first.
                 const BITS: [u32; 256] = {
                     let mut bits = [0; 256];
@@ -137,7 +149,7 @@ impl RowDecoder {
                         | (BITS[c as usize] << 2)
                         | (BITS[d as usize] << 3);
                     for pixel in group {
-                        *pixel = pack(palette[(indices >> 28) as usize]);
+                        *pixel = color((indices >> 28) as usize);
                         indices <<= 4;
                     }
                 }
@@ -1207,7 +1219,7 @@ impl PcVga {
                 let rows = self.graphics_rows_for(info);
                 let (pixels, _) = out[..needed].as_chunks_mut::<4>();
                 for (y, row) in pixels.chunks_exact_mut(usize::from(info.width)).enumerate() {
-                    rows.decoder.decode(rows.row(y as u16), row, |rgba| rgba);
+                    rows.rgba(y as u16, row);
                 }
             }
             _ => {}

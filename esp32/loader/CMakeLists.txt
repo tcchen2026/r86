@@ -1,4 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
 set(COMPONENTS main)
+if(R86_NESTSTATION)
+    list(APPEND COMPONENTS esp_lcd esp_adc esp_driver_sdmmc fatfs)
+    set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.neststation")
+    if(R86_AUTORUN)
+        list(APPEND SDKCONFIG_DEFAULTS sdkconfig.flash)
+    endif()
+endif()
+# ESP-IDF picks up bootloader_components for the second stage. The serial
+# build runs the same clock transition in the application instead.
+if(IDF_TARGET STREQUAL "esp32p4" AND NOT R86_AUTORUN)
+    list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/bootloader_components/p4_startup")
+    list(APPEND COMPONENTS p4_startup)
+endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(r86_loader)

@@ -1,6 +1,5 @@
-# Loaded into SRAM over the serial port; nothing is programmed into flash.
+# Serial RAM loader by default. Only neststation-flash overrides this choice.
 CONFIG_APP_BUILD_TYPE_RAM=y
-CONFIG_APP_BUILD_TYPE_PURE_RAM_APP=n
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MEMTEST=n

@@ -8,18 +8,33 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
 
-// PSRAM: 1,792 KiB at 64 KiB for the linker script, then these regions and the
-// stack, which the loader puts at 0x52_0000, 640 KiB long. The guest gets the rest.
+#[cfg(feature = "neststation")]
+#[path = "neststation.rs"]
+mod neststation;
+
+// The linker script starts at 64 KiB. The P4 keeps 896 KiB of resident
+// code and data. The SRAM load image occupies the start of the heap
+// only until _start copies it, before Rust can allocate.
 const PSRAM: usize = if cfg!(feature = "esp32p4") {
     0x4800_0000
 } else {
     0x5000_0000
 };
-pub const HEAP: usize = PSRAM + 0x1d_0000;
-pub const HEAP_BYTES: usize = 0x35_0000;
-const CODE: usize = PSRAM + 0x5c_0000;
+pub const HEAP: usize = PSRAM
+    + if cfg!(feature = "esp32p4") {
+        0x0f_0000
+    } else {
+        0x1d_0000
+    };
+pub const GUEST: usize = PSRAM
+    + if cfg!(feature = "esp32p4") {
+        7 << 20
+    } else {
+        0x7c_0000
+    };
 const CODE_BYTES: usize = 2 << 20;
-pub const GUEST: usize = PSRAM + 0x7c_0000;
+const CODE: usize = GUEST - CODE_BYTES;
+pub const HEAP_BYTES: usize = CODE - (640 << 10) - HEAP; // Stack below the arena.
 
 /// `struct host` of `esp32/loader/main/app.c`.
 #[repr(C)]
@@ -34,6 +49,14 @@ struct Host {
     guest_mib: u32,
     /// `run.txt` and `keys.txt`: address and length.
     files: [(*const u8, usize); 2],
+    #[cfg(feature = "neststation")]
+    micros: extern "C" fn() -> u32,
+    #[cfg(feature = "neststation")]
+    input: extern "C" fn() -> u32,
+    #[cfg(feature = "neststation")]
+    ready: extern "C" fn() -> bool,
+    #[cfg(feature = "neststation")]
+    submit: extern "C" fn(*const (), extern "C" fn(*const (), *mut u16)),
 }
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(null::<Host>() as *mut Host);
@@ -64,6 +87,58 @@ global_asm!(
     "tail loader_main",
 );
 
+// The P4 supports unaligned word loads and stores in both RAM regions.
+// Copy one VGA snapshot or small struct without an alignment prologue.
+// a0 stays the return value. The two tails touch only the requested bytes.
+#[cfg(feature = "neststation")]
+global_asm!(
+    r#"
+    .section .text.memcpy,"ax",@progbits
+    .align 2
+    .globl memcpy
+    .type memcpy,@function
+memcpy:
+    mv a3,a0
+    li t3,16
+    bltu a2,t3,2f
+1:
+    lw t0,0(a1)
+    lw t1,4(a1)
+    lw t2,8(a1)
+    lw a4,12(a1)
+    addi a2,a2,-16
+    addi a1,a1,16
+    sw t0,0(a3)
+    sw t1,4(a3)
+    sw t2,8(a3)
+    sw a4,12(a3)
+    addi a3,a3,16
+    bgeu a2,t3,1b
+2:
+    li t3,4
+    bltu a2,t3,4f
+3:
+    lw a4,0(a1)
+    addi a2,a2,-4
+    addi a1,a1,4
+    sw a4,0(a3)
+    addi a3,a3,4
+    bgeu a2,t3,3b
+4:
+    beqz a2,6f
+5:
+    lbu a4,0(a1)
+    addi a2,a2,-1
+    addi a1,a1,1
+    sb a4,0(a3)
+    addi a3,a3,1
+    bnez a2,5b
+6:
+    ret
+    .size memcpy, .-memcpy
+"#
+);
+
 #[unsafe(no_mangle)]
 extern "C" fn loader_main(host: *const Host) -> ! {
     unsafe extern "C" {
@@ -74,7 +149,13 @@ extern "C" fn loader_main(host: *const Host) -> ! {
     // `_start` wrote this code through the data cache.
     let (start, end) = (&raw const __fast_start, &raw const __fast_end);
     (self::host().publish)(start, end as usize - start as usize);
-    crate::pc::run()
+    #[cfg(feature = "neststation")]
+    {
+        let mut panel = neststation::Panel::default();
+        crate::pc::run(|machine, live| panel.poll(machine, live))
+    }
+    #[cfg(not(feature = "neststation"))]
+    crate::pc::run(|_, _| {})
 }
 
 pub struct Console;
@@ -105,11 +186,9 @@ pub fn disk_sectors() -> u64 {
 }
 
 /// Sends the frame to the serial port. Guest RAM is too large for it.
-pub fn save(name: &[u8], parts: &[&[u8]]) {
+pub fn save(name: &[u8], emit: impl FnOnce(&mut dyn FnMut(&[u8]))) {
     if name != b"ram.bin\0" {
-        for part in parts {
-            (host().save)(name.as_ptr(), part.as_ptr(), part.len());
-        }
+        emit(&mut |part| (host().save)(name.as_ptr(), part.as_ptr(), part.len()));
     }
 }
 

@@ -1,6 +1,6 @@
 //! The PC of `pc.rs` on an ESP32-S31, or on an ESP32-P4 with the `esp32p4`
-//! feature. The RAM-only loader in `esp32/loader` copies this program to its
-//! linker script's address and calls `_start` with its services; see
+//! feature. The loader in `esp32/loader` places this program at its linked
+//! address in PSRAM and calls `_start` with its services. See
 //! `esp32/build.sh` and `esp32/board.py`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
