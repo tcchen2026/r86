@@ -619,9 +619,16 @@ pub trait Bus {
         false
     }
 
-    /// Valid cache tokens for page-bounded REP operations. Implementations
-    /// may decline aliases/overlap; callers then retain element ordering.
-    fn copy_backing_tokens(&mut self, _src: BackingToken, _dst: BackingToken, _len: u32) -> bool {
+    /// Copy a page-bounded forward REP MOVS run of `len` bytes, one
+    /// `width`-byte element at a time. Preserve the effect of earlier
+    /// stores on later loads or return false before copying any bytes.
+    fn copy_backing_tokens(
+        &mut self,
+        _src: BackingToken,
+        _dst: BackingToken,
+        _len: u32,
+        _width: u8,
+    ) -> bool {
         false
     }
 

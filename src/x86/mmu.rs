@@ -435,12 +435,13 @@ pub(super) fn current_read_backing<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
     linear: LinearAddr,
+    len: u32,
     access: AccessKind,
 ) -> Option<BackingToken> {
     if !bus.linear_translation_cache_enabled() || access != AccessKind::Read {
         return None;
     }
-    cpu.cached_current_read_translation(linear)
+    cpu.cached_current_scalar(linear, len, false)
 }
 
 #[inline(always)]
@@ -448,11 +449,12 @@ fn current_write_backing<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
     linear: LinearAddr,
+    len: u32,
 ) -> Option<BackingToken> {
     if !bus.linear_translation_cache_enabled() {
         return None;
     }
-    cpu.cached_current_write_translation(linear)
+    cpu.cached_current_scalar(linear, len, true)
 }
 
 fn cached_read_backing<B: Bus>(
@@ -1009,14 +1011,15 @@ pub(crate) fn try_cached_copy<B: Bus>(
     src: LinearAddr,
     dst: LinearAddr,
     len: u32,
+    width: u8,
 ) -> bool {
-    let Some(src) = current_read_backing(cpu, bus, src, AccessKind::Read) else {
+    let Some(src) = current_read_backing(cpu, bus, src, 1, AccessKind::Read) else {
         return false;
     };
-    let Some(dst) = current_write_backing(cpu, bus, dst) else {
+    let Some(dst) = current_write_backing(cpu, bus, dst, 1) else {
         return false;
     };
-    bus.copy_backing_tokens(src, dst, len)
+    bus.copy_backing_tokens(src, dst, len, width)
 }
 
 pub(crate) fn try_cached_repeat<B: Bus>(
@@ -1027,7 +1030,7 @@ pub(crate) fn try_cached_repeat<B: Bus>(
     value: u32,
     units: u32,
 ) -> bool {
-    let Some(dst) = current_write_backing(cpu, bus, dst) else {
+    let Some(dst) = current_write_backing(cpu, bus, dst, 1) else {
         return false;
     };
     bus.fill_backing_token(dst, width, value, units)
@@ -1180,7 +1183,7 @@ pub fn read_linear_u8<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u8, Fault> {
-    if let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+    if let Some(backing) = current_read_backing(cpu, bus, linear, 1, access) {
         return Ok(bus.read_backing_token_u8(backing));
     }
     read_linear_u8_miss(cpu, bus, linear, access, AccessPriv::from_cpl(cpu.cpl()))
@@ -1210,6 +1213,7 @@ pub fn read_linear_u8_at_priv<B: Bus>(
 }
 
 // Device miss handling must not add saved registers to ordinary cache hits.
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn read_linear_u8_miss<B: Bus>(
     cpu: &mut Cpu,
@@ -1239,10 +1243,10 @@ pub fn read_linear_u16<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u16, Fault> {
-    let same_page = same_linear_page(linear, 2);
-    if same_page && let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+    if let Some(backing) = current_read_backing(cpu, bus, linear, 2, access) {
         return Ok(bus.read_backing_token_u16(backing));
     }
+    let same_page = same_linear_page(linear, 2);
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
     read_linear_u16_slow(cpu, bus, linear, access, priv_, same_page)
 }
@@ -1271,6 +1275,7 @@ pub fn read_linear_u16_at_priv<B: Bus>(
     read_linear_u16_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn read_linear_u16_slow<B: Bus>(
     cpu: &mut Cpu,
@@ -1313,10 +1318,10 @@ pub fn read_linear_u32<B: Bus>(
     linear: LinearAddr,
     access: AccessKind,
 ) -> Result<u32, Fault> {
-    let same_page = same_linear_page(linear, 4);
-    if same_page && let Some(backing) = current_read_backing(cpu, bus, linear, access) {
+    if let Some(backing) = current_read_backing(cpu, bus, linear, 4, access) {
         return Ok(bus.read_backing_token_u32(backing));
     }
+    let same_page = same_linear_page(linear, 4);
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
     read_linear_u32_slow(cpu, bus, linear, access, priv_, same_page)
 }
@@ -1330,9 +1335,7 @@ pub(crate) fn read_linear_rmw_u32<B: Bus>(
     bus: &mut B,
     linear: LinearAddr,
 ) -> Result<u32, Fault> {
-    if same_linear_page(linear, 4)
-        && let Some(backing) = current_write_backing(cpu, bus, linear)
-    {
+    if let Some(backing) = current_write_backing(cpu, bus, linear, 4) {
         return Ok(bus.read_backing_token_u32(backing));
     }
     read_linear_rmw_u32_miss(cpu, bus, linear, AccessPriv::from_cpl(cpu.cpl()))
@@ -1419,6 +1422,7 @@ pub(crate) fn read_system_descriptor<B: Bus>(
     Ok((low, read_linear_u32_at_priv(cpu, bus, next, access, priv_)?))
 }
 
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn read_linear_u32_slow<B: Bus>(
     cpu: &mut Cpu,
@@ -1485,7 +1489,7 @@ pub fn write_linear_u8<B: Bus>(
     linear: LinearAddr,
     value: u8,
 ) -> Result<(), Fault> {
-    if let Some(backing) = current_write_backing(cpu, bus, linear) {
+    if let Some(backing) = current_write_backing(cpu, bus, linear, 1) {
         return write_probed_cached_ram_u8(cpu, bus, backing, value);
     }
     write_linear_u8_miss(cpu, bus, linear, value, AccessPriv::from_cpl(cpu.cpl()))
@@ -1579,10 +1583,10 @@ pub fn write_linear_u16<B: Bus>(
     linear: LinearAddr,
     value: u16,
 ) -> Result<(), Fault> {
-    let same_page = same_linear_page(linear, 2);
-    if same_page && let Some(backing) = current_write_backing(cpu, bus, linear) {
+    if let Some(backing) = current_write_backing(cpu, bus, linear, 2) {
         return write_probed_cached_ram_u16(cpu, bus, backing, value);
     }
+    let same_page = same_linear_page(linear, 2);
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
     write_linear_u16_slow(cpu, bus, linear, value, priv_, same_page)
 }
@@ -1681,10 +1685,10 @@ pub fn write_linear_u32<B: Bus>(
     linear: LinearAddr,
     value: u32,
 ) -> Result<(), Fault> {
-    let same_page = same_linear_page(linear, 4);
-    if same_page && let Some(backing) = current_write_backing(cpu, bus, linear) {
+    if let Some(backing) = current_write_backing(cpu, bus, linear, 4) {
         return write_probed_cached_ram_u32(cpu, bus, backing, value);
     }
+    let same_page = same_linear_page(linear, 4);
     let priv_ = AccessPriv::from_cpl(cpu.cpl());
     write_linear_u32_slow(cpu, bus, linear, value, priv_, same_page)
 }
@@ -1724,7 +1728,7 @@ pub(crate) fn write_qword_in_page<B: Bus>(
     value: u64,
 ) -> Result<(), Fault> {
     debug_assert!(same_linear_page(linear, 8));
-    if let Some(backing) = current_write_backing(cpu, bus, linear) {
+    if let Some(backing) = current_write_backing(cpu, bus, linear, 1) {
         write_probed_cached_ram_u32(cpu, bus, backing, value as u32)?;
         return write_probed_cached_ram_u32(cpu, bus, backing.advance(4), (value >> 32) as u32);
     }

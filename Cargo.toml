@@ -47,10 +47,12 @@ jit-capacity = ["host", "jit"]
 # Thumb-2 backend for Armv7-M/Armv8-M Mainline cores (Cortex-M33 class). On
 # 32-bit ARM targets it replaces the ARMv6K backend.
 jit-t32 = ["jit"]
-# RV32 backend for ESP32-S31 and ESP32-P4 v3 cores (IMC, Zba, Zbb, Zcb).
+# RV32 backend for ESP32-S31 and ESP32-P4 v3.1+ (IMC, Zba, Zbb, Zcb).
 jit-rv32 = ["jit"]
 # Memory map of the ESP32-P4 instead of the ESP32-S31 for `r86-esp32`.
 esp32p4 = ["jit-rv32"]
+# OSPTEK NestStation display, SD card and controls on the P4.
+neststation = ["esp32p4", "clock-rate"]
 # The backend's differential tests as a bare-metal program; see esp32/check.sh.
 jit-rv32-check = ["jit-rv32", "machine"]
 # Standalone, non-production FPGA instruction-set experiment.
@@ -175,7 +177,7 @@ required-features = ["mcu", "jit-rv32"]
 test = false
 bench = false
 
-# The same PC on an ESP32-S31 or ESP32-P4, from RAM; see esp32/build.sh.
+# The same PC on ESP32-S31 and ESP32-P4. See esp32/build.sh.
 [[bin]]
 name = "r86-esp32"
 path = "esp32/firmware/board.rs"

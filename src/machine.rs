@@ -2948,6 +2948,16 @@ impl HostBus {
             if self.static_ram(addr.0, end) {
                 return PhysRegionKind::Ram;
             }
+            // firmware_with_ram fixes both legacy windows. A crossing or
+            // BAR overlay must still split instead of becoming a RAM grant.
+            if cfg!(feature = "neststation") && self.firmware_mode {
+                if addr.0 >= 0x000a_0000 && end <= 0x000c_0000 {
+                    return PhysRegionKind::Mmio;
+                }
+                if addr.0 >= 0x000c_0000 && end <= 0x0010_0000 {
+                    return PhysRegionKind::Rom;
+                }
+            }
         }
         self.regions.classify(addr, len)
     }
@@ -4915,9 +4925,28 @@ impl Bus for HostBus {
         })
     }
 
-    fn copy_backing_tokens(&mut self, src: BackingToken, dst: BackingToken, len: u32) -> bool {
+    fn copy_backing_tokens(
+        &mut self,
+        src: BackingToken,
+        dst: BackingToken,
+        len: u32,
+        width: u8,
+    ) -> bool {
         if Self::phys_ranges_overlap(PhysAddr(src.0), PhysAddr(dst.0), len) {
-            return false;
+            // Forward REP MOVS can read data written by an earlier element.
+            // A destination less than one element ahead would overwrite
+            // unread bytes of that element. Leave it to the scalar loop.
+            if !cfg!(feature = "esp32p4") || dst.0.wrapping_sub(src.0) < u64::from(width) {
+                return false;
+            }
+            // SAFETY: both tokens cover the current page-bounded run. The
+            // writable one excludes code watches and tracked tables.
+            let src = src.0 as *const u8;
+            let dst = dst.0 as *mut u8;
+            for i in 0..len as usize {
+                unsafe { *dst.add(i) = *src.add(i) };
+            }
+            return true;
         }
         // A writable cache grant excludes code watches and tracked tables.
         unsafe {
@@ -14279,6 +14308,62 @@ mod host_bus_tests {
                 assert_eq!(bus.read_phys_u32(PhysAddr(0xe0002ffc)).unwrap(), 0);
             }
         }
+    }
+
+    #[test]
+    fn rep_movsd_overlapping_dwords_load_before_storing() {
+        let mut bus = HostBus::new(0x8000);
+        bus.ram[0x2000..0x2003].copy_from_slice(&[0x67, 0xf3, 0xa5]);
+        for dst in [7usize, 9, 10, 11, 12, 13, 16] {
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x2000, 0);
+            cpu.set_reg(Reg32::Esi, 0x4008);
+            cpu.set_reg(Reg32::Edi, 0x4000 + dst as u32);
+            cpu.set_reg(Reg32::Ecx, 8);
+            let mut expected: [u8; 48] = core::array::from_fn(|i| i as u8);
+            bus.ram[0x4000..0x4030].copy_from_slice(&expected);
+            for offset in (0..32).step_by(4) {
+                expected.copy_within(8 + offset..12 + offset, dst + offset);
+            }
+            assert_eq!(
+                Interpreter::step(&mut cpu, &mut bus),
+                Ok(StepOutcome::Running)
+            );
+            assert_eq!(&bus.ram[0x4000..0x4030], &expected, "destination {dst}");
+            assert_eq!(cpu.reg(Reg32::Ecx), 0);
+        }
+    }
+
+    #[test]
+    fn rep_movsb_address16_wraps_si_and_copies_overlapping_bytes_in_order() {
+        let mut bus = HostBus::new(0x20000);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x2000, 0);
+        bus.ram[0x2000..0x2006].copy_from_slice(&[0x67, 0xf3, 0xa4, 0x67, 0xf3, 0xa4]);
+        for i in 0..16 {
+            bus.ram[(0xfff8 + i) & 0xffff] = i as u8 + 1;
+        }
+        cpu.set_reg(Reg32::Esi, 0x1111_fff8);
+        cpu.set_reg(Reg32::Edi, 0x2222_4ffc);
+        cpu.set_reg(Reg32::Ecx, 0x3333_0010);
+        assert_eq!(
+            Interpreter::step(&mut cpu, &mut bus),
+            Ok(StepOutcome::Running)
+        );
+        assert_eq!(cpu.reg(Reg32::Esi), 0x1111_0008);
+        assert_eq!(cpu.reg(Reg32::Edi), 0x2222_500c);
+        assert_eq!(cpu.reg(Reg32::Ecx), 0x3333_0000);
+        assert!(bus.ram[0x4ffc..0x500c].iter().copied().eq(1..=16));
+
+        // Every load must see the preceding store, including across 0x5000.
+        cpu.set_reg(Reg32::Esi, 0x4ffc);
+        cpu.set_reg(Reg32::Edi, 0x4ffd);
+        cpu.set_reg(Reg32::Ecx, 15);
+        assert_eq!(
+            Interpreter::step(&mut cpu, &mut bus),
+            Ok(StepOutcome::Running)
+        );
+        assert_eq!(&bus.ram[0x4ffc..0x500c], &[1; 16]);
     }
 
     #[test]

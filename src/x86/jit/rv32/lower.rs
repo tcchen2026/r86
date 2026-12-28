@@ -1,20 +1,20 @@
 //! i386 -> RV32 block lowering.
 //!
-//! Every guest access needs a software TLB probe, and RISC-V has no flags
-//! register; those two facts shape this backend.
+//! Every guest access requires a software TLB grant. RISC-V has no flags
+//! register, so the backend carries the operands of pending flags.
 //!
 //! Registers: x8..x10 are the probe's scratch, because most 16-bit encodings
 //! reach only x8..x15. EAX, ECX, EDX, ESI and EDI take the rest of that range;
 //! EBX, ESP and EBP live outside it. The invocation budget, TLB and dispatch
-//! table bases stay in registers, so a block touches the [`Frame`] only for
-//! segments that are not flat and for system state.
+//! table bases stay in registers. A native invocation keeps validated stack
+//! spans on its own host stack. The [`Frame`] holds segments and system state.
 //!
 //! Flags are deferred. A writer whose flags are needed saves its left operand
 //! and result (`LHS`, `RESULT`, plus `EXTRA` for a carry-in, a shift count or
 //! individually replaced flags); the compiler tracks which operation they came
 //! from. `KIND` holds that fact in a register only where blocks meet. A
-//! conditional branch then compares the saved operands directly, and [`status`]
-//! computes EFLAGS for the rare consumer that needs all of them.
+//! conditional branch can compare saved operands directly. Full consumers
+//! use the shared stubs or [`status`] for less common operations.
 //!
 //! A TLB miss, unsupported segment or other slow case leaves before the
 //! instruction, with the flag record of that point. Native code writes guest
@@ -41,7 +41,7 @@ const T0: Reg = Reg(8);
 const T1: Reg = Reg(9);
 const T2: Reg = Reg(10);
 const T3: Reg = Reg(5);
-/// Scratch that guards and flag evaluation leave alone.
+/// Scratch preserved by scalar guards and flag evaluation.
 const T4: Reg = Reg(6);
 const T5: Reg = Reg(7);
 /// EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI.
@@ -95,9 +95,8 @@ pub const TABLE_BITS: u8 = 13;
 
 // ----- Deferred flags -----
 
-// Operation of a flag record: `kind & 31` is operation * 3 + width, with width
-// 0, 1, 2 for 32, 16 and 8 bits. Narrow operands and results are kept in the
-// high bits, so signs, carries and zero tests need no width.
+// Bits 0..1 count the bytes below a top-aligned result. Bits 2..5
+// identify the operation. Signs, carries and zero tests need no width.
 /// RESULT holds the status bits themselves.
 const EXPLICIT: u32 = 0;
 const LOGIC: u32 = 1;
@@ -112,9 +111,10 @@ const SHL: u32 = 6;
 const SHR: u32 = 7;
 const SAR: u32 = 8;
 /// EXTRA bit 0, 1 or 2 replaces CF, OF or ZF. Only for LOGIC, ADD and SUB.
-const NEW_CF: u32 = 1 << 5;
-const NEW_OF: u32 = 1 << 6;
-const NEW_ZF: u32 = 1 << 7;
+const REPLACED: u32 = 6;
+const NEW_CF: u32 = 1 << REPLACED;
+const NEW_OF: u32 = NEW_CF << 1;
+const NEW_ZF: u32 = NEW_CF << 2;
 
 const CF: u32 = 1;
 const AF: u32 = 0x10;
@@ -123,21 +123,16 @@ const SF: u32 = 0x80;
 const OF: u32 = 0x800;
 
 const fn kind(operation: u32, bits: u8) -> u32 {
-    operation * 3
-        + match bits {
-            32 => 0,
-            16 => 1,
-            _ => 2,
-        }
+    operation << 2 | ((32 - bits as u32) >> 3)
 }
 
 const fn operation(kind: u32) -> u32 {
-    (kind & 31) / 3
+    (kind >> 2) & 15
 }
 
 /// How far a narrow value is shifted towards bit 31.
 const fn alignment(kind: u32) -> u8 {
-    [0, 16, 24][(kind & 31) as usize % 3]
+    ((kind & 3) << 3) as u8
 }
 
 /// EFLAGS status bits of a flag record.
@@ -201,7 +196,6 @@ pub extern "C" fn status(lhs: u32, result: u32, extra: u32, kind: u32) -> u32 {
 #[repr(C, align(8))]
 #[derive(Clone, Debug)]
 pub struct Frame {
-    pub regs: [u32; 8],
     pub eip: u32,
     /// The flag record at entry and exit; see [`status`].
     pub lhs: u32,
@@ -226,19 +220,20 @@ pub struct Frame {
     pub dispatch: u32,
     /// Address of [`status`] for generated code.
     pub status: u32,
-    /// `extern "C" fn(*mut Frame, segment, selector) -> bool` loads a data
-    /// segment and its view here, or changes nothing. Used by 16-bit code.
+    /// `extern "C" fn(*mut Frame, segment, selector) -> u32` refreshes a
+    /// data segment and its view here, or returns zero without changing it.
     pub load_segment: u32,
-    /// Its CPU and bus.
+    /// The shared entry and exit load and store Cpu::regs directly.
+    /// Segment helpers may borrow the CPU but never observe those registers.
     pub cpu: u32,
     pub bus: u32,
-    pub bases: [u32; 5],
-    /// Inclusive [low, high] offsets of ES/SS/DS/FS/GS, for reads and then
+    pub bases: [u32; 6],
+    /// Inclusive [low, high] offsets by SegmentReg, for reads and then
     /// writes. [1, 0] admits no access.
-    pub bounds: [[[u32; 2]; 5]; 2],
-    /// For 16-bit code: the exclusive end of each range from offset 0. Zero
-    /// admits no access; an expand-down segment goes to the interpreter.
-    pub ends: [[u32; 5]; 2],
+    pub bounds: [[[u32; 2]; 6]; 2],
+    /// Exclusive ends for 16-bit offsets in 16-bit code. Zero admits no
+    /// access. A 67h override uses both bounds, including expand-down ranges.
+    pub ends: [[u32; 6]; 2],
     /// Shared interpreter's POPFD writable bits; bit 9 also qualifies CLI/STI.
     pub popf_mask: u32,
     /// Segment selectors, indexed by SegmentReg; PUSH stores only their low word.
@@ -251,7 +246,6 @@ pub struct Frame {
 impl Default for Frame {
     fn default() -> Self {
         Self {
-            regs: [0; 8],
             eip: 0,
             lhs: 0,
             result: 0,
@@ -269,9 +263,9 @@ impl Default for Frame {
             load_segment: 0,
             cpu: 0,
             bus: 0,
-            bases: [0; 5],
-            bounds: [[[1, 0]; 5]; 2],
-            ends: [[0; 5]; 2],
+            bases: [0; 6],
+            bounds: [[[1, 0]; 6]; 2],
+            ends: [[0; 6]; 2],
             popf_mask: 0,
             selectors: [0; 6],
             quiet: 0,
@@ -292,44 +286,26 @@ const ROW_MASK: u32 = ((1 << LINEAR_TRANSLATION_CACHE_BITS) - 1) << 4;
 const TAG: i32 = 8;
 const WRITE_TAG: i32 = 12;
 
-pub(super) const DATA_SEGMENTS: [SegmentReg; 5] = [
-    SegmentReg::Es,
-    SegmentReg::Ss,
-    SegmentReg::Ds,
-    SegmentReg::Fs,
-    SegmentReg::Gs,
-];
-
 impl Frame {
-    /// Refresh the view of each segment in `changed`, by its register number.
-    pub(super) fn set_segments(&mut self, cpu: &crate::x86::Cpu, changed: u8) {
-        for (index, segment) in DATA_SEGMENTS.into_iter().enumerate() {
-            if changed >> segment as u8 & 1 != 0 {
-                self.set_segment(cpu, index, segment);
-            }
-        }
-        if changed != 0 {
-            use SegmentReg::{Cs, Ds, Es, Fs, Gs, Ss};
-            self.selectors =
-                [Es, Cs, Ss, Ds, Fs, Gs].map(|segment| u32::from(cpu.seg(segment).selector));
+    /// Refresh only segments whose cached descriptor changed.
+    pub(super) fn set_segments(&mut self, cpu: &crate::x86::Cpu, mut changed: u8) {
+        while changed != 0 {
+            let segment = SegmentReg::from_modrm_reg(changed.trailing_zeros() as u8);
+            self.set_segment(cpu, segment);
+            changed &= changed - 1;
         }
     }
 
-    fn set_segment(&mut self, cpu: &crate::x86::Cpu, index: usize, segment: SegmentReg) {
-        let (flat, flat_write) = cpu.jit_segment_masks();
-        let bit = 1 << segment as u32;
-        let (rights, base, low, high) = if index >= 3 {
-            // FS/GS retain their cached descriptor permissions. Those
-            // masks reject expand-down; the supported range starts at 0.
-            let (bases, limits, read, write) = cpu.jit_based_segments();
-            (
-                u32::from(read & bit != 0) | u32::from(write & bit != 0) << 1,
-                bases[index - 3],
-                0,
-                limits[index - 3],
-            )
-        } else if flat & flat_write & bit != 0 {
-            (3, 0, 0, u32::MAX)
+    #[inline(always)]
+    pub(super) fn set_segment(&mut self, cpu: &crate::x86::Cpu, segment: SegmentReg) {
+        let index = segment as usize;
+        let cache = cpu.seg(segment);
+        self.selectors[index] = u32::from(cache.selector);
+        let (rights, base, low, high) = if segment == SegmentReg::Cs {
+            // A CS override may read a present, readable code segment.
+            // Execute-only code and all writes go to the interpreter.
+            let read = cache.selector & !3 != 0 && cache.flags & 0x9a == 0x9a;
+            (u32::from(read), cache.base, 0, cache.limit)
         } else {
             cpu.jit_data_segment_range(segment)
         };
@@ -369,17 +345,26 @@ pub struct Shared {
     pub miss: usize,
 }
 
+const STACK_WORDS: usize = 32;
+
 // Byte distances from DISPATCH, checked by `shared`.
+const STACK_POP: i32 = -24;
+const STACK_PUSH: i32 = STACK_POP - 28;
+const SPLIT_STORE: i32 = STACK_PUSH - 2;
 /// Return at a block boundary; T0 is the next EIP.
 const MISS: i32 = 22;
 /// Return with T0 as the next EIP and T1 as the exit code.
 const LEAVE: i32 = MISS + 2;
 /// T0 = status bits of the record in LHS/RESULT/EXTRA/KIND. Changes only T0
 /// and RA.
-const EVALUATE: i32 = LEAVE + 92;
+const EVALUATE: i32 = LEAVE + 86;
 /// Load the selector in T5 into the segment in T4; T0 = 0 if the interpreter
 /// must do it. Changes only T0 and RA.
 const LOAD_SEGMENT: i32 = EVALUATE + 86;
+/// Evaluate only bit 0 for an unmodified carry from a preceding block.
+const CARRY: i32 = LOAD_SEGMENT + 84;
+/// Consume the lazy record, returning the status bits in T0.
+const MATERIALIZE: i32 = CARRY + 42;
 
 const SAVED: [Reg; 13] = [
     RA,
@@ -406,30 +391,268 @@ const RECORD: [(Reg, i32); 5] = [
     (BUDGET, field!(remaining)),
 ];
 
+// Private to one native invocation. The host ABI keeps SP 16-byte
+// aligned. Saved registers start at SP and helper calls grow below it.
+#[repr(C, align(16))]
+struct NativeStack {
+    saved: [u32; SAVED.len()],
+    spans: [StackSpan; 2],
+    split: [u32; STACK_WORDS],
+}
+
+// Reads and writes have independent grants. The split bounds are exact.
+#[repr(C)]
+struct StackSpan {
+    page: u32,
+    bias: u32,
+    low: u32,
+    high: u32,
+    bases: [u32; 4],
+}
+
+const NATIVE_BYTES: i32 = size_of::<NativeStack>() as i32;
+const SPLIT_BUFFER: i32 = offset_of!(NativeStack, split) as i32;
+
+// A short split uses a low base, two interior bases and a high base.
+// Equal outer bases let the generated block use T1 for the whole run.
+const STACK_BASES: [Reg; 4] = [T2, T1, T4, T3];
+const SCATTER: [Reg; 4] = [T0, T2, T3, T4];
+
+const fn span_offset(push: bool) -> i32 {
+    offset_of!(NativeStack, spans) as i32 + push as i32 * size_of::<StackSpan>() as i32
+}
+
+fn stack_fields(a: &mut Assembler, span: i32, regs: [Reg; 4], store: bool) {
+    for (i, reg) in regs.into_iter().enumerate() {
+        let slot = span + offset_of!(StackSpan, bases) as i32 + i as i32 * 4;
+        if store {
+            a.sw(reg, SP, slot);
+        } else {
+            a.lw(reg, SP, slot);
+        }
+    }
+}
+
+// T0 holds the low end for a PUSH or the last byte for a POP. A hit
+// covers every byte on the same page, even when the stack is moving.
+fn stack_hit(a: &mut Assembler, push: bool, split: Label, probe: Label) {
+    let span = span_offset(push);
+    let base = if push { T0 } else { ESP };
+    a.lw(T4, SP, span + offset_of!(StackSpan, page) as i32);
+    let last = if push {
+        a.addi(T3, ESP, -1);
+        T3
+    } else {
+        T0
+    };
+    a.bin(Bin::And, T2, base, PAGE);
+    a.bin(Bin::And, T3, last, PAGE);
+    a.branch(Cond::Ne, T2, T3, split);
+    a.branch(Cond::Ne, T2, T4, probe);
+    a.lw(T1, SP, span + offset_of!(StackSpan, bias) as i32);
+    a.bin(Bin::Add, T1, T1, base);
+    a.jr(RA, 0);
+}
+
+// Check the requested permission and return the current page bias.
+fn stack_page(a: &mut Assembler, page: Reg, bias: Reg, tag: Reg, write: bool, miss: Label) {
+    a.srli(bias, page, 8);
+    a.bin(Bin::And, bias, bias, ROW);
+    a.bin(Bin::Add, bias, bias, TLB);
+    a.lw(tag, bias, if write { WRITE_TAG } else { TAG });
+    a.lw(bias, bias, 0);
+    a.bin(Bin::Xor, tag, tag, TLB_STATE);
+    a.branch(Cond::Ne, tag, page, miss);
+}
+
+// Enter with the pages of the first and last bytes in T2 and T3.
+// No access occurs until both tags and permissions are known.
+fn stack_probe(a: &mut Assembler, push: bool, split: Label, probe: Label) {
+    let (base, end) = if push { (T0, ESP) } else { (ESP, T0) };
+    let span = span_offset(push);
+    // Only a split uses both bounds. Its high end is exclusive.
+    let low = span + offset_of!(StackSpan, low) as i32;
+    let high = span + offset_of!(StackSpan, high) as i32;
+    let miss = a.label();
+    let second = a.label();
+    let buffer = a.label();
+    let cache = a.label();
+    a.bind(split);
+    if !push {
+        a.addi(T0, T0, 1);
+    }
+    a.lw(T1, SP, low);
+    a.branch(Cond::Ne, T1, base, probe);
+    a.lw(T5, SP, high);
+    a.branch(Cond::Ne, T5, end, probe);
+    stack_fields(a, span, STACK_BASES, false);
+    a.jr(RA, 0);
+
+    a.bind(probe);
+    stack_page(a, T2, T1, T4, push, miss);
+    a.branch(Cond::Ne, T2, T3, second);
+    a.sw(T2, SP, span + offset_of!(StackSpan, page) as i32);
+    a.sw(T1, SP, span + offset_of!(StackSpan, bias) as i32);
+    a.bin(Bin::Add, T1, T1, base);
+    a.jr(RA, 0);
+
+    a.bind(miss);
+    // Long runs check T1. Short runs require unequal outer bases and
+    // a null low pointer. Equal zero tags are a valid hit on page zero.
+    a.li(T1, 0);
+    a.li(T2, 0);
+    a.li(T3, 1);
+    a.jr(RA, 0);
+
+    a.bind(second);
+    let valid = a.label();
+    // A wrap between dwords is valid. An individual dword extending
+    // beyond the SS limit still needs the interpreter's fault checks.
+    a.branch(Cond::Ne, T3, ZERO, valid);
+    a.andi(T4, ESP, 3);
+    a.branch(Cond::Ne, T4, ZERO, miss);
+    a.bind(valid);
+    stack_page(a, T3, T4, T2, push, miss);
+    a.bin(Bin::Add, T1, T1, base);
+    a.bin(Bin::Add, T4, T4, base);
+    let apart = a.label();
+    a.branch(Cond::Ne, T1, T4, apart);
+    a.mv(T2, T1);
+    a.mv(T3, T1);
+    a.jump_near(cache);
+    a.bind(apart);
+    a.andi(T5, ESP, 3);
+    a.branch(Cond::Ne, T5, ZERO, buffer);
+    a.bin(Bin::Sub, T5, end, base);
+    a.sltiu(T5, T5, STACK_BASES.len() as i32 * 4 + 1);
+    a.branch(Cond::Eq, T5, ZERO, buffer);
+    // Noncontiguous, aligned and at most four words. Choose the bases
+    // of offsets 4 and 8 according to the size of the low span.
+    a.addi(T5, base, 8);
+    a.bin(Bin::Sub, T5, T5, T3);
+    a.mv(T2, T1);
+    a.mv(T3, T4);
+    let first = a.label();
+    a.branch(Cond::Eq, T5, ZERO, cache);
+    a.branch(Cond::Lt, ZERO, T5, first);
+    a.mv(T4, T1);
+    a.jump_near(cache);
+    a.bind(first);
+    a.mv(T1, T4);
+    a.bind(cache);
+    a.sw(base, SP, low);
+    a.sw(end, SP, high);
+    stack_fields(a, span, STACK_BASES, true);
+    a.jr(RA, 0);
+
+    // Only a long or unaligned split across separate host spans needs
+    // scratch. Even aliases of one page use disjoint byte ranges.
+    a.bind(buffer);
+    a.bin(Bin::Sub, T2, T3, base);
+    a.bin(Bin::Sub, T3, T3, end);
+    a.bin(Bin::Add, T0, T4, T2);
+    a.mv(T4, T1);
+    a.addi(T1, SP, SPLIT_BUFFER);
+    if push {
+        // Low cannot be zero for a split. Reuse its four slots to
+        // record the pending scatter. ESP in T0 requests writeback.
+        a.sw(ZERO, SP, low);
+        stack_fields(a, span, SCATTER, true);
+        a.mv(T0, ESP);
+        a.mv(T3, T2);
+        a.jr(RA, 0);
+    } else {
+        copy_stack(a, false);
+    }
+}
+
+// T4 and T0 address the two RAM spans. T2 is the positive length of the
+// first, T3 the negative length of the second. T1 walks the scratch space.
+fn copy_stack(a: &mut Assembler, push: bool) {
+    let bytes = a.label();
+    let done = a.label();
+    a.andi(T5, ESP, 3);
+    a.branch(Cond::Ne, T5, ZERO, bytes);
+    for size in [4, 1] {
+        if size == 1 {
+            a.bind(bytes);
+        }
+        for (page, remaining, step) in [(T4, T2, -size), (T0, T3, size)] {
+            let next = a.label();
+            a.bind(next);
+            let (src, dst) = if push { (T1, page) } else { (page, T1) };
+            a.load(8 * size as u8, false, T5, src, 0);
+            a.store(8 * size as u8, T5, dst, 0);
+            a.addi(page, page, size);
+            a.addi(T1, T1, size);
+            a.addi(remaining, remaining, step);
+            a.branch(Cond::Ne, remaining, ZERO, next);
+        }
+        if size == 4 {
+            a.jump_near(done);
+        }
+    }
+    a.bind(done);
+    if !push {
+        // Both counters are zero, selecting direct loads from T1.
+        a.addi(T1, SP, SPLIT_BUFFER);
+    }
+    a.jr(RA, 0);
+}
+
 pub fn shared() -> Shared {
     let mut a = Assembler::new();
-    a.addi(SP, SP, -64);
+    a.addi(SP, SP, -NATIVE_BYTES);
     for (slot, reg) in SAVED.into_iter().enumerate() {
         a.sw(reg, SP, slot as i32 * 4);
     }
     a.mv(FRAME, Reg(10));
     a.mv(T3, Reg(11));
+    const REGS: i32 = core::mem::offset_of!(crate::x86::Cpu, regs) as i32;
+    a.lw(T2, FRAME, field!(cpu));
     for (index, reg) in GUESTS.into_iter().enumerate() {
-        a.lw(reg, FRAME, field!(regs) + index as i32 * 4);
+        a.lw(reg, T2, REGS + index as i32 * 4);
     }
     for (reg, slot) in RECORD {
         a.lw(reg, FRAME, slot);
     }
     a.lw(TLB, FRAME, field!(tlb));
     a.lw(TLB_STATE, FRAME, field!(tlb_state));
+    // The interpreter can revoke or replace any row between entries.
+    for push in [false, true] {
+        let span = span_offset(push);
+        // The TLB generation has nonzero low bits. A split cannot start at zero.
+        a.sw(TLB_STATE, SP, span + offset_of!(StackSpan, page) as i32);
+        a.sw(ZERO, SP, span + offset_of!(StackSpan, low) as i32);
+    }
     a.lw(TABLE, FRAME, field!(table));
     a.lw(DISPATCH, FRAME, field!(dispatch));
     a.lui(PAGE, -1);
     a.li(ROW, ROW_MASK);
     a.jr(T3, 0);
 
+    let push = a.label();
+    let pop = a.label();
+    let store = a.label();
+    let split_push = a.label();
+    let split_pop = a.label();
+    stack_probe(&mut a, true, split_push, push);
+    stack_probe(&mut a, false, split_pop, pop);
+    a.bind(store);
+    stack_fields(&mut a, span_offset(true), SCATTER, false);
+    copy_stack(&mut a, true);
+    let scatter = a.offset();
+    a.jump_near(store);
+    let pushes = a.offset();
+    stack_hit(&mut a, true, split_push, push);
+    let pops = a.offset();
+    stack_hit(&mut a, false, split_pop, pop);
+
     // T0 = next EIP; the flag record is complete in its registers.
     let dispatch = a.offset();
+    assert_eq!((scatter as i32 - dispatch as i32) * 2, SPLIT_STORE);
+    assert_eq!((pushes as i32 - dispatch as i32) * 2, STACK_PUSH);
+    assert_eq!((pops as i32 - dispatch as i32) * 2, STACK_POP);
     let miss = a.label();
     a.srli(T1, T0, 12);
     a.bin(Bin::Xor, T1, T1, T0);
@@ -437,8 +660,8 @@ pub fn shared() -> Shared {
     a.srli(T1, T1, 29 - TABLE_BITS);
     a.bin(Bin::Add, T1, T1, TABLE);
     a.lw(T2, T1, 0);
-    a.branch(Cond::Ne, T2, T0, miss);
     a.lw(T1, T1, 4);
+    a.branch(Cond::Ne, T2, T0, miss);
     a.jr(T1, 0);
     a.bind(miss);
     let miss = a.offset();
@@ -448,8 +671,9 @@ pub fn shared() -> Shared {
     assert_eq!(distance(&a), LEAVE);
     a.sw(T0, FRAME, field!(eip));
     a.sw(T1, FRAME, field!(exit));
+    a.lw(T2, FRAME, field!(cpu));
     for (index, reg) in GUESTS.into_iter().enumerate() {
-        a.sw(reg, FRAME, field!(regs) + index as i32 * 4);
+        a.sw(reg, T2, REGS + index as i32 * 4);
     }
     for (reg, slot) in RECORD {
         a.sw(reg, FRAME, slot);
@@ -457,7 +681,7 @@ pub fn shared() -> Shared {
     for (slot, reg) in SAVED.into_iter().enumerate() {
         a.lw(reg, SP, slot as i32 * 4);
     }
-    a.addi(SP, SP, 64);
+    a.addi(SP, SP, NATIVE_BYTES);
     a.jr(RA, 0);
     assert_eq!(distance(&a), EVALUATE);
 
@@ -480,9 +704,88 @@ pub fn shared() -> Shared {
         a.addi(SP, SP, 64);
         a.jr(RA, 0);
     };
+    let evaluate = a.label();
+    a.bind(evaluate);
     call(&mut a, field!(status), &[LHS, RESULT, EXTRA, KIND]);
     assert_eq!(distance(&a), LOAD_SEGMENT);
     call(&mut a, field!(load_segment), &[FRAME, T4, T5]);
+
+    // The caller already handled NEW_CF. Only T0 and RA may change.
+    assert_eq!(distance(&a), CARRY);
+    let explicit = a.label();
+    let arithmetic = a.label();
+    let subtract = a.label();
+    a.branch(Cond::Eq, KIND, ZERO, explicit);
+    a.sltiu(T0, KIND, kind(ADD, 32) as i32);
+    a.branch_near(Cond::Eq, T0, ZERO, arithmetic);
+    a.li(T0, 0);
+    a.jr(RA, 0);
+    a.bind(explicit);
+    a.mv(T0, RESULT);
+    a.jr(RA, 0);
+    a.bind(arithmetic);
+    a.sltiu(T0, KIND, kind(SUB, 32) as i32);
+    a.branch_near(Cond::Eq, T0, ZERO, subtract);
+    a.bin(Bin::Sltu, T0, RESULT, LHS);
+    a.jr(RA, 0);
+    a.bind(subtract);
+    a.sltiu(T0, KIND, kind(ADC, 32) as i32);
+    a.branch(Cond::Eq, T0, ZERO, evaluate);
+    a.bin(Bin::Sltu, T0, LHS, RESULT);
+    a.jr(RA, 0);
+
+    // Explicit consumers release the old record. Reuse it as scratch for
+    // plain LOGIC, ADD and SUB instead of spilling the caller's registers.
+    assert_eq!(distance(&a), MATERIALIZE);
+    let logic = a.label();
+    let sub = a.label();
+    let arithmetic_flags = a.label();
+    let common = a.label();
+    a.sltiu(T0, KIND, kind(ADC, 32) as i32);
+    a.branch(Cond::Eq, T0, ZERO, evaluate);
+    a.sltiu(T0, KIND, kind(ADD, 32) as i32);
+    a.branch_near(Cond::Ne, T0, ZERO, logic);
+    a.sltiu(T0, KIND, kind(SUB, 32) as i32);
+    a.branch_near(Cond::Eq, T0, ZERO, sub);
+    a.bin(Bin::Sub, EXTRA, RESULT, LHS);
+    a.bin(Bin::Sltu, T0, RESULT, LHS);
+    a.jump_near(arithmetic_flags);
+    a.bind(sub);
+    a.bin(Bin::Sub, EXTRA, LHS, RESULT);
+    a.bin(Bin::Sltu, T0, LHS, RESULT);
+    a.bind(arithmetic_flags);
+    // LHS ^ RHS ^ RESULT gives the carry or borrow into each bit. Its
+    // high bit differs from CF on signed overflow, bit 4 gives AF.
+    a.bin(Bin::Xor, LHS, LHS, RESULT);
+    a.bin(Bin::Xor, LHS, LHS, EXTRA);
+    a.srli(EXTRA, LHS, 31);
+    a.bin(Bin::Xor, EXTRA, EXTRA, T0);
+    a.slli(EXTRA, EXTRA, 11);
+    a.bin(Bin::Or, T0, T0, EXTRA);
+    // RV32 register shifts use the low five bits, hence (kind & 3) * 8.
+    a.slli(KIND, KIND, 3);
+    a.bin(Bin::Srl, LHS, LHS, KIND);
+    a.andi(LHS, LHS, AF as i32);
+    a.bin(Bin::Or, T0, T0, LHS);
+    a.jump_near(common);
+    a.bind(logic);
+    a.li(T0, 0);
+    a.slli(KIND, KIND, 3);
+    a.bind(common);
+    a.sltiu(EXTRA, RESULT, 1);
+    a.slli(EXTRA, EXTRA, 6);
+    a.bin(Bin::Or, T0, T0, EXTRA);
+    a.srli(EXTRA, RESULT, 24);
+    a.andi(EXTRA, EXTRA, SF as i32);
+    a.bin(Bin::Or, T0, T0, EXTRA);
+    a.bin(Bin::Srl, RESULT, RESULT, KIND);
+    a.andi(RESULT, RESULT, 255);
+    a.unary(Unary::Cpop, RESULT, RESULT);
+    a.andi(RESULT, RESULT, 1);
+    a.sltiu(RESULT, RESULT, 1);
+    a.slli(RESULT, RESULT, 2);
+    a.bin(Bin::Or, T0, T0, RESULT);
+    a.jr(RA, 0);
     Shared {
         code: a.finish(),
         dispatch,
@@ -539,8 +842,15 @@ fn supported(op: Op, facts: u32) -> bool {
     let code16 = facts & CODE16 != 0;
     // The stack address size is the code's own, for either operand size.
     let stack = |bits| code16 || bits == 32 && facts & (STACK_FACT | STACK32_FACT) != 0;
+    // 32-bit blocks specialize DS/ES/SS. FS and GS always use the live
+    // base and permissions in the frame, even when currently flat.
+    let load_segment = |seg| match seg {
+        SegmentReg::Fs | SegmentReg::Gs => true,
+        SegmentReg::Ds | SegmentReg::Es => code16,
+        _ => false,
+    };
     let near = |target: u32| !code16 || target <= facts >> 16;
-    let value = |value: Value| match value {
+    let writable = |value: Value| match value {
         Value::Memory { address, .. } => address.segment != SegmentReg::Cs,
         _ => true,
     };
@@ -557,12 +867,9 @@ fn supported(op: Op, facts: u32) -> bool {
         | Op::ClearInterrupt
         | Op::SetInterrupt => true,
         Op::Branch { target, .. } | Op::Loop { target, .. } => near(target),
-        Op::Mov { src, .. } | Op::Extend { src, .. } => value(src),
+        Op::Mov { .. } | Op::Extend { .. } | Op::Compare { .. } => true,
         Op::Store { address, .. } => address.segment != SegmentReg::Cs,
-        Op::Alu { kind, dst, src } => {
-            (dst.bits == 32 || !matches!(kind, Alu::Adc | Alu::Sbb)) && value(src)
-        }
-        Op::Compare { lhs, .. } => value(lhs),
+        Op::Alu { kind, dst, .. } => dst.bits == 32 || !matches!(kind, Alu::Adc | Alu::Sbb),
         Op::MemoryAlu {
             kind,
             address,
@@ -583,47 +890,36 @@ fn supported(op: Op, facts: u32) -> bool {
                     })
             ) && match dst {
                 Value::Register(_) => kind <= 4 || (kind <= 6 && count == Value::Immediate(1)),
-                Value::Memory { .. } => kind <= 2 && value(dst),
+                Value::Memory { .. } => kind <= 2 && writable(dst),
                 Value::Immediate(_) => false,
             }
         }
         Op::DoubleShift { dst, src, .. } => dst.bits == 32 && src.bits == 32,
-        Op::Imul { dst, lhs, rhs } => dst.bits == 32 && value(lhs) && value(rhs),
-        Op::Multiply { src, bits: 32, .. } | Op::Divide { src, bits: 32, .. } => value(src),
-        Op::Exchange { kind, dst, src } => {
-            (src.bits == 32 || kind == ExchangeOp::Swap) && value(dst)
+        Op::Imul { dst, .. } | Op::ConditionalMove { dst, .. } | Op::BitScan { dst, .. } => {
+            dst.bits == 32
         }
-        Op::ConditionalMove { dst, src, .. } => dst.bits == 32 && value(src),
-        Op::SetCondition { dst, .. } => value(dst),
-        Op::BitTest { src, index, .. } => match src {
+        Op::Multiply { bits: 32, .. } | Op::Divide { bits: 32, .. } => true,
+        Op::Exchange { kind, dst, src } => {
+            (src.bits == 32 || kind == ExchangeOp::Swap) && writable(dst)
+        }
+        Op::SetCondition { dst, .. } => writable(dst),
+        Op::BitTest { src, kind, .. } => match src {
             Value::Register(_) => true,
-            Value::Memory { .. } => matches!(index, Value::Immediate(_)) && value(src),
+            Value::Memory { .. } => kind == 0 || writable(src),
             Value::Immediate(_) => false,
         },
-        Op::BitScan { dst, src, .. } => dst.bits == 32 && value(src),
-        Op::Movs {
-            repeat: false,
-            segment,
-            ..
-        }
+        Op::Movs { repeat: false, .. }
         | Op::String {
-            kind: StringOp::Load,
-            segment,
-            repeat: None,
-            ..
-        } => segment != SegmentReg::Cs,
-        Op::String {
-            kind: StringOp::Store,
+            kind: StringOp::Load | StringOp::Store,
             repeat: None,
             ..
         } => true,
-        Op::ReadSegment { dst, .. } => value(dst),
-        // Blocks of 32-bit code rely on the segments they were compiled for.
-        Op::LoadSegment { segment, src } => code16 && segment != SegmentReg::Ss && value(src),
-        Op::PopSegment { segment, .. } => code16 && segment != SegmentReg::Ss,
+        Op::ReadSegment { dst, .. } => writable(dst),
+        Op::LoadSegment { segment, .. } => load_segment(segment),
+        Op::PopSegment { segment, bits } => load_segment(segment) && stack(bits),
         #[cfg(rv32_jit)]
-        Op::Xlat { address } => address.segment != SegmentReg::Cs,
-        Op::Push { src, bits } => stack(bits) && value(src),
+        Op::Xlat { .. } => true,
+        Op::Push { bits, .. } => stack(bits),
         Op::Pop { dst } => stack(dst.bits),
         Op::PushAll { bits: 32 }
         | Op::PopAll { bits: 32 }
@@ -634,12 +930,12 @@ fn supported(op: Op, facts: u32) -> bool {
             target: Value::Immediate(target),
             bits,
         } => stack(bits) && near(target),
-        Op::Call { target, bits } => stack(bits) && value(target),
+        Op::Call { bits, .. } => stack(bits),
         Op::IndirectJump { src } => {
             let (Value::Register(Register { bits, .. }) | Value::Memory { bits, .. }) = src else {
                 return false;
             };
-            (bits == 32 || code16) && value(src)
+            bits == 32 || code16
         }
         _ => false,
     }
@@ -729,9 +1025,19 @@ impl Lower {
         self.a.addi(BUDGET, BUDGET, -count);
         self.a.branch(Cond::Lt, BUDGET, ZERO, budget);
         let mut terminated = false;
-        for (index, instruction) in block.instructions.iter().enumerate() {
+        let mut index = 0;
+        while index < block.instructions.len() {
+            if self.facts & STACK_FACT != 0
+                && let Some((run, end)) = self.stack_run(block, index)
+            {
+                index += run;
+                terminated = end;
+                continue;
+            }
+            let instruction = &block.instructions[index];
             terminated =
                 self.instruction(index, instruction.op, instruction.next_eip, needed[index]);
+            index += 1;
         }
         if !terminated {
             self.exit_to(block.instructions.last().unwrap().next_eip);
@@ -816,8 +1122,8 @@ impl Lower {
         };
         let other = self.a.label();
         self.a.lw(T2, row, low);
-        self.a.branch(Cond::Ne, T2, T0, other);
         self.a.lw(T1, row, low + 4);
+        self.a.branch(Cond::Ne, T2, T0, other);
         self.a.jr(T1, 0);
         self.a.bind(other);
         self.a.jr(DISPATCH, MISS);
@@ -873,12 +1179,18 @@ impl Lower {
         }
     }
 
-    /// Turn the record into status bits in RESULT. Changes T0 and RA.
+    /// Consume the old record. Changes T0, RA and the flag registers.
     fn explicit(&mut self) {
         if self.kind != Some(EXPLICIT) {
             self.store_kind();
-            self.a.call(DISPATCH, EVALUATE);
+            let done = self.a.label();
+            if self.kind.is_none() {
+                self.a.branch(Cond::Eq, KIND, ZERO, done);
+            }
+            self.a.call(DISPATCH, MATERIALIZE);
+            self.held = None;
             self.a.mv(RESULT, T0);
+            self.a.bind(done);
             self.kind = Some(EXPLICIT);
         }
     }
@@ -894,7 +1206,7 @@ impl Lower {
             a.andi(dst, EXTRA, 1);
             a.slli(T0, KIND, 31 - NEW_CF.trailing_zeros() as u8);
             a.branch(Cond::Lt, T0, ZERO, done);
-            a.call(DISPATCH, EVALUATE);
+            a.call(DISPATCH, CARRY);
             a.andi(dst, T0, 1);
             a.bind(done);
             return;
@@ -987,14 +1299,14 @@ impl Lower {
             }
             new |= 1 << bit;
         }
-        let others = (kind >> 5) & !new;
+        let others = (kind >> REPLACED) & !new;
         if others != 0 {
             a.andi(EXTRA, EXTRA, others as i32);
             a.bin(Bin::Or, EXTRA, EXTRA, T0);
         } else {
             a.mv(EXTRA, T0);
         }
-        self.set_kind(kind | new << 5);
+        self.set_kind(kind | new << REPLACED);
     }
 }
 
@@ -1005,7 +1317,34 @@ impl Lower {
     /// Changes T0, T3 and RA.
     fn condition(&mut self, cc: u8, index: usize) -> Test {
         if self.kind.is_none() {
-            self.explicit();
+            // Test the incoming record without forcing the other flags.
+            match cc >> 1 {
+                1 => {
+                    self.carry(T3);
+                    return Test(if cc & 1 == 0 { Cond::Ne } else { Cond::Eq }, T3, ZERO);
+                }
+                2 | 4 => {
+                    let a = &mut self.a;
+                    let done = a.label();
+                    let lazy = a.label();
+                    let zero = cc >> 1 == 2;
+                    a.branch(Cond::Ne, KIND, ZERO, lazy);
+                    a.andi(T0, RESULT, if zero { ZF } else { SF } as i32);
+                    a.jump_near(done);
+                    a.bind(lazy);
+                    if zero {
+                        a.sltiu(T0, RESULT, 1);
+                        a.slli(T3, KIND, 31 - NEW_ZF.trailing_zeros() as u8);
+                        a.branch(Cond::Ge, T3, ZERO, done);
+                        a.andi(T0, EXTRA, 4);
+                    } else {
+                        a.srli(T0, RESULT, 31);
+                    }
+                    a.bind(done);
+                    return Test(if cc & 1 == 0 { Cond::Ne } else { Cond::Eq }, T0, ZERO);
+                }
+                _ => self.explicit(),
+            }
         }
         let kind = self.kind.unwrap();
         let compared = self
@@ -1357,29 +1696,19 @@ impl Lower {
         write: bool,
         miss: Label,
     ) -> Reg {
-        let index = DATA_SEGMENTS
-            .iter()
-            .position(|&seg| seg == segment)
-            .unwrap() as i32;
-        let code16 = self.code16();
-        let bounds = field!(bounds) + if write { 40 } else { 0 } + index * 8;
+        let index = segment as i32;
+        let slot = index + if write { 6 } else { 0 };
+        let narrow = self.code16() && pointer_bits == 16;
+        let bounds = field!(bounds) + slot * 8;
         let a = &mut self.a;
-        if code16 {
+        if narrow {
             let last = if bytes > 1 {
                 a.addi(T2, offset, bytes - 1);
-                if pointer_bits == 32 {
-                    // Only a 67h address can wrap.
-                    a.branch(Cond::Ltu, T2, offset, miss);
-                }
                 T2
             } else {
                 offset
             };
-            a.lw(
-                T1,
-                FRAME,
-                field!(ends) + if write { 20 } else { 0 } + index * 4,
-            );
+            a.lw(T1, FRAME, field!(ends) + slot * 4);
             a.branch(Cond::Geu, last, T1, miss);
             a.lw(T1, FRAME, field!(bases) + index * 4);
             a.bin(Bin::Add, T0, offset, T1);
@@ -1404,34 +1733,40 @@ impl Lower {
     /// Software TLB hit for every byte; leaves the host address in T1. The
     /// tag must equal the last byte's page: a split page or 32-bit wrap
     /// selects another page, and a stale tag has nonzero low bits. Changes T2
-    /// and T3. Every guest access passes here.
+    /// and T3. Flat stack runs can also check a second row.
     fn guard(&mut self, linear: Reg, bytes: i32, write: bool, miss: Label) {
         assert!(![T1, T2, T3].contains(&linear));
         let a = &mut self.a;
+        // Form the last page and first row in parallel. Only the address
+        // arithmetic precedes the branch, never the guest memory access.
         a.srli(T1, linear, 8);
-        a.bin(Bin::And, T1, T1, ROW);
-        a.bin(Bin::Add, T1, T1, TLB);
-        a.lw(T2, T1, if write { WRITE_TAG } else { TAG });
-        a.lw(T1, T1, 0);
         let last = if bytes > 1 {
             a.addi(T3, linear, bytes - 1);
             T3
         } else {
             linear
         };
+        a.bin(Bin::And, T1, T1, ROW);
         a.bin(Bin::And, T3, last, PAGE);
+        a.bin(Bin::Add, T1, T1, TLB);
+        a.lw(T2, T1, if write { WRITE_TAG } else { TAG });
+        a.lw(T1, T1, 0);
         a.bin(Bin::Xor, T2, T2, TLB_STATE);
-        a.branch(Cond::Ne, T2, T3, miss);
         a.bin(Bin::Add, T1, T1, linear);
+        a.branch(Cond::Ne, T2, T3, miss);
     }
 
     /// T1 = host address of a memory operand of instruction `index`.
     fn access(&mut self, address: Address, bits: u8, write: bool, index: usize) {
+        let offset = self.offset(address, T0);
+        self.access_at(address, offset, bits, write, index);
+    }
+
+    fn access_at(&mut self, address: Address, offset: Reg, bits: u8, write: bool, index: usize) {
         // The translation overwrites T2.
         self.compared = self.compared.filter(|&(_, reg)| reg != T2);
         let miss = self.miss(index);
         let bytes = i32::from(bits / 8);
-        let offset = self.offset(address, T0);
         let linear = if self.flat(address.segment, write) {
             offset
         } else {
@@ -1450,6 +1785,104 @@ impl Lower {
             self.checked(SegmentReg::Ss, offset, 16, bytes, write, miss)
         };
         self.guard(linear, bytes, write, miss);
+    }
+
+    // Flat dword stack operations can share a translation, including the
+    // return address of a final near CALL or RET.
+    // Exclude operands that need the intermediate ESP or another translation.
+    fn stack_run(&mut self, block: &Block, index: usize) -> Option<(usize, bool)> {
+        let direction = |op| match op {
+            Op::Push {
+                src: Value::Register(r),
+                bits: 32,
+            } if r.index != 4 => Some(true),
+            Op::Push {
+                src: Value::Immediate(_),
+                bits: 32,
+            }
+            | Op::Call {
+                target: Value::Immediate(_),
+                bits: 32,
+            } => Some(true),
+            Op::Pop { dst } if dst.bits == 32 && dst.index != 4 => Some(false),
+            Op::Return { bits: 32, .. } => Some(false),
+            _ => None,
+        };
+        let ops = &block.instructions[index..];
+        let push = direction(ops[0].op)?;
+        let len = ops
+            .iter()
+            .take(STACK_WORDS)
+            .take_while(|i| direction(i.op) == Some(push))
+            .count();
+        if len < 2 {
+            return None;
+        }
+        let bytes = len as i32 * 4;
+        let miss = self.miss(index);
+        let transfer = |this: &mut Self, i: usize, addr: Reg| {
+            let offset = i as i32 * 4;
+            match ops[i].op {
+                Op::Push { src, .. } => {
+                    let value = this.load(src, index, T5);
+                    let value = this.low(value, T5);
+                    this.a.sw(value, addr, bytes - offset - 4);
+                }
+                Op::Pop { dst } => this.a.lw(guest(dst.index), addr, offset),
+                Op::Call { .. } => {
+                    this.a.li(T5, ops[i].next_eip);
+                    this.a.sw(T5, addr, 0);
+                }
+                Op::Return { .. } => this.a.lw(T0, addr, offset),
+                _ => unreachable!(),
+            }
+        };
+        self.a.addi(T0, ESP, if push { -bytes } else { bytes - 1 });
+        self.a
+            .call(DISPATCH, if push { STACK_PUSH } else { STACK_POP });
+        let done = self.a.label();
+        if len <= STACK_BASES.len() {
+            let direct = self.a.label();
+            self.a.branch(Cond::Eq, T2, T3, direct);
+            self.a.branch(Cond::Eq, T2, ZERO, miss);
+            for i in 0..len {
+                let word = if push { len - 1 - i } else { i };
+                let addr = if word + 1 == len {
+                    T3
+                } else {
+                    STACK_BASES[word]
+                };
+                transfer(self, i, addr);
+            }
+            self.a.jump_near(done);
+            self.a.bind(direct);
+        } else {
+            self.a.branch(Cond::Eq, T1, ZERO, miss);
+        }
+        for i in 0..len {
+            transfer(self, i, T1);
+        }
+        if push {
+            self.a.branch(Cond::Ne, T0, ESP, done);
+            self.a.call(DISPATCH, SPLIT_STORE);
+        }
+        self.a.bind(done);
+        let tail = ops[len - 1].op;
+        if let Op::Return { pop, .. } = tail {
+            self.move_stack(ESP, bytes + i32::from(pop));
+            self.exit();
+            return Some((len, true));
+        }
+        self.a.addi(ESP, ESP, if push { -bytes } else { bytes });
+        if let Op::Call {
+            target: Value::Immediate(target),
+            ..
+        } = tail
+        {
+            self.exit_to(target);
+            return Some((len, true));
+        }
+        Some((len, false))
     }
 
     /// Reserve `slot` stack bytes and guard the first `bytes` of them.
@@ -2366,7 +2799,24 @@ impl Lower {
         let value = match src {
             Value::Register(reg) => guest(reg.index),
             Value::Memory { address, bits } => {
-                self.access(address, bits, kind != 0, index);
+                let mut offset = self.offset(address, T0);
+                // Register indices select a signed word displacement. Wrap
+                // at the address width before checking the whole word.
+                if let Value::Register(reg) = bit {
+                    if bits == 16 {
+                        self.a.unary(Unary::SextH, T3, guest(reg.index));
+                        self.a.srai(T3, T3, 4);
+                        self.a.bin(Bin::Sh1add, T0, T3, offset);
+                    } else {
+                        self.a.srai(T3, guest(reg.index), 5);
+                        self.a.bin(Bin::Sh2add, T0, T3, offset);
+                    }
+                    if address.bits == 16 {
+                        self.a.zext_h(T0, T0);
+                    }
+                    offset = T0;
+                }
+                self.access_at(address, offset, bits, kind != 0, index);
                 self.a.load(bits, false, T2, T1, 0);
                 T2
             }
@@ -2377,13 +2827,21 @@ impl Lower {
             Value::Immediate(bit) => {
                 let bit = (bit & u32::from(bits - 1)) as u8;
                 a.srli(T3, value, bit);
-                a.li(T0, 1 << bit);
+                if kind != 0 {
+                    a.li(T0, 1 << bit);
+                }
             }
             Value::Register(reg) => {
-                a.andi(T4, guest(reg.index), i32::from(bits - 1));
-                a.bin(Bin::Srl, T3, value, T4);
-                a.li(T0, 1);
-                a.bin(Bin::Sll, T0, T0, T4);
+                let mut count = guest(reg.index);
+                if bits == 16 {
+                    a.andi(T4, count, 15);
+                    count = T4;
+                }
+                a.bin(Bin::Srl, T3, value, count);
+                if kind != 0 {
+                    a.li(T0, 1);
+                    a.bin(Bin::Sll, T0, T0, count);
+                }
             }
             Value::Memory { .. } => unreachable!(),
         }

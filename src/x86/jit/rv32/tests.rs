@@ -4,6 +4,7 @@
 
 use super::arena::Arena;
 use super::lower::{self, Frame, STACK_FACT, STACK32_FACT};
+use crate::machine::Machine;
 use crate::x86::cpu::{SegmentCache, SegmentReg};
 use crate::x86::jit::decode;
 use crate::x86::{BackingToken, BatchStop, Bus, Cpu, Interpreter, LinearAddr, MemError, PhysAddr};
@@ -70,6 +71,19 @@ fn initial(seed: u32) -> Cpu {
     cpu
 }
 
+struct Snapshot {
+    regs: [u32; 8],
+    frame: Frame,
+}
+
+impl core::ops::Deref for Snapshot {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame {
+        &self.frame
+    }
+}
+
 struct Fixture {
     _arena: Arena,
     entry: usize,
@@ -120,13 +134,13 @@ impl Fixture {
 
     /// Execute from `cpu`'s state with `budget`; returns the frame and the
     /// number of completed instructions.
-    fn run_with(&self, cpu: &mut Cpu, budget: u32) -> (Frame, u32) {
+    fn run_with(&self, cpu: &mut Cpu, budget: u32) -> (Snapshot, u32) {
         self.run_quiet(cpu, budget, false)
     }
 
-    fn run_quiet(&self, cpu: &mut Cpu, budget: u32, quiet: bool) -> (Frame, u32) {
+    fn run_quiet(&self, cpu: &mut Cpu, budget: u32, quiet: bool) -> (Snapshot, u32) {
+        let initial = cpu.regs;
         let mut frame = Frame {
-            regs: cpu.regs,
             eip: cpu.eip,
             remaining: budget,
             table: self.table.as_ptr() as usize as u32,
@@ -149,17 +163,19 @@ impl Fixture {
         let (tlb, state) = cpu.translation_cache.jit_view();
         frame.tlb = tlb as usize as u32;
         frame.tlb_state = state as u32;
-        // SAFETY: test-owned arena, table and frame. TLB rows are either empty
+        frame.cpu = core::ptr::from_mut(cpu) as usize as u32;
+        // SAFETY: test-owned arena, table, CPU and frame. TLB rows are either empty
         // or point into a live test buffer that is not resized during the call.
         unsafe {
             let entry: unsafe extern "C" fn(*mut Frame, usize) = core::mem::transmute(self.entry);
             entry(&mut frame, self.block);
         }
         let executed = budget - frame.remaining;
-        (frame, executed)
+        let regs = core::mem::replace(&mut cpu.regs, initial);
+        (Snapshot { regs, frame }, executed)
     }
 
-    fn run(&self, cpu: &mut Cpu) -> Frame {
+    fn run(&self, cpu: &mut Cpu) -> Snapshot {
         let (frame, executed) = self.run_with(cpu, self.count);
         if frame.exit == lower::EXIT_BOUNDARY {
             assert_eq!(executed, self.count);
@@ -251,6 +267,47 @@ fn carry_chains_and_partial_flag_writers_match_interpreter() {
     }
 }
 
+fn chained_conditions_consume_incoming_flags() {
+    // The second block has no compile-time knowledge of the flag writer.
+    // Read CF, ZF and SF separately, then request the complete record for OF.
+    let reads = [
+        0x0f, 0x92, 0xc2, // SETB DL
+        0x0f, 0x94, 0xc6, // SETZ DH
+        0x0f, 0x98, 0xc3, // SETS BL
+        0x0f, 0x90, 0xc7, // SETO BH
+    ];
+    let mut memory = Bytes(alloc::vec![0; 0x10000]);
+    for writer in [
+        &[0x00, 0xc8][..],         // ADD AL, CL
+        &[0x66, 0x29, 0xc8],       // SUB AX, CX
+        &[0x85, 0xc8],             // TEST EAX, ECX
+        &[0x11, 0xc8],             // ADC EAX, ECX
+        &[0xd1, 0xe0],             // SHL EAX, 1
+        &[0x40],                   // INC EAX preserves CF.
+        &[0x39, 0xc8, 0xf9],       // CMP followed by STC replaces CF.
+        &[0x40, 0x0f, 0xbc, 0xd9], // BSF EBX, ECX replaces ZF.
+    ] {
+        let mut first = Fixture::new(writer);
+        let at = 0x100 + writer.len();
+        let next = Fixture::at(&reads, at as u32);
+        first.table[lower::table_slot(at as u32)] = [at as u32, next.block as u32];
+        memory.0[0x100..at].copy_from_slice(writer);
+        memory.0[at..at + reads.len()].copy_from_slice(&reads);
+        let steps = first.count + next.count;
+        for seed in 0..30 {
+            let mut cpu = initial(seed);
+            let mut expected = cpu.clone();
+            let (actual, ran) = first.run_with(&mut cpu, steps);
+            let batch = Interpreter::run_batch(&mut expected, &mut memory, 0, u64::from(steps));
+            assert_eq!(batch.ran, u64::from(steps));
+            assert_eq!((actual.exit, ran), (lower::EXIT_BOUNDARY, steps));
+            assert_eq!(actual.regs, expected.regs, "{writer:02x?} seed={seed}");
+            assert_eq!(actual.eip, expected.eip);
+            assert_eq!(actual.eflags() | 2, expected.effective_eflags());
+        }
+    }
+}
+
 fn conditions_branch_set_and_move_like_the_interpreter() {
     for cc in 0..16u8 {
         for writer in [
@@ -301,13 +358,23 @@ fn extended_loop_decode_is_isolated() {
                 },
             }
         );
-        for prefix in [0x66, 0x67, 0xf0] {
+        for prefix in [0x66, 0xf0] {
             assert!(
                 decode::block_extended(&[prefix, opcode, 0], 0x100, 1)
                     .instructions
                     .is_empty()
             );
         }
+        compare(&[0x67, opcode, 5], 16);
+    }
+    compare(&[0x67, 0xe3, 5], 16);
+    compare(&[0x67, 0x8d, 0x42, 0xfe], 16); // LEA EAX,[BP+SI-2]
+    for op in [0xa4, 0xaa, 0xad] {
+        assert!(
+            decode::block_extended(&[0x67, op], 0x100, 1)
+                .instructions
+                .is_empty()
+        );
     }
 }
 
@@ -515,7 +582,16 @@ fn pushfd_images_match_interpreter() {
     // Exercise full arithmetic result/auxiliary values, not only the compact
     // representation set at entry. PUSHFD must keep every prior status bit live.
     for seed in 0..30 {
-        check(&[0x01, 0xd8, 0x9c], initial(seed)); // ADD EAX,EBX; PUSHFD
+        // Repeating the same writer checks that materializing the previous
+        // record did not leave its operation in the kind register.
+        for op in [0x00, 0x01, 0x28, 0x29, 0x30, 0x31] {
+            check(&[op, 0xd8, 0x9c, op, 0xd8], initial(seed));
+            if op & 1 != 0 {
+                check(&[0x66, op, 0xd8, 0x9c], initial(seed));
+            }
+        }
+        check(&[0x40, 0x9c], initial(seed)); // INC preserves the incoming CF.
+        check(&[0x11, 0xd8, 0x9c], initial(seed)); // ADC uses the carry-in.
     }
 }
 
@@ -627,28 +703,293 @@ fn cli_sti_privilege_and_exit_kinds_match_interpreter() {
     }
 }
 
-// Use the public boot-sector API so this Machine check runs in the supported
-// Linux host configuration without exposing Machine internals.
-fn sti_shadow_and_popfd_pending_irq() {
-    use crate::machine::Machine;
+// Common boot sector for the Machine tests. Enter flat 32-bit protected
+// mode with ESP=0x9004. After 12 instructions execution reaches 0x7c4f.
+fn protected_sector() -> [u8; 512] {
+    let mut sector = [0u8; 512];
+    let setup16 = [
+        0xfa, 0x0f, 0x01, 0x16, 0x20, 0x7d, 0x0f, 0x01, 0x1e, 0x26, 0x7d, 0x0f, 0x20, 0xc0, 0x66,
+        0x83, 0xc8, 1, 0x0f, 0x22, 0xc0, 0x66, 0xea, 0x40, 0x7c, 0, 0, 8, 0,
+    ];
+    sector[..setup16.len()].copy_from_slice(&setup16);
+    sector[0x40..0x4f].copy_from_slice(&[
+        0x66, 0xb8, 0x10, 0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 4, 0x90, 0, 0,
+    ]);
+    for (offset, descriptor) in [(0x108, 0x00cf9b000000ffffu64), (0x110, 0x00cf93000000ffff)] {
+        sector[offset..offset + 8].copy_from_slice(&descriptor.to_le_bytes());
+    }
+    sector[0x120..0x126].copy_from_slice(&[23, 0, 0, 0x7d, 0, 0]);
+    sector[0x126..0x12c].copy_from_slice(&[0x0f, 1, 0xe0, 0x7c, 0, 0]);
+    sector[510..512].copy_from_slice(&[0x55, 0xaa]);
+    sector
+}
 
+fn native_steps(machine: &Machine) -> u64 {
+    machine
+        .jit_report()
+        .split("native_steps: ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn split_stack_runs_resume_at_budget_boundaries() {
+    let mut sector = protected_sector();
+    // Five words fit above the page edge. The sixth straddles it.
+    sector[0x4b..0x4f].copy_from_slice(&0x9015u32.to_le_bytes());
+    sector[0x4f..0x66].copy_from_slice(&[
+        0x43, 0x01, 0xd8, // INC EBX, ADD EAX,EBX
+        0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57, 0x50, 0x59, 0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59,
+        0x58, 0x11, 0xd0, 0xeb, 0xe9, // ADC EAX,EDX, repeat
+    ]);
+    let mut reference = Machine::new(0x10000);
+    let mut native = Machine::new(0x10000);
+    for (machine, jit) in [(&mut reference, false), (&mut native, true)] {
+        machine.load_bootsector(&sector).unwrap();
+        machine.enter_bootsector();
+        machine.set_jit_enabled(jit).unwrap();
+        warm_loop(machine, 12, 20);
+    }
+    let before = native_steps(&native);
+    for budget in [40, 6, 1, 3, 8, 2, 1017, 3] {
+        for machine in [&mut reference, &mut native] {
+            assert_eq!(machine.run_steps(budget).unwrap().ran, budget);
+        }
+        let (a, b) = (reference.cpu(), native.cpu());
+        assert_eq!((a.eip, a.tsc()), (b.eip, b.tsc()));
+        assert_eq!(a.regs, b.regs);
+        assert_eq!(a.effective_eflags(), b.effective_eflags());
+        assert_eq!(
+            &reference.ram()[0x8ff0..0x9020],
+            &native.ram()[0x8ff0..0x9020]
+        );
+    }
+    assert!(native_steps(&native) > before);
+    assert_eq!(native.cpu().eip, 0x7c4f);
+}
+
+fn tsc_wraps_across_native_and_interpreted_steps() {
+    let mut sector = protected_sector();
+    // WRMSR and RDTSC run in the interpreter between native prefixes.
+    sector[0x4f..0x65].copy_from_slice(&[
+        0xb9, 0x10, 0, 0, 0, // MSR_TSC
+        0xb8, 0xfe, 0xff, 0xff, 0xff, 0xba, 0xff, 0xff, 0xff, 0xff, // EDX:EAX = MAX-1
+        0x0f, 0x30, 0x0f, 0x31, // write MAX-1, read MAX
+        0x43, 0xeb, 0xea, // INC EBX, repeat
+    ]);
+    let mut m = Machine::new(0x10000);
+    m.load_bootsector(&sector).unwrap();
+    m.enter_bootsector();
+    m.set_jit_enabled(true).unwrap();
+    warm_loop(&mut m, 12, 7);
+    let before = native_steps(&m);
+    m.run_steps(1024 * 7).unwrap();
+    assert!(native_steps(&m) > before);
+    assert_eq!((m.cpu().eip, m.cpu().tsc()), (0x7c4f, 1));
+    m.run_steps(4).unwrap();
+    assert_eq!(m.cpu().tsc(), u64::MAX - 1);
+    m.run_steps(1).unwrap();
+    assert_eq!((m.cpu().regs[0], m.cpu().regs[2]), (u32::MAX, u32::MAX));
+    m.run_steps(2).unwrap();
+    assert_eq!(m.cpu().tsc(), 1);
+}
+
+fn cold_write_retires_a_native_target() {
+    let mut sector = protected_sector();
+    // The hot loop crosses two pages. Its cold exit changes INC EBX on
+    // the other page to DEC EBX, then returns through the original head.
+    sector[0x4f..0x6c].copy_from_slice(&[
+        0x31, 0xdb, 0xb9, 0, 4, 0, 0, // EBX = 0, ECX = 1024
+        0x49, 0x74, 5, // 7c56: DEC ECX, JZ cold
+        0xe9, 0xa2, 0xa3, 0xff, 0xff, // JMP 2000
+        0xc6, 5, 0, 0x20, 0, 0, 0x4b, // cold: MOV byte [2000],4b
+        0xb9, 0, 4, 0, 0, 0xeb, 0xea, // reset ECX, JMP 7c56
+    ]);
+    let mut m = Machine::new(0x10000);
+    m.load_bootsector(&sector).unwrap();
+    m.enter_bootsector();
+    m.write_memory(0x2000, &[0x43, 0xe9, 0x50, 0x5c, 0, 0], false)
+        .unwrap();
+    m.set_jit_enabled(true).unwrap();
+    m.run_steps(12 + 2 + 5 * 1023 + 2).unwrap();
+    assert!(native_steps(&m) > 0);
+    assert_eq!((m.cpu().eip, m.cpu().regs[3]), (0x7c5e, 1023));
+    m.run_steps(3).unwrap();
+    assert_eq!(m.cpu().eip, 0x7c56);
+    m.run_steps(5 * 4).unwrap();
+    assert_eq!((m.cpu().eip, m.cpu().regs[3]), (0x7c56, 1019));
+}
+
+fn reenable_jit_reads_current_segments() {
+    let mut sector = protected_sector();
+    // Read DS and CS without changing any segment between engines.
+    sector[0x4f..0x55].copy_from_slice(&[0x8c, 0xd8, 0x8c, 0xcb, 0xeb, 0xfa]);
+    let mut m = Machine::new(0x10000);
+    m.load_bootsector(&sector).unwrap();
+    m.enter_bootsector();
+    m.run_steps(12).unwrap();
+    for _ in 0..2 {
+        m.set_jit_enabled(true).unwrap();
+        warm_loop(&mut m, 0, 3);
+        let before = native_steps(&m);
+        assert_eq!(m.run_steps(256 * 3).unwrap().ran, 256 * 3);
+        assert!(native_steps(&m) > before);
+        assert_eq!(m.cpu().regs[0], 0x10);
+        assert_eq!(m.cpu().regs[3], 8);
+        m.set_jit_enabled(false).unwrap();
+    }
+}
+
+fn real_mode_with_cached_32_bit_cs_stays_interpreted() {
+    let mut sector = protected_sector();
+    sector[0x4f..0x5a].copy_from_slice(&[
+        0x0f, 0x20, 0xc0, 0x24, 0xfe, 0x0f, 0x22, 0xc0, // clear PE, keep CS
+        0x43, 0xeb, 0xfd, // INC EBX and repeat
+    ]);
+    let mut m = Machine::new(0x10000);
+    m.load_bootsector(&sector).unwrap();
+    m.enter_bootsector();
+    m.run_steps(15).unwrap();
+    assert!(!m.cpu().code_default16());
+    assert_eq!(m.cpu().cr0 & 1, 0);
+    let before = m.cpu().regs[3];
+    m.set_jit_enabled(true).unwrap();
+    assert_eq!(m.run_steps(512).unwrap().ran, 512);
+    assert_eq!(m.cpu().regs[3], before.wrapping_add(256));
+    assert_eq!(native_steps(&m), 0);
+}
+
+// Probe the entry exercised by the short runs below. A single long
+// warmup can sample a different instruction on every cold batch.
+fn warm_loop(machine: &mut Machine, setup: u64, body: u64) {
+    assert_eq!(machine.run_steps(setup).unwrap().ran, setup);
+    for _ in 0..256 {
+        assert_eq!(machine.run_steps(body).unwrap().ran, body);
+    }
+}
+
+fn only_ram_can_supply_native_segment_descriptors() {
+    struct Table;
+    impl Bus for Table {
+        fn linear_translation_cache_enabled(&self) -> bool {
+            true
+        }
+        fn read_phys_u8(&mut self, _: PhysAddr) -> Result<u8, MemError> {
+            unreachable!()
+        }
+        fn probe_phys_write_u8(&mut self, _: PhysAddr) -> Result<(), MemError> {
+            unreachable!()
+        }
+        fn write_phys_u8(&mut self, _: PhysAddr, _: u8) -> Result<(), MemError> {
+            unreachable!()
+        }
+        fn read_backing_token_u32(&mut self, token: BackingToken) -> u32 {
+            match token.0 {
+                8 => 0xffff,
+                12 => 0x00cf_9300,
+                _ => panic!("native descriptor read crossed into device backing"),
+            }
+        }
+    }
+
+    let mut cpu = initial(7);
+    cpu.gdtr.limit = 15;
+    for page in [31, 32, 63, 64] {
+        let row = LinearAddr(page << 12);
+        cpu.gdtr.base = row.0;
+        cpu.fill_cached_read_translation(row, BackingToken(4096), false);
+        cpu.translation_cache.mark_ioram(row);
+        let load = |cpu: &mut Cpu| {
+            crate::x86::interp::try_load_cached_segment(cpu, &mut Table, SegmentReg::Fs, 8)
+        };
+        assert!(!load(&mut cpu));
+        cpu.fill_cached_read_translation(row, BackingToken(0), false);
+        assert!(load(&mut cpu));
+        assert_eq!(cpu.seg(SegmentReg::Fs).selector, 8);
+    }
+}
+
+fn live_fs_gs_in_32_bit_chains() {
+    let mut sector = protected_sector();
+    // Selector 18h uses base 1000h, initially with the accessed bit clear.
+    sector[0x118..0x120].copy_from_slice(&0x00cf92001000ffffu64.to_le_bytes());
+    sector[0x120] = 31;
+    sector[0x4f..0x5e]
+        .copy_from_slice(&[0xbb, 16, 0, 0, 0, 0xb9, 24, 0, 0, 0, 0xa1, 0x18, 0x7d, 0, 0]);
+    sector[0x5e..0x7e].copy_from_slice(&[
+        0x53, 0x0f, 0xa1, 0x8e, 0xeb, // PUSH EBX, POP FS, MOV GS,BX
+        0x65, 0xa1, 0, 2, 0, 0, // EAX = GS:[200h]
+        0x51, 0x0f, 0xa9, // PUSH ECX, POP GS
+        0x65, 0x8b, 0x15, 0, 2, 0, 0, // EDX = GS:[200h]
+        0x64, 0x8b, 0x35, 0, 2, 0, 0, // ESI = FS:[200h]
+        0x87, 0xcb, 0xeb, 0xe0, // XCHG EBX,ECX and repeat
+    ]);
+    for jit in [false, true] {
+        let mut m = Machine::new(0x10000);
+        m.load_bootsector(&sector).unwrap();
+        m.enter_bootsector();
+        m.write_memory(0x200, &[1, 0, 0, 0], false).unwrap();
+        m.write_memory(0x1200, &[2, 0, 0, 0], false).unwrap();
+        m.set_jit_enabled(jit).unwrap();
+        warm_loop(&mut m, 15, 10);
+        assert_eq!(m.ram()[0x7d1d], 0x93);
+        let before = jit.then(|| native_steps(&m));
+        for (a, b) in [(1, 2), (2, 1)] {
+            assert_eq!(m.run_steps(10).unwrap().ran, 10);
+            let cpu = m.cpu();
+            assert_eq!(cpu.eip, 0x7c5e);
+            assert_eq!(cpu.regs[4], 0x9004);
+            assert_eq!((cpu.regs[0], cpu.regs[2], cpu.regs[6]), (a, b, a));
+        }
+        if let Some(before) = before {
+            assert_eq!(native_steps(&m) - before, 20);
+        }
+    }
+}
+
+fn reloaded_fs_reads_the_current_descriptor() {
+    let mut sector = protected_sector();
+    // Put the GDT outside the watched code page. Change the base under a
+    // live FS selector. Only reloading FS may expose the new base.
+    sector[0x118..0x120].copy_from_slice(&0x00cf93001000ffffu64.to_le_bytes());
+    sector[0x120..0x126].copy_from_slice(&[31, 0, 0, 0x30, 0, 0]);
+    sector[0x4f..0x6e].copy_from_slice(&[
+        0xb9, 0x18, 0, 0, 0, // ECX = 18h
+        0x8e, 0xe1, // MOV FS,CX
+        0x64, 0xa1, 0, 2, 0, 0, // EAX = FS:[200h]
+        0x66, 0x81, 0x35, 0x1a, 0x30, 0, 0, 0, 0x30, // XOR word [301ah],3000h
+        0x64, 0x8b, 0x15, 0, 2, 0, 0, // EDX = FS:[200h]
+        0xeb, 0xe6, // repeat
+    ]);
+    let mut m = Machine::new(0x10000);
+    m.load_bootsector(&sector).unwrap();
+    m.enter_bootsector();
+    m.write_memory(0x3000, &sector[0x100..0x120], false)
+        .unwrap();
+    m.write_memory(0x1200, &[1], false).unwrap();
+    m.write_memory(0x2200, &[2], false).unwrap();
+    m.set_jit_enabled(true).unwrap();
+    warm_loop(&mut m, 13, 5);
+    let before = native_steps(&m);
+    for expected in [1, 2] {
+        m.run_steps(5).unwrap();
+        assert_eq!((m.cpu().regs[0], m.cpu().regs[2]), (expected, expected));
+    }
+    assert_eq!(native_steps(&m) - before, 10);
+}
+
+fn sti_shadow_and_popfd_pending_irq() {
     const ENTRY: u32 = 0x7c58;
     const HANDLER: u32 = 0x7c80;
 
     fn machine(jit: bool, popfd: bool) -> Machine {
-        let mut sector = [0u8; 512];
-        // CLI; LGDT; LIDT; read/set CR0.PE; far jump to the 32-bit code.
-        let setup16 = [
-            0xfa, 0x0f, 0x01, 0x16, 0x20, 0x7d, 0x0f, 0x01, 0x1e, 0x26, 0x7d, 0x0f, 0x20, 0xc0,
-            0x66, 0x83, 0xc8, 1, 0x0f, 0x22, 0xc0, 0x66, 0xea, 0x40, 0x7c, 0, 0, 8, 0,
-        ];
-        sector[..setup16.len()].copy_from_slice(&setup16);
-        // Set flat data/stack segments, prepare the POPFD image, unmask IRQ1.
-        let setup32 = [
-            0x66, 0xb8, 0x10, 0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 4, 0x90, 0, 0, 0x68, 2,
-            2, 0, 0, 0xb0, 0xfd, 0xe6, 0x21,
-        ];
-        sector[0x40..0x58].copy_from_slice(&setup32);
+        let mut sector = protected_sector();
+        // Prepare the POPFD image and unmask IRQ1.
+        sector[0x4f..0x58].copy_from_slice(&[0x68, 2, 2, 0, 0, 0xb0, 0xfd, 0xe6, 0x21]);
         // LAHF ends the compiled POPFD prefix so POPFD itself fits the
         // pending-attention limit of one instruction.
         let loop_steps = if popfd {
@@ -659,36 +1000,17 @@ fn sti_shadow_and_popfd_pending_irq() {
             4
         };
         sector[0x80] = 0xf4; // IRQ handler: HLT.
-        for (offset, descriptor) in [(0x108, 0x00cf9b000000ffffu64), (0x110, 0x00cf93000000ffff)] {
-            sector[offset..offset + 8].copy_from_slice(&descriptor.to_le_bytes());
-        }
-        sector[0x120..0x126].copy_from_slice(&[23, 0, 0, 0x7d, 0, 0]);
-        sector[0x126..0x12c].copy_from_slice(&[0x0f, 1, 0xe0, 0x7c, 0, 0]);
         // IDT vector 0x21 at 0x7ce0 + 0x108 points to the handler, selector 8.
         sector[0x1e8..0x1ec].copy_from_slice(&(HANDLER | 8 << 16).to_le_bytes());
         sector[0x1ec..0x1f0].copy_from_slice(&0x8e00u32.to_le_bytes());
-        sector[510..512].copy_from_slice(&[0x55, 0xaa]);
         let mut machine = Machine::new(0x10000);
         machine.load_bootsector(&sector).unwrap();
         machine.enter_bootsector();
         machine.set_jit_enabled(jit).unwrap();
-        let warm_steps = 7 + 8 + loop_steps * 256;
-        assert_eq!(machine.run_steps(warm_steps).unwrap().ran, warm_steps);
+        warm_loop(&mut machine, 7 + 8, loop_steps);
         assert_eq!(machine.cpu().eip, ENTRY);
         assert_eq!(machine.cpu().effective_eflags() & (1 << 9), 0);
         machine
-    }
-    fn native_steps(machine: &Machine) -> u64 {
-        machine
-            .jit_report()
-            .split("native_steps: ")
-            .nth(1)
-            .unwrap()
-            .split(',')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap()
     }
     for popfd in [false, true] {
         let mut expected = machine(false, popfd);
@@ -822,31 +1144,49 @@ fn shifts_multiplies_and_bit_operations_match_interpreter() {
     }
 }
 
-// One memory instruction, with native pointer rows separate from the oracle's
+// A memory operation or a stack sequence, with native pointer rows separate from the oracle's
 // physical-address bus. A miss must leave every architectural effect untouched.
 fn compare_memory_instruction(bytes: &[u8], mut cpu: Cpu, pages: &[(u32, bool)], native: bool) {
     let fixture = Fixture::new(bytes);
     let mut expected = cpu.clone();
-    let mut memory = Bytes((0..0x10000).map(|i| (i * 37 + 11) as u8).collect());
+    let mut memory = Bytes(
+        (0..0x10000)
+            .map(|i| (i * 37 + (i >> 12) + 11) as u8)
+            .collect(),
+    );
     memory.0[0x100..0x100 + bytes.len()].copy_from_slice(bytes);
     let mut actual_memory = Bytes(memory.0.clone());
-    for &(page, write) in pages {
-        let backing = BackingToken(actual_memory.0.as_mut_ptr() as u64 + u64::from(page));
+    // Leave a gap between adjacent linear pages. Each row has its own bias.
+    let mut mapped = alloc::vec![0x5b; 0x1000 + pages.len() * 0x2000];
+    for (&(page, write), slot) in pages.iter().zip(mapped[0x1000..].chunks_exact_mut(0x2000)) {
+        let start = page as usize;
+        slot[..0x1000].copy_from_slice(&actual_memory.0[start..start + 0x1000]);
+        let backing = BackingToken(slot.as_mut_ptr() as u64);
         if write {
             cpu.fill_cached_write_translation(LinearAddr(page), backing, false);
         } else {
             cpu.fill_cached_read_translation(LinearAddr(page), backing, false);
         }
     }
-    let (frame, count) = fixture.run_with(&mut cpu, 1);
+    let steps = u64::from(fixture.count);
+    let (frame, count) = fixture.run_with(&mut cpu, fixture.count);
+    assert!(mapped[..0x1000].iter().all(|&b| b == 0x5b));
+    for (&(page, _), slot) in pages.iter().zip(mapped[0x1000..].chunks_exact(0x2000)) {
+        let start = page as usize;
+        actual_memory.0[start..start + 0x1000].copy_from_slice(&slot[..0x1000]);
+        assert!(slot[0x1000..].iter().all(|&b| b == 0x5b));
+    }
+    if !native {
+        assert_eq!(actual_memory.0, memory.0);
+    }
     assert_eq!(
-        Interpreter::run_batch(&mut expected, &mut memory, 0, 1).ran,
-        1
+        Interpreter::run_batch(&mut expected, &mut memory, 0, steps).ran,
+        steps
     );
     if native {
         assert_eq!(
             (frame.exit, count),
-            (lower::EXIT_BOUNDARY, 1),
+            (lower::EXIT_BOUNDARY, fixture.count),
             "{bytes:02x?}"
         );
         assert_eq!(frame.regs, expected.regs, "{bytes:02x?}");
@@ -861,19 +1201,173 @@ fn compare_memory_instruction(bytes: &[u8], mut cpu: Cpu, pages: &[(u32, bool)],
         assert_eq!(frame.regs, cpu.regs);
         assert_eq!(frame.eip, cpu.eip);
         assert_eq!(frame.eflags() | 2, cpu.effective_eflags());
-        let mut original = Bytes((0..0x10000).map(|i| (i * 37 + 11) as u8).collect());
-        original.0[0x100..0x100 + bytes.len()].copy_from_slice(bytes);
-        assert_eq!(actual_memory.0, original.0);
         cpu.invalidate_translation_cache();
         assert_eq!(
-            Interpreter::run_batch(&mut cpu, &mut actual_memory, 0, 1).ran,
-            1
+            Interpreter::run_batch(&mut cpu, &mut actual_memory, 0, steps).ran,
+            steps
         );
         assert_eq!(cpu.regs, expected.regs);
         assert_eq!(cpu.eip, expected.eip);
         assert_eq!(cpu.effective_eflags(), expected.effective_eflags());
     }
     assert_eq!(actual_memory.0, memory.0, "{bytes:02x?}");
+}
+
+fn flat_stack_sequences_check_both_pages_before_the_first_access() {
+    let mut cpu = initial(11);
+    let stack = [(0x4000, true), (0x5000, true)];
+    for (ops, split) in [
+        (&[0x50, 0x6a, 0xf1, 0x53][..], 0x5008), // PUSH EAX, -15, EBX
+        (&[0x58, 0x59, 0x58][..], 0x4ff8),       // POP EAX, ECX, EAX
+        (&[0x51, 0xe8, 0x0c, 0, 0, 0][..], 0x5004), // PUSH ECX; CALL
+        (&[0x5a, 0xc2, 0x08, 0][..], 0x4ffc),    // POP EDX; RET 8
+    ] {
+        cpu.regs[4] = 0x4fef;
+        compare_memory_instruction(ops, cpu.clone(), &stack, true);
+        cpu.regs[4] = split;
+        compare_memory_instruction(ops, cpu.clone(), &stack, true);
+        compare_memory_instruction(ops, cpu.clone(), &stack[..1], false);
+        compare_memory_instruction(ops, cpu.clone(), &stack[1..], false);
+        for delta in 1..=3 {
+            cpu.regs[4] = split + delta;
+            compare_memory_instruction(ops, cpu.clone(), &stack, true);
+            compare_memory_instruction(ops, cpu.clone(), &stack[..1], false);
+        }
+    }
+    for bytes in [1, 4, 63, 64, 125, 127] {
+        cpu.regs[4] = 0x5000 + bytes;
+        compare_memory_instruction(&[0x51; 32], cpu.clone(), &stack, true);
+        cpu.regs[4] -= 128;
+        compare_memory_instruction(&[0x59; 32], cpu.clone(), &stack, true);
+    }
+    for i in 1..4 {
+        cpu.regs[4] = 0x5000 + i * 4;
+        let pushes = &[0x50, 0x51, 0x52, 0x53];
+        compare_memory_instruction(pushes, cpu.clone(), &stack, true);
+        for pages in [
+            [(0x4000, false), (0x5000, true)],
+            [(0x4000, true), (0x5000, false)],
+        ] {
+            compare_memory_instruction(pushes, cpu.clone(), &pages, false);
+        }
+        cpu.regs[4] = 0x5000 - i * 4;
+        compare_memory_instruction(
+            &[0x58, 0x59, 0x5a, 0x5b],
+            cpu.clone(),
+            &[(0x4000, false), (0x5000, false)],
+            true,
+        );
+    }
+    // The wrap is between instructions. Offset zero and the top dword
+    // are both legal, with unrelated backing and a changed stack order.
+    let mut high = alloc::vec![0u32; 1024];
+    let mut low = alloc::vec![0u32; 1024];
+    let mut wrap = cpu.clone();
+    wrap.fill_cached_write_translation(
+        LinearAddr(0xffff_f000),
+        BackingToken(high.as_mut_ptr() as u64),
+        false,
+    );
+    wrap.fill_cached_write_translation(LinearAddr(0), BackingToken(low.as_mut_ptr() as u64), false);
+    // A wrap within an individual dword must take the fault path.
+    wrap.regs[4] = 2;
+    let fault = Fixture::new(&[0x50, 0x51]).run(&mut wrap);
+    assert_eq!((fault.exit, fault.regs), (lower::EXIT_INTERPRET, wrap.regs));
+    assert_eq!((low[0], high[1023]), (0, 0));
+    wrap.regs[4] = 4;
+    let pushed = Fixture::new(&[0x50, 0x51]).run(&mut wrap);
+    assert_eq!(
+        (pushed.exit, pushed.regs[4]),
+        (lower::EXIT_BOUNDARY, 0xffff_fffc)
+    );
+    assert_eq!((low[0], high[1023]), (wrap.regs[0], wrap.regs[1]));
+    wrap.regs[4] = pushed.regs[4];
+    let popped = Fixture::new(&[0x5a, 0x5b]).run(&mut wrap);
+    assert_eq!((popped.exit, popped.regs[4]), (lower::EXIT_BOUNDARY, 4));
+    assert_eq!(
+        (popped.regs[2], popped.regs[3]),
+        (wrap.regs[1], wrap.regs[0])
+    );
+
+    cpu.regs[4] = 0x4ff0;
+    compare_memory_instruction(&[0x50, 0x51], cpu.clone(), &[(0x4000, false)], false);
+    compare_memory_instruction(&[0x50, 0x54, 0x51], cpu.clone(), &stack, true);
+    compare_memory_instruction(&[0x5a, 0x59], cpu, &[(0x4000, false)], true);
+}
+
+fn stack_spans_recheck_access_after_native_return() {
+    let code = Fixture::new(&[0x50, 0x51, 0x5a, 0x5b]);
+    let pops = Fixture::new(&[0x5a, 0x5b]);
+    for top in [0x5004, 0x5008] {
+        let mut cpu = initial(9);
+        let mut lower = alloc::vec![0u32; 1024];
+        let mut upper = alloc::vec![0u32; 1024];
+        let lo = BackingToken(lower.as_mut_ptr() as u64);
+        let hi = BackingToken(upper.as_mut_ptr() as u64);
+        cpu.regs[4] = top;
+        cpu.fill_cached_write_translation(LinearAddr(0x4000), lo, false);
+        cpu.fill_cached_write_translation(LinearAddr(0x5000), hi, false);
+        let first = code.run(&mut cpu);
+        let saved = (cpu.regs[1], cpu.regs[0]);
+        assert_eq!(first.exit, lower::EXIT_BOUNDARY);
+        assert_eq!((first.regs[2], first.regs[3]), saved);
+
+        // Run the same native code after revoking the upper write.
+        let before = (lower[1023], upper[0], upper[1]);
+        cpu.regs[0] ^= 0x1234;
+        cpu.regs[1] ^= 0x4321;
+        cpu.invalidate_translation_cache();
+        cpu.fill_cached_write_translation(LinearAddr(0x4000), lo, false);
+        cpu.fill_cached_read_translation(LinearAddr(0x5000), hi, false);
+        let (miss, ran) = code.run_with(&mut cpu, code.count);
+        assert_eq!((miss.exit, ran), (lower::EXIT_INTERPRET, 0));
+        assert_eq!(miss.regs, cpu.regs);
+        assert_eq!((lower[1023], upper[0], upper[1]), before);
+
+        // POP must also forget both addresses across a native return.
+        cpu.regs[4] = top - 8;
+        let previous = pops.run(&mut cpu);
+        assert_eq!((previous.regs[2], previous.regs[3]), saved);
+        let mut replacement = alloc::vec![0x1212_3434u32; 1024];
+        replacement[1] = 0x789a_bcde;
+        cpu.invalidate_translation_cache();
+        cpu.fill_cached_read_translation(LinearAddr(0x4000), lo, false);
+        cpu.fill_cached_read_translation(
+            LinearAddr(0x5000),
+            BackingToken(replacement.as_mut_ptr() as u64),
+            false,
+        );
+        let (after, ran) = pops.run_with(&mut cpu, pops.count);
+        assert_eq!((after.exit, ran), (lower::EXIT_BOUNDARY, 2));
+        let expected = if top == 0x5004 {
+            (saved.0, replacement[0])
+        } else {
+            (replacement[0], replacement[1])
+        };
+        assert_eq!((after.regs[2], after.regs[3]), expected);
+    }
+}
+
+fn memory_bit_strings_use_signed_indices() {
+    for opcode in [0xa3, 0xab, 0xb3, 0xbb] {
+        let write = opcode != 0xa3;
+        for (index, page) in [(u32::MAX, 0x3000), (32, 0x4000)] {
+            let mut cpu = initial(1);
+            cpu.regs[3] = 0x4000;
+            cpu.regs[1] = index;
+            compare_memory_instruction(&[0x0f, opcode, 0x0b], cpu, &[(page, write)], true);
+        }
+        // CX = -1 selects the top bit of the previous word. BX = 0
+        // makes the displacement wrap to fffeh, ignoring ECX's high half.
+        let mut cpu = initial(2);
+        cpu.regs[3] = 0xfeed_0000;
+        cpu.regs[1] = 0x1234_ffff;
+        let op = [0x67, 0x66, 0x0f, opcode, 0x0f];
+        compare_memory_instruction(&op, cpu.clone(), &[(0xf000, write)], true);
+        if write {
+            compare_memory_instruction(&op, cpu, &[(0xf000, false)], false);
+        }
+    }
 }
 
 fn xchg16_preserves_high_halves_and_memory_boundaries() {
@@ -1164,13 +1658,100 @@ impl Bus for SegmentMemory {
     }
 }
 
+fn cs_override_checks_live_rights_and_last_byte() {
+    use crate::x86::StepError;
+
+    for code16 in [true, false] {
+        let (rm, last, big) = if code16 {
+            (7, 0x3fe, 0)
+        } else {
+            (3, 0x3fc, 0x4000)
+        };
+        let facts = if code16 {
+            lower::CODE16 | (0x3ff << 16)
+        } else {
+            ALL_FACTS
+        };
+        let decode = if code16 {
+            decode::block_code16
+        } else {
+            decode::block_extended
+        };
+        let load = [0x2e, 0x8b, rm]; // MOV AX/EAX, CS:[BX/EBX]
+        let store = [0x2e, 0x89, rm];
+        let fixture = Fixture::publish(lower::block(&decode(&load, 0x100, 1), facts).unwrap());
+        assert!(lower::block(&decode(&store, 0x100, 1), facts).is_none());
+        for (bytes, flags, offset, valid) in [
+            (&load, 0x9b, last, true),
+            (&load, 0x9f, last, true),
+            (&load, 0x9b, last + 1, false),
+            (&load, 0x99, last, false),
+            (&store, 0x9b, last, false),
+        ] {
+            let mut cpu = initial(1);
+            cpu.set_seg_cache(
+                SegmentReg::Cs,
+                SegmentCache::new(8, 0x2000, 0x3ff, big | flags),
+            );
+            cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::flat(16, big | 0x93));
+            cpu.regs[3] = offset;
+            let mut oracle = cpu.clone();
+            let mut memory = Bytes(alloc::vec![0; 0x3000]);
+            memory.0[0x2100..0x2103].copy_from_slice(bytes);
+            memory.0[0x23fc..0x2400].copy_from_slice(&[1, 2, 3, 4]);
+            let result = Interpreter::step(&mut oracle, &mut memory);
+            if !valid {
+                assert_eq!(
+                    result,
+                    Err(StepError::GeneralProtection {
+                        eip: 0x100,
+                        code: 0
+                    })
+                );
+            }
+            if bytes == &store {
+                continue;
+            }
+            cpu.fill_cached_read_translation(
+                LinearAddr(0x2000),
+                BackingToken(memory.0[0x2000..].as_ptr() as u64),
+                false,
+            );
+            let (frame, count) = fixture.run_with(&mut cpu, 1);
+            if valid {
+                assert!(result.is_ok());
+                assert_eq!((frame.exit, count), (lower::EXIT_BOUNDARY, 1));
+                assert_eq!(frame.eip, oracle.eip);
+            } else {
+                assert_eq!((frame.exit, count), (lower::EXIT_INTERPRET, 0));
+                // Retry at the fault EIP, before the interpreter's fetch.
+                assert_eq!(frame.eip, cpu.eip);
+            }
+            assert_eq!(frame.regs, oracle.regs);
+        }
+    }
+}
+
 fn checked_data_segments_match_interpreter_ranges_and_faults() {
     use crate::x86::StepError;
-    for segment in [SegmentReg::Ds, SegmentReg::Ss] {
+    // Also cover a 32-bit address in a Win16 code segment. The segment's
+    // D/B bit determines the upper bound for expand-down data.
+    for (segment, prefix) in [
+        (SegmentReg::Ds, None),
+        (SegmentReg::Ss, None),
+        (SegmentReg::Es, Some(0x26)),
+        (SegmentReg::Fs, Some(0x64)),
+        (SegmentReg::Gs, Some(0x65)),
+    ] {
         for write in [false, true] {
             for width in [1u32, 2, 4] {
                 let mut bytes = Vec::new();
-                if width == 2 {
+                if let Some(prefix) = prefix {
+                    bytes.extend([prefix, 0x67]);
+                    if width == 4 {
+                        bytes.push(0x66);
+                    }
+                } else if width == 2 {
                     bytes.push(0x66);
                 }
                 bytes.push(match (write, width) {
@@ -1188,7 +1769,12 @@ fn checked_data_segments_match_interpreter_ranges_and_faults() {
                 } // [EBX]
                 // One compiled block must work through all descriptor states,
                 // including flat after an earlier non-flat or null segment.
-                let fixture = Fixture::with_facts(&bytes, 0x100, 0);
+                let fixture = if prefix.is_some() {
+                    let block = decode::block_code16(&bytes, 0x100, 1);
+                    Fixture::publish(lower::block(&block, lower::CODE16 | 0xffff_0000).unwrap())
+                } else {
+                    Fixture::with_facts(&bytes, 0x100, 0)
+                };
                 for (base, limit, flags, selector, offset, inside) in [
                     (0, 0x3fff, 0xc096, 0x10, 0x3fff, false),
                     (0, 0x3fff, 0xc096, 0x10, 0x4000, true),
@@ -1210,6 +1796,10 @@ fn checked_data_segments_match_interpreter_ranges_and_faults() {
                     (0, u32::MAX, 0xc092, 0x10, 0x4000, true),
                 ] {
                     let mut cpu = initial(7);
+                    if prefix.is_some() {
+                        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(8, 0, 0xffff, 0x9b));
+                        cpu.set_seg_cache(SegmentReg::Ss, SegmentCache::new(16, 0, 0xffff, 0x93));
+                    }
                     cpu.regs[if segment == SegmentReg::Ss { 5 } else { 3 }] = offset;
                     cpu.set_seg_cache(segment, SegmentCache::new(selector, base, limit, flags));
                     let mut expected = cpu.clone();
@@ -1590,6 +2180,10 @@ pub const ALL: &[(&str, fn())] = &[
         carry_chains_and_partial_flag_writers_match_interpreter,
     ),
     (
+        "chained_conditions_consume_incoming_flags",
+        chained_conditions_consume_incoming_flags,
+    ),
+    (
         "conditions_branch_set_and_move_like_the_interpreter",
         conditions_branch_set_and_move_like_the_interpreter,
     ),
@@ -1610,6 +2204,14 @@ pub const ALL: &[(&str, fn())] = &[
         pushad_popad_page_splits_exit_before_any_effect,
     ),
     (
+        "flat_stack_sequences_check_both_pages_before_the_first_access",
+        flat_stack_sequences_check_both_pages_before_the_first_access,
+    ),
+    (
+        "stack_spans_recheck_access_after_native_return",
+        stack_spans_recheck_access_after_native_return,
+    ),
+    (
         "pushfd_images_match_interpreter",
         pushfd_images_match_interpreter,
     ),
@@ -1622,12 +2224,45 @@ pub const ALL: &[(&str, fn())] = &[
         cli_sti_privilege_and_exit_kinds_match_interpreter,
     ),
     (
+        "only_ram_can_supply_native_segment_descriptors",
+        only_ram_can_supply_native_segment_descriptors,
+    ),
+    ("live_fs_gs_in_32_bit_chains", live_fs_gs_in_32_bit_chains),
+    (
+        "reloaded_fs_reads_the_current_descriptor",
+        reloaded_fs_reads_the_current_descriptor,
+    ),
+    (
+        "split_stack_runs_resume_at_budget_boundaries",
+        split_stack_runs_resume_at_budget_boundaries,
+    ),
+    (
+        "tsc_wraps_across_native_and_interpreted_steps",
+        tsc_wraps_across_native_and_interpreted_steps,
+    ),
+    (
+        "cold_write_retires_a_native_target",
+        cold_write_retires_a_native_target,
+    ),
+    (
+        "reenable_jit_reads_current_segments",
+        reenable_jit_reads_current_segments,
+    ),
+    (
+        "real_mode_with_cached_32_bit_cs_stays_interpreted",
+        real_mode_with_cached_32_bit_cs_stays_interpreted,
+    ),
+    (
         "sti_shadow_and_popfd_pending_irq",
         sti_shadow_and_popfd_pending_irq,
     ),
     (
         "shifts_multiplies_and_bit_operations_match_interpreter",
         shifts_multiplies_and_bit_operations_match_interpreter,
+    ),
+    (
+        "memory_bit_strings_use_signed_indices",
+        memory_bit_strings_use_signed_indices,
     ),
     (
         "xchg16_preserves_high_halves_and_memory_boundaries",
@@ -1660,6 +2295,10 @@ pub const ALL: &[(&str, fn())] = &[
     (
         "division_matches_interpreter_and_leaves_before_a_fault",
         division_matches_interpreter_and_leaves_before_a_fault,
+    ),
+    (
+        "cs_override_checks_live_rights_and_last_byte",
+        cs_override_checks_live_rights_and_last_byte,
     ),
     (
         "checked_data_segments_match_interpreter_ranges_and_faults",

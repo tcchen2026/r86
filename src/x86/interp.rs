@@ -717,7 +717,6 @@ impl Interpreter {
     /// between ordinary batches, cold blocks and single-step handoffs.
     #[cfg(any(
         a64_jit,
-        rv32_jit,
         chip_jit,
         all(feature = "jit", target_arch = "arm", not(feature = "jit-t32"))
     ))]
@@ -761,8 +760,8 @@ impl Interpreter {
         )
     }
 
-    /// ARM11 and RV32 use the cold execution rules for a precise one-step
-    /// handoff. Other JITs use their single-instruction specialization.
+    /// ARM11 shares the cold loop. RV32 uses an ordinary one-step budget,
+    /// so it needs only one copy of the interpreter in SRAM.
     #[cfg(any(
         all(feature = "wasm-jit", target_arch = "wasm32"),
         all(any(rv32_jit, chip_jit), feature = "machine"),
@@ -771,12 +770,12 @@ impl Interpreter {
     ))]
     pub(crate) fn run_one<B: Bus>(cpu: &mut Cpu, bus: &mut B, start_step: u64) -> BatchResult {
         let shadowed = cpu.interrupt_shadow();
-        const SHARED: bool = cfg!(any(
-            rv32_jit,
+        const COLD: bool = cfg!(any(
             chip_jit,
             all(target_arch = "arm", not(feature = "jit-t32"))
         ));
-        let mut result = Self::run_counted_batch::<B, { !SHARED }, SHARED>(
+        const SINGLE: bool = !COLD && !cfg!(rv32_jit);
+        let mut result = Self::run_counted_batch::<B, SINGLE, COLD>(
             cpu,
             bus,
             start_step,
@@ -944,6 +943,13 @@ impl Interpreter {
         // backedge belongs among the instruction dispatcher's live values.
         let chunk_len = loop_budget as u32;
         let mut chunk_left = chunk_len;
+        // NestStation can use the loop countdown instead of a 64-bit
+        // increment per instruction. Only ordinary batches have a single
+        // exit below. Bus timestamps precede the current attempt.
+        let defer_tsc = cfg!(feature = "neststation")
+            && !cfg!(any(feature = "r86chip", feature = "wasm-jit", a64_jit))
+            && !stop_at_control;
+        let mut counted_at = chunk_len;
         #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
         cpu.begin_tsc_batch(chunk_len);
         let mut instruction_eip;
@@ -967,7 +973,11 @@ impl Interpreter {
                 ($operation:expr) => {
                     match $operation {
                         Ok(value) => value,
-                        Err(error) => stop!(BatchStepStop::from(error)),
+                        Err(error) => {
+                            #[cfg(feature = "neststation")]
+                            core::hint::cold_path();
+                            stop!(BatchStepStop::from(error))
+                        }
                     }
                 };
             }
@@ -999,22 +1009,28 @@ impl Interpreter {
                     }
                 };
             }
-            bus.begin_instruction(instruction_step, cpu.tsc());
-            #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
-            cpu.set_tsc_remaining(chunk_left - 1);
-            #[cfg(not(all(feature = "r86chip", any(target_arch = "riscv32", test))))]
-            cpu.advance_tsc(1);
+            if defer_tsc {
+                let due = u64::from(counted_at - chunk_left);
+                bus.begin_instruction(instruction_step, cpu.tsc().wrapping_add(due));
+            } else {
+                bus.begin_instruction(instruction_step, cpu.tsc());
+                #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
+                cpu.set_tsc_remaining(chunk_left - 1);
+                #[cfg(not(all(feature = "r86chip", any(target_arch = "riscv32", test))))]
+                cpu.advance_tsc(1);
+            }
             cpu.segment_override = None;
 
             instruction_eip = cpu.eip;
             let start_eip = instruction_eip;
             bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(start_eip));
             let mut prefix = Prefix::None;
-            let mut lock_prefix = false;
-            let default16 = cpu.code_default16();
-            let mut operand16 = default16;
-            let mut address16 = default16;
-            let mut operand_size_prefix = false;
+            // A repeated override still refers to the CS default. Track
+            // presence, not parity, including when 66h is an SSE prefix.
+            const OPERAND: u8 = 1;
+            const ADDRESS: u8 = 2;
+            const LOCK: u8 = 4;
+            let mut overrides = 0u8;
             let mut opcode = step_try!(fetch_u8(cpu, bus));
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             let mut dynamic_control = false;
@@ -1023,6 +1039,10 @@ impl Interpreter {
             // Prefix bytes dispatch like opcodes. Only a prefix fetches
             // another opcode, still inside the same guest instruction.
             'instruction: loop {
+                let operand_size_prefix = overrides & OPERAND != 0;
+                let operand16 = cpu.code_default16() ^ operand_size_prefix;
+                let address16 = cpu.code_default16() ^ (overrides & ADDRESS != 0);
+                let lock_prefix = overrides & LOCK != 0;
                 macro_rules! apply_prefix {
                     ($effect:expr) => {{
                         $effect;
@@ -1033,7 +1053,7 @@ impl Interpreter {
                             }));
                         }
                         opcode = step_try!(fetch_u8(cpu, bus));
-                        if lock_prefix && !lock_prefix_candidate(opcode) {
+                        if overrides & LOCK != 0 && !lock_prefix_candidate(opcode) {
                             stop!(BatchStepStop::Error(StepError::InvalidOpcode {
                                 eip: start_eip
                             }));
@@ -1041,6 +1061,9 @@ impl Interpreter {
                         continue 'instruction;
                     }};
                 }
+                // Keep these as literal alternatives. Rust lowers ranges to a
+                // second decision tree behind the byte dispatch table on RV32.
+                #[allow(clippy::manual_range_patterns)]
                 match opcode {
                     0x26 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Es)),
                     0x2e => apply_prefix!(cpu.segment_override = Some(SegmentReg::Cs)),
@@ -1048,13 +1071,9 @@ impl Interpreter {
                     0x3e => apply_prefix!(cpu.segment_override = Some(SegmentReg::Ds)),
                     0x64 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Fs)),
                     0x65 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Gs)),
-                    // Repeated overrides always refer to CS.D.
-                    0x66 => apply_prefix!({
-                        operand16 = !default16;
-                        operand_size_prefix = true;
-                    }),
-                    0x67 => apply_prefix!(address16 = !default16),
-                    0xf0 => apply_prefix!(lock_prefix = true),
+                    0x66 => apply_prefix!(overrides |= OPERAND),
+                    0x67 => apply_prefix!(overrides |= ADDRESS),
+                    0xf0 => apply_prefix!(overrides |= LOCK),
                     0xf2 => apply_prefix!(prefix = Prefix::Repne),
                     0xf3 => apply_prefix!(prefix = Prefix::Rep),
                     0xfc => cpu.set_flag(EFLAGS_DF, false),
@@ -1076,7 +1095,7 @@ impl Interpreter {
                         step_try!(hlt(cpu, start_eip));
                         stop!(BatchStepStop::Halted);
                     }
-                    0x50..=0x57 => {
+                    0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 => {
                         let reg = Reg32::from_u3(opcode - 0x50);
                         if operand16 {
                             step_try!(push_u16(cpu, bus, read_reg16(cpu, reg as u8), start_eip));
@@ -1117,7 +1136,7 @@ impl Interpreter {
                             }
                         }
                     }
-                    0x58..=0x5f => {
+                    0x58 | 0x59 | 0x5a | 0x5b | 0x5c | 0x5d | 0x5e | 0x5f => {
                         let reg = Reg32::from_u3(opcode - 0x58);
                         if operand16 {
                             let value = step_try!(pop_u16(cpu, bus, start_eip));
@@ -1230,7 +1249,8 @@ impl Interpreter {
                             set_imul_flags32(cpu, product);
                         }
                     }
-                    0x70..=0x7f => {
+                    0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79 | 0x7a
+                    | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => {
                         let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                         if cc_taken(cpu, opcode) {
                             cold_boundary = true;
@@ -1810,7 +1830,7 @@ impl Interpreter {
                         cpu.set_sub_flags8(lhs, imm, lhs.wrapping_sub(imm));
                     }
                     0x3f => aas(cpu),
-                    0x40..=0x47 => {
+                    0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x47 => {
                         let reg = Reg32::from_u3(opcode - 0x40);
                         if operand16 {
                             let lhs = read_reg16(cpu, reg as u8);
@@ -1824,7 +1844,7 @@ impl Interpreter {
                             cpu.set_inc_flags32(lhs, result);
                         }
                     }
-                    0x48..=0x4f => {
+                    0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x4f => {
                         let reg = Reg32::from_u3(opcode - 0x48);
                         if operand16 {
                             let lhs = read_reg16(cpu, reg as u8);
@@ -2033,7 +2053,7 @@ impl Interpreter {
                         }
                     }
                     0x90 => {}
-                    0x91..=0x97 => {
+                    0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 => {
                         let reg = Reg32::from_u3(opcode - 0x90);
                         if operand16 {
                             let ax = read_reg16(cpu, Reg32::Eax as u8);
@@ -2218,11 +2238,11 @@ impl Interpreter {
                             step_try!(scas(cpu, bus, prefix, 4, address16, start_eip, 0));
                         }
                     }
-                    0xb0..=0xb7 => {
+                    0xb0 | 0xb1 | 0xb2 | 0xb3 | 0xb4 | 0xb5 | 0xb6 | 0xb7 => {
                         let imm = step_try!(fetch_u8(cpu, bus));
                         write_reg8(cpu, opcode - 0xb0, imm);
                     }
-                    0xb8..=0xbf => {
+                    0xb8 | 0xb9 | 0xba | 0xbb | 0xbc | 0xbd | 0xbe | 0xbf => {
                         if operand16 {
                             let imm = step_try!(fetch_u16(cpu, bus));
                             write_reg16(cpu, opcode - 0xb8, imm);
@@ -2563,7 +2583,7 @@ impl Interpreter {
                         }
                         cpu.eip = target;
                     }
-                    0xe0..=0xe2 => {
+                    0xe0 | 0xe1 | 0xe2 => {
                         let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                         let count = if address16 {
                             read_reg16(cpu, Reg32::Ecx as u8).wrapping_sub(1) as u32
@@ -2619,7 +2639,7 @@ impl Interpreter {
                         let rel = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                         cpu.eip = step_try!(near_rel_target(cpu, rel, operand16, start_eip));
                     }
-                    0xe4..=0xe7 | 0xec..=0xef => {
+                    0xe4 | 0xe5 | 0xe6 | 0xe7 | 0xec | 0xed | 0xee | 0xef => {
                         step_try!(execute_scalar_io(
                             cpu,
                             bus,
@@ -2829,6 +2849,12 @@ impl Interpreter {
                     }
                     0x0f => {
                         let opcode2 = step_try!(fetch_u8(cpu, bus));
+                        // WRMSR, RDTSC and RDMSR see the current tick. Resume
+                        // from the value left by a possible write to the TSC.
+                        if defer_tsc && matches!(opcode2, 0x30..=0x32) {
+                            cpu.advance_tsc(u64::from(counted_at - chunk_left + 1));
+                            counted_at = chunk_left - 1;
+                        }
                         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                         {
                             dynamic_control = matches!(opcode2, 0x34 | 0x35);
@@ -2952,6 +2978,11 @@ impl Interpreter {
                 break None;
             }
         };
+        if defer_tsc {
+            // A fault or attention exits before the final decrement.
+            let unattempted = chunk_left - u32::from(reason.is_some());
+            cpu.advance_tsc(u64::from(counted_at - unattempted));
+        }
         cpu.materialize_flags();
         if let Some((reason, instruction_step)) = reason {
             let reason = match reason {
@@ -6088,7 +6119,7 @@ fn outs_string<B: Bus>(
             && width != 1
             && !cpu.flag(EFLAGS_DF)
             && !io_permission_checks_active(cpu)
-            && let Some(token) = mmu::current_read_backing(cpu, bus, linear, AccessKind::Read)
+            && let Some(token) = mmu::current_read_backing(cpu, bus, linear, 1, AccessKind::Read)
         {
             let n = string_count(cpu, false)
                 .min(MAX_STRING_REPEAT_UNITS_PER_STEP - units)
@@ -6225,7 +6256,10 @@ fn try_movs_fast_chunk<B: Bus>(
     let dst = dest_string_mem(cpu, edi);
     let src_linear = mem_linear_checked(cpu, src, u32::from(width), false, eip)?;
     let dst_linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
+    // On P4, real-mode startup spends enough time copying RAM to
+    // amortize the page and SI/DI span checks below.
     if address16
+        && !cfg!(feature = "esp32p4")
         && !bus.device_write_width_supported(PhysAddr(u64::from(src_linear.0)), u32::from(width))
         && !bus.device_write_width_supported(PhysAddr(u64::from(dst_linear.0)), u32::from(width))
     {
@@ -6252,7 +6286,7 @@ fn try_movs_fast_chunk<B: Bus>(
         return Ok(None);
     }
 
-    if !mmu::try_cached_copy(cpu, bus, src_linear, dst_linear, total_bytes) {
+    if !mmu::try_cached_copy(cpu, bus, src_linear, dst_linear, total_bytes, width) {
         let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
         let src_translation = mmu::translate_access(cpu, bus, src_linear, AccessKind::Read, priv_)?;
         let dst_translation =
@@ -6326,9 +6360,10 @@ fn try_stos_fast_chunk<B: Bus>(
     let edi = string_index(cpu, Reg32::Edi, address16);
     let dst = dest_string_mem(cpu, edi);
     let linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
-    // Without paging this is already a physical device window. Win16 instead
-    // qualifies its translated destination below, one page and one DI span at a time.
+    // P4 also fills unpaged RAM. Win16 qualifies its translated
+    // destination below, one page and one DI span at a time.
     if address16
+        && !cfg!(feature = "esp32p4")
         && !paged_word_address
         && !bus.device_write_width_supported(PhysAddr(u64::from(linear.0)), u32::from(width))
     {
@@ -6857,6 +6892,7 @@ fn fetch_u8_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u8, StepError
 // Keep window construction, translation and ordered cross-page byte fetches
 // out of that loop. A miss retains the original CS/fetch fault ordering and
 // advances EIP only for bytes actually fetched; no speculative bytes are read.
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn fetch_u8_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u8, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
@@ -6927,6 +6963,7 @@ fn fetch_u32_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u32, StepErr
     fetch_u32_slow(cpu, bus, eip)
 }
 
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn fetch_u32_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
@@ -6988,6 +7025,7 @@ fn fetch_u16_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u16, StepErr
     fetch_u16_slow(cpu, bus, eip)
 }
 
+#[cfg_attr(feature = "neststation", cold)]
 #[inline(never)]
 fn fetch_u16_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
@@ -7075,7 +7113,14 @@ fn mem_linear_checked(
         return Ok(LinearAddr(mem.offset));
     }
     let segment = cpu.seg(mem.seg);
-    check_data_segment_access(cpu, mem.seg, segment, mem.offset, width, write, eip)?;
+    // Ordinary writable data segments permit both accesses. The limit
+    // still applies, including in real mode and with a segment override.
+    if !(cfg!(feature = "esp32p4")
+        && segment.flags & 0x1e == 0x12
+        && normal_segment_range_contains(segment.limit, mem.offset, width))
+    {
+        check_data_segment_access(cpu, mem.seg, segment, mem.offset, width, write, eip)?;
+    }
     Ok(LinearAddr(mem.offset.wrapping_add(segment.base)))
 }
 
@@ -7247,6 +7292,8 @@ fn check_stack_range(
 
 fn stack_range_contains(stack: SegmentCache, offset: u32, width: u32) -> bool {
     if stack_segment_expand_down(stack) {
+        #[cfg(feature = "neststation")]
+        core::hint::cold_path();
         let upper = if segment_uses_32bit_stack(stack) {
             u32::MAX
         } else {
@@ -7263,6 +7310,7 @@ fn stack_segment_expand_down(stack: SegmentCache) -> bool {
     (access & 0x10) != 0 && (access & 0x08) == 0 && (access & 0x04) != 0
 }
 
+#[cfg_attr(feature = "neststation", inline(always))]
 fn push_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u32, eip: u32) -> Result<(), StepError> {
     if cpu.flat_32bit_stack() {
         let esp = cpu.reg(Reg32::Esp).wrapping_sub(4);
@@ -7273,16 +7321,17 @@ fn push_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u32, eip: u32) -> Result<
         }
     }
     let stack = cpu.seg(SegmentReg::Ss);
-    let esp = stack_offset_sub(stack, stack_pointer_for_cache(cpu, stack), 4);
+    let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 4);
     let linear = stack_linear_checked_with_cache(stack, esp, 4, eip)?;
     mmu::write_linear_u32(cpu, bus, linear, value)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
     Ok(())
 }
 
+#[cfg_attr(feature = "neststation", inline(always))]
 fn push_u16<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u16, eip: u32) -> Result<(), StepError> {
     let stack = cpu.seg(SegmentReg::Ss);
-    let esp = stack_offset_sub(stack, stack_pointer_for_cache(cpu, stack), 2);
+    let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 2);
     let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
     mmu::write_linear_u16(cpu, bus, linear, value)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
@@ -7300,13 +7349,14 @@ fn push_segment<B: Bus>(
         return push_u16(cpu, bus, selector, eip);
     }
     let stack = cpu.seg(SegmentReg::Ss);
-    let esp = stack_offset_sub(stack, stack_pointer_for_cache(cpu, stack), 4);
+    let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 4);
     let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
     mmu::write_linear_u16(cpu, bus, linear, selector)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
     Ok(())
 }
 
+#[cfg_attr(feature = "neststation", inline(always))]
 fn pop_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepError> {
     if cpu.flat_32bit_stack() {
         let esp = cpu.reg(Reg32::Esp);
@@ -7324,6 +7374,7 @@ fn pop_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepErro
     Ok(value)
 }
 
+#[cfg_attr(feature = "neststation", inline(always))]
 fn pop_u16<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, StepError> {
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_pointer_for_cache(cpu, stack);
@@ -7566,17 +7617,50 @@ fn far_call<B: Bus>(
     operand16: bool,
     eip: u32,
 ) -> Result<(), StepError> {
-    if task_switch_for_far_selector(cpu, bus, selector, TaskSwitchSource::Call, eip)? {
-        return Ok(());
-    }
-    if call_gate_for_far_selector(cpu, bus, selector, TaskSwitchSource::Call, eip)? {
-        return Ok(());
-    }
-    let (mut new_cs, target) =
-        resolve_code_branch(cpu, bus, selector, target, operand16, cpu.cpl(), eip)?;
-    let next = push_far_return(cpu, bus, operand16, eip)?;
+    far_branch(
+        cpu,
+        bus,
+        selector,
+        target,
+        operand16,
+        CallGateTransfer::Call,
+        eip,
+    )
+}
+
+fn far_branch<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    selector: u16,
+    target: u32,
+    operand16: bool,
+    transfer: CallGateTransfer,
+    eip: u32,
+) -> Result<(), StepError> {
+    let target = if operand16 { target & 0xffff } else { target };
+    let mut new_cs = if protected_mode_segment_checks(cpu) {
+        // As in tiny386 pmcall, classify the transfer with one descriptor
+        // read. A gate's own selector names a separate descriptor.
+        let desc = branch_descriptor(cpu, bus, selector, eip)?;
+        if !desc.segment() {
+            return system_far_branch(cpu, bus, desc, transfer, eip);
+        }
+        code_branch_cache(desc, cpu.cpl(), eip)?
+    } else {
+        let cache = real_or_v86_segment(cpu, SegmentReg::Cs, selector);
+        if cpu.cr0 & CR0_PE == 0 {
+            check_code_offset(cache, target, eip)?;
+        }
+        cache
+    };
+    let next = match transfer {
+        CallGateTransfer::Call => Some(push_far_return(cpu, bus, operand16, eip)?),
+        CallGateTransfer::Jump => None,
+    };
     prepare_code_branch(cpu, bus, &mut new_cs, target, eip)?;
-    set_current_stack_pointer(cpu, next);
+    if let Some(next) = next {
+        set_current_stack_pointer(cpu, next);
+    }
     cpu.set_seg_cache(SegmentReg::Cs, new_cs);
     cpu.eip = target;
     Ok(())
@@ -7611,18 +7695,15 @@ fn far_jump<B: Bus>(
     operand16: bool,
     eip: u32,
 ) -> Result<(), StepError> {
-    if task_switch_for_far_selector(cpu, bus, selector, TaskSwitchSource::Jump, eip)? {
-        return Ok(());
-    }
-    if call_gate_for_far_selector(cpu, bus, selector, TaskSwitchSource::Jump, eip)? {
-        return Ok(());
-    }
-    let (mut new_cs, target) =
-        resolve_code_branch(cpu, bus, selector, target, operand16, cpu.cpl(), eip)?;
-    prepare_code_branch(cpu, bus, &mut new_cs, target, eip)?;
-    cpu.set_seg_cache(SegmentReg::Cs, new_cs);
-    cpu.eip = target;
-    Ok(())
+    far_branch(
+        cpu,
+        bus,
+        selector,
+        target,
+        operand16,
+        CallGateTransfer::Jump,
+        eip,
+    )
 }
 
 fn far_ret<B: Bus>(
@@ -10222,19 +10303,11 @@ fn stack_pointer_value_for_cache(stack: SegmentCache, value: u32) -> u32 {
 }
 
 fn stack_offset_add(stack: SegmentCache, offset: u32, bytes: u32) -> u32 {
-    if segment_uses_32bit_stack(stack) {
-        offset.wrapping_add(bytes)
-    } else {
-        u32::from((offset as u16).wrapping_add(bytes as u16))
-    }
+    stack_pointer_value_for_cache(stack, offset.wrapping_add(bytes))
 }
 
 fn stack_offset_sub(stack: SegmentCache, offset: u32, bytes: u32) -> u32 {
-    if segment_uses_32bit_stack(stack) {
-        offset.wrapping_sub(bytes)
-    } else {
-        u32::from((offset as u16).wrapping_sub(bytes as u16))
-    }
+    stack_pointer_value_for_cache(stack, offset.wrapping_sub(bytes))
 }
 
 fn current_stack_pointer(cpu: &Cpu) -> u32 {
@@ -10419,41 +10492,45 @@ enum CallGateTransfer {
     Jump,
 }
 
-fn call_gate_for_far_selector<B: Bus>(
+fn system_far_branch<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
-    selector: u16,
-    source: TaskSwitchSource,
+    desc: DescriptorRaw,
+    transfer: CallGateTransfer,
     eip: u32,
-) -> Result<bool, StepError> {
-    if (cpu.cr0 & CR0_PE) == 0 || (cpu.eflags & EFLAGS_VM) != 0 {
-        return Ok(false);
-    }
-    let Some(gate) = fetch_descriptor_raw(cpu, bus, selector)? else {
-        return Ok(false);
+) -> Result<(), StepError> {
+    let selector = desc.selector;
+    let code = u32::from(selector & !3);
+    let source = match transfer {
+        CallGateTransfer::Call => TaskSwitchSource::Call,
+        CallGateTransfer::Jump => TaskSwitchSource::Jump,
     };
-    if gate.segment() || !gate.call_gate() {
-        return Ok(false);
-    }
-
-    validate_system_gate_privilege(cpu, selector, gate, eip)?;
-    if !gate.present() {
-        return Err(StepError::SegmentNotPresent {
-            eip,
-            code: u32::from(selector & !3),
-        });
-    }
-
-    match source {
-        TaskSwitchSource::Call => {
-            call_gate_call(cpu, bus, selector, gate, eip)?;
+    if desc.call_gate() || desc.descriptor_type() == 5 {
+        validate_system_gate_privilege(cpu, selector, desc, eip)?;
+        if !desc.present() {
+            return Err(StepError::SegmentNotPresent { eip, code });
         }
-        TaskSwitchSource::Jump => {
-            call_gate_jump(cpu, bus, selector, gate, eip)?;
+        if desc.descriptor_type() == 5 {
+            return task_switch_from_tss_selector(
+                cpu,
+                bus,
+                desc.task_gate_selector(),
+                source,
+                None,
+                eip,
+                0,
+            );
         }
-        TaskSwitchSource::Interrupt | TaskSwitchSource::Iret => return Ok(false),
+        return match transfer {
+            CallGateTransfer::Call => call_gate_call(cpu, bus, selector, desc, eip),
+            CallGateTransfer::Jump => call_gate_jump(cpu, bus, selector, desc, eip),
+        };
     }
-    Ok(true)
+    if matches!(desc.descriptor_type(), 1 | 3 | 9 | 11) {
+        validate_direct_tss_privilege(cpu, selector, desc, eip)?;
+        return task_switch_to_tss(cpu, bus, selector, desc, source, None, eip);
+    }
+    Err(StepError::GeneralProtection { eip, code })
 }
 
 fn call_gate_call<B: Bus>(
@@ -10671,51 +10748,6 @@ fn descriptor_cache(desc: DescriptorRaw, selector: u16) -> SegmentCache {
         desc.byte_limit(),
         ((desc.high >> 8) & 0xf0ff) as u16,
     )
-}
-
-fn task_switch_for_far_selector<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    selector: u16,
-    source: TaskSwitchSource,
-    eip: u32,
-) -> Result<bool, StepError> {
-    if (cpu.cr0 & CR0_PE) == 0 || (cpu.eflags & EFLAGS_VM) != 0 {
-        return Ok(false);
-    }
-    let Some(desc) = fetch_descriptor_raw(cpu, bus, selector)? else {
-        return Ok(false);
-    };
-    if desc.segment() {
-        return Ok(false);
-    }
-    match desc.descriptor_type() {
-        5 => {
-            validate_system_gate_privilege(cpu, selector, desc, eip)?;
-            if !desc.present() {
-                return Err(StepError::SegmentNotPresent {
-                    eip,
-                    code: u32::from(selector & !3),
-                });
-            }
-            task_switch_from_tss_selector(
-                cpu,
-                bus,
-                desc.task_gate_selector(),
-                source,
-                None,
-                eip,
-                0,
-            )?;
-            Ok(true)
-        }
-        1 | 3 | 9 | 11 => {
-            validate_direct_tss_privilege(cpu, selector, desc, eip)?;
-            task_switch_to_tss(cpu, bus, selector, desc, source, None, eip)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 fn validate_system_gate_privilege(
@@ -12101,7 +12133,10 @@ pub(crate) fn try_load_cached_segment<B: Bus>(
         return false;
     }
     if selector == 0 {
-        cpu.set_seg_cache(seg, SegmentCache::new(0, 0, 0, 0));
+        let cache = SegmentCache::new(0, 0, 0, 0);
+        if !cfg!(rv32_jit) || cpu.seg(seg) != cache {
+            cpu.set_seg_cache(seg, cache);
+        }
         return true;
     }
     if selector & 0xfffc == 0 || !bus.linear_translation_cache_enabled() {
@@ -12123,8 +12158,13 @@ pub(crate) fn try_load_cached_segment<B: Bus>(
     };
     // Native helpers must not observe device memory during a quiet invocation.
     // A cached translation may name framebuffer backing as well as RAM.
-    if bus.classify_phys(bus.cached_backing_phys(token), 8) != crate::x86::mem::PhysRegionKind::Ram
-    {
+    // The RV32 data cache admits whole RAM pages or marked I/O pages.
+    #[cfg(rv32_jit)]
+    let ram = !cpu.translation_cache.is_ioram(linear);
+    #[cfg(not(rv32_jit))]
+    let ram = bus.classify_phys(bus.cached_backing_phys(token), 8)
+        == crate::x86::mem::PhysRegionKind::Ram;
+    if !ram {
         return false;
     }
     let desc = DescriptorRaw {
@@ -12140,7 +12180,12 @@ pub(crate) fn try_load_cached_segment<B: Bus>(
     if !descriptor_loadable_for_segment(desc, seg, cpu.cpl()) || !desc.present() {
         return false;
     }
-    cpu.set_seg_cache(seg, descriptor_cache(desc, selector));
+    let cache = descriptor_cache(desc, selector);
+    // A reloaded selector can name a changed descriptor. Skip the RV32 frame
+    // update only after reading and validating the current descriptor.
+    if !cfg!(rv32_jit) || cpu.seg(seg) != cache {
+        cpu.set_seg_cache(seg, cache);
+    }
     true
 }
 
@@ -12158,28 +12203,33 @@ fn resolve_code_branch<B: Bus>(
     cpl: u8,
     eip: u32,
 ) -> Result<(SegmentCache, u32), StepError> {
+    let desc = branch_descriptor(cpu, bus, selector, eip)?;
     let target = if operand16 { target & 0xffff } else { target };
-    if cpu.cr0 & CR0_PE == 0 || cpu.eflags & EFLAGS_VM != 0 {
-        let cache = real_or_v86_segment(cpu, SegmentReg::Cs, selector);
-        if cpu.cr0 & CR0_PE == 0 {
-            check_code_offset(cache, target, eip)?;
-        }
-        return Ok((cache, target));
-    }
+    Ok((code_branch_cache(desc, cpl, eip)?, target))
+}
+
+fn branch_descriptor<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    selector: u16,
+    eip: u32,
+) -> Result<DescriptorRaw, StepError> {
+    fetch_descriptor_raw(cpu, bus, selector)?.ok_or(StepError::GeneralProtection {
+        eip,
+        code: u32::from(selector & !3),
+    })
+}
+
+fn code_branch_cache(desc: DescriptorRaw, cpl: u8, eip: u32) -> Result<SegmentCache, StepError> {
+    let selector = desc.selector;
     let code = u32::from(selector & !3);
-    let Some(desc) = fetch_descriptor_raw(cpu, bus, selector)? else {
-        return Err(StepError::GeneralProtection { eip, code });
-    };
     if !code_descriptor_loadable(desc, (selector & 3) as u8, cpl) {
         return Err(StepError::GeneralProtection { eip, code });
     }
     if !desc.present() {
         return Err(StepError::SegmentNotPresent { eip, code });
     }
-    Ok((
-        descriptor_cache(desc, (selector & !3) | u16::from(cpl)),
-        target,
-    ))
+    Ok(descriptor_cache(desc, (selector & !3) | u16::from(cpl)))
 }
 
 // Descriptor type/privilege/presence precede stack access. The target limit
@@ -13562,6 +13612,27 @@ fn decode_mem_addr<B: Bus>(
     if !address16 && rm != Reg32::Esp as u8 {
         return decode_mem_addr32_nosib(cpu, bus, mode, rm);
     }
+    #[cfg(feature = "esp32p4")]
+    if address16 {
+        // The frequent [SI], [DI] and [BP+disp8] forms.
+        if modrm & 0xc6 == 4 {
+            let offset = read_reg16(cpu, Reg32::Esi as u8 + (rm & 1));
+            return Ok(MemAddr::new(
+                memory_segment(cpu, SegmentReg::Ds),
+                u32::from(offset),
+            ));
+        }
+        if modrm & 0xc7 == 0x46
+            && let Some(disp) = try_fetch_u8(cpu, bus)
+        {
+            let bp = read_reg16(cpu, Reg32::Ebp as u8);
+            let offset = bp.wrapping_add_signed(i16::from(disp as i8));
+            return Ok(MemAddr::new(
+                memory_segment(cpu, SegmentReg::Ss),
+                u32::from(offset),
+            ));
+        }
+    }
     decode_mem_addr_slow(cpu, bus, mode, rm, address16, None)
 }
 
@@ -14523,6 +14594,39 @@ mod tests {
             }
         ));
         assert_eq!((ram.instruction_tsc, cpu.tsc()), (3, 4));
+    }
+
+    #[test]
+    fn batch_tsc_write_at_attention_and_faulting_read_charge_once() {
+        let mut cpu = flat_cpu();
+        let mut ram = Ram::new();
+        // NOP, WRMSR, NOP, RDTSC. Stop on the write and fault on the read.
+        ram.data[..6].copy_from_slice(&[0x90, 0x0f, 0x30, 0x90, 0x0f, 0x31]);
+        cpu.set_reg(Reg32::Ecx, MSR_TSC);
+        cpu.set_reg(Reg32::Eax, u32::MAX);
+        cpu.set_reg(Reg32::Edx, u32::MAX);
+        cpu.set_tsc(7);
+        ram.attention_step = Some(11);
+        let write = Interpreter::run_batch(&mut cpu, &mut ram, 10, 8);
+        assert_eq!(write.ran, 2);
+        assert!(matches!(write.stop, BatchStop::Attention { .. }));
+        assert_eq!((ram.instruction_tsc, cpu.tsc()), (8, u64::MAX));
+
+        ram.attention_step = None;
+        cpu.set_seg_cache(SegmentReg::Cs, flat_big_cache(0x1b));
+        cpu.cr4 = CR4_TSD;
+        let read = Interpreter::run_batch(&mut cpu, &mut ram, 12, 8);
+        assert_eq!(read.ran, 2);
+        assert!(matches!(
+            read.stop,
+            BatchStop::Step {
+                instruction_eip: 4,
+                reason: BatchStepStop::Error(StepError::GeneralProtection { eip: 4, code: 0 }),
+                ..
+            }
+        ));
+        assert_eq!((ram.instruction_tsc, cpu.tsc()), (0, 1));
+        assert_eq!(cpu.reg(Reg32::Eax), u32::MAX);
     }
 
     #[test]
@@ -27628,13 +27732,7 @@ mod tests {
         write_tss32(&mut ram, NEXT_TSS_BASE, incoming);
         let mut cpu = task_switch_cpu(0x111);
         assert_eq!(
-            task_switch_for_far_selector(
-                &mut cpu,
-                &mut ram,
-                NEXT_TSS_SEL,
-                TaskSwitchSource::Call,
-                0x100
-            ),
+            far_call(&mut cpu, &mut ram, NEXT_TSS_SEL, 0, false, 0x100),
             Err(StepError::TaskSwitchFault {
                 eip: 0x2222,
                 vector: 10,
@@ -31213,13 +31311,7 @@ mod tests {
         ram.write_descriptor_raw(6, low, high);
         ram.write_u32(CURRENT_TSS_BASE + 0x20, 0xfeed_face);
         let mut cpu = task_switch_cpu(0x100);
-        let result = task_switch_for_far_selector(
-            &mut cpu,
-            &mut ram,
-            NEXT_TSS_SEL,
-            TaskSwitchSource::Call,
-            0x100,
-        );
+        let result = far_call(&mut cpu, &mut ram, NEXT_TSS_SEL, 0, false, 0x100);
         assert_eq!(
             result,
             Err(StepError::InvalidTss {
@@ -31251,13 +31343,7 @@ mod tests {
             let mut cpu = task_switch_cpu(0x111);
             // The hidden TR still addresses 500h after the GDT entry changes.
             write_tss_descriptor(&mut ram, 5, 0x3800, true, 0x67);
-            let result = task_switch_for_far_selector(
-                &mut cpu,
-                &mut ram,
-                NEXT_TSS_SEL,
-                TaskSwitchSource::Call,
-                0x100,
-            );
+            let result = far_call(&mut cpu, &mut ram, NEXT_TSS_SEL, 0, false, 0x100);
             assert_eq!(cpu.tr, NEXT_TSS_SEL);
             assert_eq!(cpu.eip, image.eip);
             assert_eq!(cpu.ldtr_cache.base, 0xb00);
@@ -31278,7 +31364,7 @@ mod tests {
                 assert_eq!(cpu.seg(seg).flags, 0);
                 assert_eq!(cpu.cpl(), if seg == SegmentReg::Ss { 3 } else { 0 });
             } else {
-                assert_eq!(result, Ok(true));
+                assert_eq!(result, Ok(()));
                 assert_eq!(cpu.seg(SegmentReg::Cs).selector, 0x0c);
                 assert_ne!(ram.data[0xb0d] & 1, 0);
                 assert_ne!(ram.data[0xb15] & 1, 0);
@@ -31304,13 +31390,7 @@ mod tests {
         let image = test_tss32(0x2222, 0x900);
         write_tss32(&mut ram, NEXT_TSS_BASE, image);
         assert_eq!(
-            task_switch_for_far_selector(
-                &mut cpu,
-                &mut ram,
-                NEXT_TSS_SEL,
-                TaskSwitchSource::Call,
-                0x100
-            ),
+            far_call(&mut cpu, &mut ram, NEXT_TSS_SEL, 0, false, 0x100),
             Err(StepError::TaskSwitchFault {
                 eip: 0x2222,
                 vector: 12,
@@ -31341,19 +31421,13 @@ mod tests {
             let mut cpu = task_switch_cpu(0x111);
             cpu.cr0 |= CR0_PG;
             cpu.cr3 = 0x1000;
-            let result = task_switch_for_far_selector(
-                &mut cpu,
-                &mut ram,
-                NEXT_TSS_SEL,
-                TaskSwitchSource::Call,
-                0x100,
-            );
+            let result = far_call(&mut cpu, &mut ram, NEXT_TSS_SEL, 0, false, 0x100);
             assert_eq!(cpu.cr3, 0x3000);
             assert_eq!(cpu.tr, NEXT_TSS_SEL);
             assert_eq!(cpu.eip, 0x2222);
             assert_eq!(ram.read_u32(CURRENT_TSS_BASE + 0x20), 0x111);
             if present {
-                assert_eq!(result, Ok(true));
+                assert_eq!(result, Ok(()));
                 assert_eq!(cpu.seg(SegmentReg::Cs).base, 0x1234_0000);
                 assert_ne!(ram.data[0x2055] & 1, 0);
                 assert_eq!(ram.data[0x55] & 1, 0); // Old address space untouched by CS load.

@@ -6,8 +6,8 @@
 //! The interpreter handles that boundary with its ordinary fetch/fault ordering.
 //! A decoded branch ends the block. No speculative target fetch is performed.
 //!
-//! The A64 code16 entry selects 16-bit defaults and accepts 66h/67h overrides.
-//! Other entries retain 32-bit addressing. Memory operands carry x86 effective
+//! Code16 selects 16-bit defaults and accepts 66h/67h overrides. The RV32
+//! backends also lower 67h in 32-bit code. Memory operands carry x86 effective
 //! addresses and segments, never software-TLB entries or native pointers.
 //! The memory adapter decides whether a
 //! store can commit natively or must leave before the attempted instruction.
@@ -659,7 +659,10 @@ impl Reader<'_> {
         ))
     }
 
-    fn instruction<const ARM11: bool, const CHIP: bool>(&mut self, eip: u32) -> Option<Instruction> {
+    fn instruction<const ARM11: bool, const CHIP: bool>(
+        &mut self,
+        eip: u32,
+    ) -> Option<Instruction> {
         let start = self.at;
         let mut bits = if self.code16 { 16 } else { 32 };
         self.address16 = self.code16;
@@ -674,7 +677,9 @@ impl Reader<'_> {
             }
             match self.byte()? {
                 0x66 if self.code16 || bits == 32 => bits = if self.code16 { 32 } else { 16 },
-                0x67 if self.code16 || CHIP => self.address16 = !self.code16,
+                0x67 if self.code16 || CHIP || cfg!(rv32_jit) && self.extended => {
+                    self.address16 = !self.code16;
+                }
                 0x26 => segment = Some(SegmentReg::Es),
                 0x2e => segment = Some(SegmentReg::Cs),
                 0x36 => segment = Some(SegmentReg::Ss),
@@ -694,9 +699,11 @@ impl Reader<'_> {
         }
         // ARM11 and RV32 lower single LODS/STOS with SI/DI. Their other
         // strings, including address-size overrides, use the interpreter.
-        if (self.code16 || CHIP && self.address16)
+        if (self.code16 || (CHIP || cfg!(rv32_jit)) && self.address16)
             && matches!(opcode, 0x6c..=0x6f | 0xa4..=0xa7 | 0xaa..=0xaf)
-            && !(!CHIP && (ARM11 || cfg!(rv32_jit))
+            && !(!CHIP
+                && (ARM11 || cfg!(rv32_jit))
+                && self.code16
                 && self.address16
                 && !repeat
                 && matches!(opcode, 0xaa..=0xad))
@@ -1497,6 +1504,16 @@ fn read_block<const ARM11: bool, const CHIP: bool>(
         result.byte_len = reader.at;
         result.instructions.push(instruction);
         pc = instruction.next_eip;
+        // RV32 reloads the live segment bounds before the next access.
+        // Unsupported loads still end the compiled prefix before the load.
+        if cfg!(rv32_jit)
+            && matches!(
+                instruction.op,
+                Op::LoadSegment { .. } | Op::PopSegment { .. } | Op::Movs { repeat: false, .. }
+            )
+        {
+            continue;
+        }
         if matches!(
             instruction.op,
             Op::Branch { .. }

@@ -68,6 +68,7 @@ impl Store {
     }
 
     /// Slot of the record with this key.
+    #[cfg_attr(rv32_jit, inline(always))]
     pub fn find(&self, eip: u32, facts: u32, backing: u64) -> Option<usize> {
         let set = self.set(eip, backing);
         self.eips[set].iter().enumerate().find_map(|(way, &tag)| {

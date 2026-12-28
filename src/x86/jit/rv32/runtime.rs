@@ -11,11 +11,9 @@
 //! reset. The block index is a fixed table ([`super::store`]); a full set
 //! drops one record, which only forgets that block.
 //!
-//! Only control-transfer targets and instructions after an interpreter handoff
-//! are entries; straight-line cold code is interpreted up to the next transfer.
-//! A direct-mapped counter admits an entry on its sixteenth visit: with a
-//! 4 MiB arena, compiling lukewarm boot code thrashes the cache (measured on
-//! the TinyCore boot: admission at three visits compiled each block ~8 times).
+//! A direct-mapped counter samples entry addresses between interpreter
+//! batches. Cold code runs through transfers so each branch need not probe
+//! the block index. The dispatch table is synchronized only on native entry.
 //!
 //! Blocks chain through a native table of [eip, code] pairs, one plane per
 //! privilege so supervisor-only code is never reached from CPL 3. An entry is
@@ -54,18 +52,14 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 const HEAT: usize = 4096;
 const HOT: u8 = 16;
-/// 16-bit Windows code is spread over many blocks that run a few dozen times.
-/// On an ESP32-S31, compiling and fetching those from PSRAM costs more than
-/// interpreting them from SRAM: W95A's applications took 175 s with 16 visits,
-/// 164 s with 200 and 163 s without 16-bit blocks (desktop: 43, 43 and 90
-/// cycles per instruction).
-const HOT16: u8 = 200;
-/// Records in the block index: four-way sets, 48 bytes each. On W95A 8192
+/// Most 16-bit Windows blocks run too rarely to repay compilation
+/// and instruction fetches from PSRAM. Count probes after cold batches.
+const HOT16: u8 = 4 * HOT;
+/// Records in the block index: four-way sets. On W95A 8192
 /// cost 0.3% more instructions than 32768.
 const BLOCKS: usize = 8192;
 const BLOCK_INSTRUCTIONS: usize = 32;
 const WINDOW: usize = 480;
-const FIRST_BATCH: u64 = 16;
 const TF: u32 = 1 << 8;
 const VM: u32 = 1 << 17;
 const IOPL: u32 = 3 << 12;
@@ -155,8 +149,8 @@ enum Lookup {
     Native(Native),
     /// The interpreter executes this instruction; the next may be native.
     Interpret,
-    /// Not yet admitted. True when this address was not being counted.
-    Cold(bool),
+    /// Not yet admitted.
+    Cold,
 }
 
 /// What the block index holds for the current EIP.
@@ -181,8 +175,8 @@ struct Execution {
     stop: Stop,
 }
 
-/// Generated entry: saves the callee-saved registers, loads guest GPRs from the
-/// frame and jumps to the block. The chain returns to the caller itself.
+/// Generated entry saves callee-saved registers, loads GPRs from the CPU
+/// and jumps to the block. The chain returns to the caller itself.
 type Invoke = unsafe extern "C" fn(*mut Frame, usize);
 
 /// `Frame::load_segment`: only loads that need no walk, fault or device.
@@ -197,8 +191,13 @@ unsafe extern "C" fn load_segment(frame: *mut Frame, segment: u32, selector: u32
         if !crate::x86::interp::try_load_cached_segment(cpu, bus, segment, selector as u16) {
             return 0;
         }
+        // Entry consumed any earlier changes. A native load can change
+        // only this segment, and refreshes it before the next instruction.
         let changed = cpu.take_jit_changed_segments();
-        frame.set_segments(cpu, changed);
+        if changed != 0 {
+            debug_assert_eq!(changed, 1 << segment as u8);
+            frame.set_segment(cpu, segment);
+        }
     }
     1
 }
@@ -390,6 +389,7 @@ impl Engine {
     }
 
     /// The record for the current EIP, revalidated against its page version.
+    #[cfg_attr(feature = "esp32p4", inline(always))]
     fn probe(&mut self, cpu: &mut Cpu, bus: &mut HostBus) -> Probe {
         let linear = cpu.seg(SegmentReg::Cs).base.wrapping_add(cpu.eip);
         // A miss stays an architectural fetch for the interpreter.
@@ -403,23 +403,10 @@ impl Engine {
         // SAFETY: CodePages owns a stable cell until clear() discards all
         // records; it changes only outside native invocations.
         if unsafe { *record.version_ptr } != record.version {
-            // Promotion revokes writable aliases before the bytes are
-            // compared, so they cannot change again before execution.
-            let (offset, version, version_ptr) = bus.jit_code_stamp(cpu, hit.backing);
-            let len = record.source_len as usize;
-            // SAFETY: a native record's source is `len` bytes in the arena,
-            // which is reset only together with the store.
-            if record.address == 0
-                || bus.jit_code_bytes(offset, len)
-                    != unsafe { core::slice::from_raw_parts(record.source, len) }
-            {
-                self.stats.invalidations += 1;
-                self.store.remove(slot);
-                return Probe::Known(Lookup::Cold(false));
-            }
-            self.store.revalidate(slot, version, version_ptr);
+            let Some(version_ptr) = self.revalidate(cpu, bus, slot, hit.backing) else {
+                return Probe::Known(Lookup::Cold);
+            };
             record.version_ptr = version_ptr;
-            self.stats.revalidations += 1;
         }
         if record.address == 0 {
             return Probe::Known(Lookup::Interpret);
@@ -429,6 +416,36 @@ impl Engine {
             instructions: record.instructions,
             version: record.version_ptr,
         }))
+    }
+
+    // Keep the byte comparison and page promotion out of both hot probes.
+    #[cfg_attr(feature = "esp32p4", inline(never))]
+    #[cfg_attr(not(feature = "esp32p4"), inline(always))]
+    fn revalidate(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut HostBus,
+        slot: usize,
+        backing: BackingToken,
+    ) -> Option<*const u64> {
+        let record = self.store.get(slot);
+        // Promotion revokes writable aliases before the bytes are
+        // compared, so they cannot change again before execution.
+        let (offset, version, version_ptr) = bus.jit_code_stamp(cpu, backing);
+        let len = record.source_len as usize;
+        // SAFETY: a native record's source is `len` bytes in the arena,
+        // which is reset only together with the store.
+        if record.address == 0
+            || bus.jit_code_bytes(offset, len)
+                != unsafe { core::slice::from_raw_parts(record.source, len) }
+        {
+            self.stats.invalidations += 1;
+            self.store.remove(slot);
+            return None;
+        }
+        self.store.revalidate(slot, version, version_ptr);
+        self.stats.revalidations += 1;
+        Some(version_ptr)
     }
 
     /// Classify the current EIP, admitting or compiling it when hot.
@@ -443,12 +460,12 @@ impl Engine {
             [(cpu.eip ^ (cpu.eip >> 12) ^ (backing.0 as u32 >> 7)) as usize & (HEAT - 1)];
         if heat.0 != cpu.eip {
             *heat = (cpu.eip, 1);
-            return Ok(Lookup::Cold(true));
+            return Ok(Lookup::Cold);
         }
         heat.1 += 1;
         let hot = if facts & CODE16 != 0 { HOT16 } else { HOT };
         if heat.1 < hot {
-            return Ok(Lookup::Cold(false));
+            return Ok(Lookup::Cold);
         }
         *heat = (0, 0);
         // Promotion revokes writable aliases before any native execution.
@@ -529,10 +546,10 @@ impl Engine {
         let limit = cpu.seg(SegmentReg::Cs).limit;
         !cpu.interrupt_shadow()
             && !cpu.halted
+            && cpu.cr0 & CR0_PE != 0
             && cpu.eflags & (TF | VM) == 0
             && if cpu.code_default16() {
-                cpu.cr0 & CR0_PE != 0
-                    && limit <= 0xffff
+                limit <= 0xffff
                     && cpu.eip <= limit
                     && cpu.seg(SegmentReg::Ss).flags & SEGMENT_FLAG_DEFAULT_BIG == 0
             } else {
@@ -540,27 +557,24 @@ impl Engine {
             }
     }
 
-    /// Give the frame's registers, flags and completed instructions to `cpu`.
+    /// The shared exit already stored the eight GPRs in `cpu`.
     fn commit(&self, cpu: &mut Cpu, before: u32) {
-        cpu.regs = self.frame.regs;
-        cpu.eip = if self.frame.tag == 0 {
-            self.frame.eip
-        } else {
-            self.frame.eip & 0xffff
-        };
         cpu.jit_commit_flags(self.frame.eflags());
         cpu.advance_tsc(u64::from(before - self.frame.remaining));
     }
 
-    /// Take registers, flags and changed segments from `cpu`.
+    /// Take flags and changed segments from `cpu`.
     fn load(&mut self, cpu: &mut Cpu, bus: &HostBus) {
         cpu.begin_instruction();
         cpu.segment_override = None;
-        self.frame.regs = cpu.regs;
-        self.frame.eip = cpu.eip;
         self.frame.quiet = u32::from(bus.batch_interrupts_quiet());
         self.frame.set_eflags(cpu.effective_eflags());
-        let changed = cpu.take_jit_changed_segments();
+        let mut changed = cpu.take_jit_changed_segments();
+        // A previous engine may have consumed the CPU's change bits.
+        // The frame gets its CPU pointer on the first native entry.
+        if self.frame.cpu == 0 {
+            changed = 0x3f;
+        }
         self.frame.set_segments(cpu, changed);
     }
 
@@ -583,6 +597,7 @@ impl Engine {
         self.frame.dispatch = self.dispatch as u32;
         self.frame.load_segment = load_segment as *const () as usize as u32;
         self.frame.popf_mask = crate::x86::interp::popfd_change_mask(cpu).unwrap_or(0);
+        let mut before = budget;
         let mut address = block.address;
         let mut interpreted = 0;
         let stop = 'chain: loop {
@@ -593,7 +608,6 @@ impl Engine {
             self.frame.tlb_state = state as u32;
             self.frame.cpu = core::ptr::from_mut(cpu) as usize as u32;
             self.frame.bus = core::ptr::from_mut(bus) as usize as u32;
-            let before = self.frame.remaining;
             // SAFETY: the entry, dispatcher and blocks were emitted for this
             // ABI and published in the live arena; table entries name only
             // blocks validated in the current context. The frame outlives the
@@ -605,15 +619,25 @@ impl Engine {
                 entry(&mut *self.frame, address);
             }
             self.stats.invocations += 1;
-            self.commit(cpu, before);
+            // An uninterrupted chain keeps its flags deferred and charges
+            // the elapsed steps only when an observer can see the CPU.
+            cpu.eip = if self.frame.tag == 0 {
+                self.frame.eip
+            } else {
+                self.frame.eip & 0xffff
+            };
             let exit = self.frame.exit;
             if self.frame.remaining == 0 || !matches!(exit, EXIT_BOUNDARY | EXIT_INTERPRET) {
+                self.commit(cpu, before);
                 break Stop::Native(exit);
             }
             // A dispatch miss resolves the target; a precise exit interprets
             // its instruction first.
             let mut interpret = exit == EXIT_INTERPRET;
-            self.stats.memory_exits += u64::from(interpret);
+            if interpret {
+                self.commit(cpu, before);
+                self.stats.memory_exits += 1;
+            }
             loop {
                 if interpret {
                     let step = start.wrapping_add(u64::from(budget - self.frame.remaining));
@@ -653,12 +677,20 @@ impl Engine {
                         self.stats.resolved += 1;
                         break;
                     }
-                    Probe::Known(Lookup::Interpret) => interpret = true,
-                    _ => break 'chain Stop::Boundary,
+                    other => {
+                        if !interpret {
+                            self.commit(cpu, before);
+                        }
+                        if !matches!(other, Probe::Known(Lookup::Interpret)) {
+                            break 'chain Stop::Boundary;
+                        }
+                        interpret = true;
+                    }
                 }
             }
             if interpret {
                 self.load(cpu, bus);
+                before = self.frame.remaining;
             }
         };
         let ran = u64::from(budget - self.frame.remaining);
@@ -684,14 +716,13 @@ impl Engine {
             let (limit, attention) = bus
                 .batch_attention_limit(start.wrapping_add(ran), budget - ran)
                 .unwrap_or((1, false));
-            // A first visit is probably the only one: interpret a short batch
-            // through transfers. Once an address is being counted, stop at
-            // each block boundary so that admission sees every visit.
-            let mut cold = None;
+            let mut cold = false;
             if eligible {
-                self.sync(cpu, bus);
                 match self.lookup(cpu, bus)? {
                     Lookup::Native(block) if u64::from(block.instructions) <= limit => {
+                        // The index checks its own versions. Only a native
+                        // chain can observe published table entries.
+                        self.sync(cpu, bus);
                         let step = start.wrapping_add(ran);
                         let Execution {
                             ran: executed,
@@ -731,17 +762,23 @@ impl Engine {
                         continue;
                     }
                     Lookup::Native(_) | Lookup::Interpret => (),
-                    Lookup::Cold(first) => cold = Some(first),
+                    Lookup::Cold => cold = true,
                 }
             }
-            let mut batch = if let Some(first) = cold {
-                let step = start.wrapping_add(ran);
-                if first {
-                    Interpreter::run_batch(cpu, bus, step, (budget - ran).min(FIRST_BATCH))
+            let mut batch = if cold {
+                // P4 spends more time looking up cold Windows blocks than it
+                // saves by compiling them earlier, especially in 16-bit code.
+                let (batch32, batch16) = if cfg!(feature = "esp32p4") {
+                    (48, 128)
                 } else {
-                    let limit = (budget - ran).min(BLOCK_INSTRUCTIONS as u64);
-                    Interpreter::run_cold(cpu, bus, step, limit)
-                }
+                    (16, 64)
+                };
+                let batch = if cpu.code_default16() {
+                    batch16
+                } else {
+                    batch32
+                };
+                Interpreter::run_batch(cpu, bus, start.wrapping_add(ran), (budget - ran).min(batch))
             } else if eligible || shadowed {
                 Interpreter::run_one(cpu, bus, start.wrapping_add(ran))
             } else {
