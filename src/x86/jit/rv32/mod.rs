@@ -1,5 +1,5 @@
 //! i386 -> RV32 translation for microcontroller cores with IMC, Zba, Zbb and
-//! Zcb (Espressif ESP32-S31, and ESP32-P4 from revision 3). Selected by the
+//! Zcb (Espressif ESP32-S31 and ESP32-P4 from revision 3.1). Selected by the
 //! `jit-rv32` feature.
 //!
 //! Scope: protected-mode integer code, 32-bit, or 16-bit with a 16-bit stack.
@@ -10,8 +10,8 @@
 //!
 //! Validation: `asm` is compared with the GNU assembler. The differential tests
 //! and a whole PC run on QEMU's RV32 `virt` machine; see
-//! `design/VALIDATION.md`. An ESP32-S31 boots Windows 95 with it, with guest RAM
-//! identical to QEMU's.
+//! `rv32_guide.md`. Windows 95 RAM hashes on ESP32-S31 and ESP32-P4
+//! v3.2 matched QEMU at the corresponding guest memory sizes.
 
 #[cfg(all(feature = "machine", rv32_jit))]
 pub mod arena;

@@ -1,11 +1,11 @@
 # r86
 
-**A heavily optimized x86 emulator for ARM32 and ARM64 devices.**
+**An optimized x86 emulator for ARM32, ARM64 and RV32 devices.**
 
 r86 emulates a complete PC and boots DOS, Linux and even Windows. Our main focus
 is iOS, macOS and Raspberry Pi-based devices such as the M5Stack Cardputer Zero.
-The core interpreter needs no JIT, hypervisor or executable memory; optional
-JITs add speed on ARM64 and ARMv6K.
+The core interpreter needs no JIT, hypervisor or executable memory. Optional
+JITs accelerate ARM64, ARMv6K and RV32 hosts.
 
 ## Try it now
 
@@ -17,6 +17,7 @@ JITs add speed on ARM64 and ARMv6K.
 | Windows (x64 or ARM64) | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Extract the ZIP for your CPU and run `r86-win.exe`. |
 | Linux ARM64 | [Download the latest release](https://github.com/tcchen2026/r86/releases/latest). Install the DEB or make the AppImage executable. Requires GTK 3.22+ and glibc 2.27+. |
 | Nintendo 3DS | [Build and install on 3DS](3ds_guide.md) |
+| RV32 · ESP32-S31 and ESP32-P4 v3.1+ | [Run the serial firmware or boot the OSPTEK NestStation from SD](rv32_guide.md) |
 | TrimUI | [Build and install on TrimUI](trimui_guide.md) |
 | watchOS | [Build the iPhone and Watch apps and transfer a VHD](ios_and_watchos_guide.md) |
 
@@ -27,10 +28,8 @@ If the required tools are missing, use the latest prebuilt versions from GitHub 
 
 ![ReactOS 0.4.15 LiveCD boot time: r86 vs QEMU on a Raspberry Pi 5](media/reactos-boot-time.svg)
 
-- **No middle layer.** QEMU translates x86 into its own intermediate code (TCG)
-  before reaching ARM, and its interpreter runs that code, not x86. r86 goes
-  straight from x86 to ARM, and its JIT keeps EAX to EDI in ARM registers
-  across blocks.
+- **Direct translation.** r86 translates x86 directly into ARM or RV32 code.
+  The JIT keeps x86 registers in host registers across linked blocks.
 - **Made for small chips.** The interpreter core has a hard 256 KiB code
   budget, so it stays in the CPU caches of phones, watches and the Pi.
 - **No busywork.** Most x86 instructions update six EFLAGS bits that nobody
@@ -64,8 +63,11 @@ sources; [its manifest](assets/freedos.json) identifies their licences.
   [source](vendor/seabios) and [firmware](firmware/seabios) are bundled.
 - [VMDisp9x](https://github.com/JHRobotics/vmdisp9x): MIT Windows 95/98/Me
   display-driver package on [the public tools disc](r86-tools/README.md).
-- Joseph Gil's fntcol16 collection: public-domain IBM VGA font data used by
-  SeaBIOS and [the handheld frontend](src/frontend/handheld/vgafont.rs).
+- Joseph Gil's fntcol16 collection supplies the public-domain IBM VGA font data
+  for SeaBIOS, the [handheld frontend](src/frontend/handheld/vgafont.rs) and
+  the NestStation.
+- [OSPTEK NestStation](https://github.com/osptek/devkit-p4c5_station_3.95)
+  hardware documentation and the vendor's ST7102 panel register settings.
 - [The tiny386 compatibility patch](patches/tiny386-reactos-compat.patch):
   BSD-3-Clause; distributed as a patch, not linked into r86.
 - [VibeOffice](https://github.com/tcchen2026/VibeOffice): Apache-2.0 desktop
