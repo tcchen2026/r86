@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build r86 without connecting to a board.
 #   bash esp32/build.sh <esp32s31|esp32p4|neststation> <directory>
-#   bash esp32/build.sh neststation-flash <directory> <sd-path.img>
+#   bash esp32/build.sh neststation-flash <directory>
 # RAM builds produce loader.bin and r86.bin. Flash images go under flash/.
 # The P4 must be revision 3.1 or later.
 # Needs ESP-IDF at $IDF_PATH (default ~/esp-idf) and riscv32im-unknown-none-elf.
@@ -14,7 +14,7 @@ tune=()
 case "${1:-}/$#" in
 esp32s31/2) chip=$1; features=mcu,jit-rv32 ;;
 esp32p4/2) chip=$1; features=mcu,esp32p4 ;;
-neststation/2|neststation-flash/3)
+neststation/2|neststation-flash/2)
     chip=esp32p4
     features=mcu,neststation
     nest=ON
@@ -46,7 +46,7 @@ riscv32-esp-elf-objcopy -O binary \
 boot=
 if [ "$build" = flash ]; then
     boot="$out/autorun.bin"
-    python esp32/board.py "$out" --sd "$3" --live --pack "$boot"
+    python esp32/board.py "$out" --sd --live --pack "$boot"
 fi
 idf.py -C esp32/loader -B "$out/$build" -DIDF_TARGET=$chip -DR86_NESTSTATION=$nest \
     -DR86_AUTORUN="$boot" -DSDKCONFIG="$out/$build/sdkconfig" build >"$out/$build.log" 2>&1 ||
@@ -71,6 +71,7 @@ fi
 if [ "$build" = loader ]; then
     cp "$out/loader/r86_loader.bin" "$out/loader.bin"
 else
+    echo "Flash boots the first SD .img read/write. Back up the disk before use."
     echo "The initial installation needs the P4 clock fix in the second stage."
     grep '^0x' "$out/flash/bootloader-flash_args"
     echo "Later updates with the same second stage need only the application."

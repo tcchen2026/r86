@@ -7,6 +7,7 @@ use core::{
     ptr::null,
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
+use r86::disk::Disk;
 
 #[cfg(feature = "neststation")]
 #[path = "neststation.rs"]
@@ -57,6 +58,10 @@ struct Host {
     ready: extern "C" fn() -> bool,
     #[cfg(feature = "neststation")]
     submit: extern "C" fn(*const (), extern "C" fn(*const (), *mut u16)),
+    #[cfg(feature = "neststation")]
+    write: Option<extern "C" fn(u32, *const u8, usize) -> i32>,
+    #[cfg(feature = "neststation")]
+    flush: Option<extern "C" fn() -> i32>,
 }
 
 static HOST: AtomicPtr<Host> = AtomicPtr::new(null::<Host>() as *mut Host);
@@ -181,8 +186,14 @@ pub fn text(name: &[u8]) -> Option<String> {
     Some(core::str::from_utf8(bytes).unwrap().into())
 }
 
-pub fn disk_sectors() -> u64 {
-    u64::from(host().sectors)
+pub fn disk() -> Disk {
+    let sectors = u64::from(host().sectors);
+    // Only the standalone loader supplies a writer. Serial live runs stay frozen.
+    #[cfg(feature = "neststation")]
+    if host().write.is_some() {
+        return Disk::platform(0, sectors, true).unwrap();
+    }
+    Disk::platform(0, sectors, false).unwrap().frozen()
 }
 
 /// Sends the frame to the serial port. Guest RAM is too large for it.
@@ -206,7 +217,10 @@ pub fn counter() -> u64 {
 extern "C" fn r86_disk_io(drive: u32, operation: u32, sector: u32, at: *mut u8, len: usize) -> i32 {
     match (drive, operation) {
         (0, 0) => (host().read)(sector, at, len),
-        (0, 2) => 0,
+        #[cfg(feature = "neststation")]
+        (0, 1) => host().write.map_or(-1, |write| write(sector, at, len)),
+        #[cfg(feature = "neststation")]
+        (0, 2) => host().flush.map_or(-1, |flush| flush()),
         _ => -1,
     }
 }

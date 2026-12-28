@@ -40,8 +40,7 @@ static void mount_card(void) {
     CHECK(f_mount(&fs, "0:", 1));
 }
 
-// Only the explicit write probe creates a file. Never open an existing file
-// for writing, even when a previous probe was interrupted.
+// A probe must never overwrite a file left by an interrupted test.
 static void test_write(void) {
     static const char path[] = "0:/R86TEST.TMP";
     FIL file = {0}; // ESP-IDF's FatFs allocates buf when the pointer is null.
@@ -96,18 +95,46 @@ void card_probe(bool write_test) {
     if (write_test) test_write();
 }
 
+// Use FAT directory order. Stop at the first match even if opening it fails.
+static bool first_image(const char *prefix, char *path) {
+    FF_DIR dir = {0};
+    FILINFO file;
+    FRESULT status = f_opendir(&dir, prefix);
+    if (status == FR_NO_PATH) return false;
+    if (status != FR_OK) fail("SD directory", status);
+    for (;;) {
+        CHECK(f_readdir(&dir, &file));
+        if (!file.fname[0]) break;
+        if ((file.fattrib & (AM_DIR | AM_HID | AM_SYS)) || file.fname[0] == '.') continue;
+        const char *ext = strrchr(file.fname, '.');
+        if (ext && !strcasecmp(ext, ".img")) {
+            snprintf(path, 512, "%s%s", prefix, file.fname);
+            break;
+        }
+    }
+    CHECK(f_closedir(&dir));
+    return file.fname[0] != 0;
+}
+
 static FIL image;
-// IDE requests one sector at a time. Read a 4 KiB window directly into
-// DMA-capable SRAM. Guest writes never change this read-only backing.
+// IDE requests one sector at a time. Read a 4 KiB window into DMA-capable SRAM.
 #define WINDOW_SECTORS 8u
 static uint8_t *window;
 static uint32_t window_start = UINT32_MAX;
 
-uint32_t card_open(const char *path) {
+uint32_t card_open(const char *path, bool writable) {
+    mount_card();
+    char selected[512];
+    if (!*path) {
+        if (!first_image("0:/", selected) && !first_image("0:/r86/", selected)) fail("no SD .img", 0);
+        path = selected;
+    }
     const char *ext = strrchr(path, '.');
     if (!ext || (strcasecmp(ext, ".img") && strcasecmp(ext, ".raw"))) fail("expected raw image", 0);
-    mount_card();
-    CHECK(f_open(&image, path, FA_READ));
+    say("sd: image ");
+    say(path);
+    say("\n");
+    CHECK(f_open(&image, path, writable ? FA_READ | FA_WRITE : FA_READ));
     if (!f_size(&image) || f_size(&image) % 512) fail("SD image size", f_size(&image));
     static DWORD map[66];
     map[0] = sizeof map / sizeof *map;
@@ -118,14 +145,20 @@ uint32_t card_open(const char *path) {
     window = heap_caps_aligned_alloc(64, 512 * WINDOW_SECTORS, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!window) fail("SD window", 0);
     char line[100];
-    snprintf(line, sizeof line, "sd: %u sectors, read-only\n", (unsigned)f_size(&image) / 512);
+    snprintf(line, sizeof line, "sd: %u sectors, %s\n", (unsigned)f_size(&image) / 512,
+             writable ? "read/write" : "read-only");
     say(line);
     return f_size(&image) / 512;
 }
 
+static bool seek_image(uint32_t sector) {
+    FSIZE_t pos = sector * 512;
+    return f_tell(&image) == pos || (f_lseek(&image, pos) == FR_OK && f_tell(&image) == pos);
+}
+
 static int read_image(uint32_t sector, uint8_t *dest, size_t len) {
     UINT got;
-    if (f_tell(&image) != sector * 512 && f_lseek(&image, sector * 512) != FR_OK) return -1;
+    if (!seek_image(sector)) return -1;
     return f_read(&image, dest, len, &got) == FR_OK && got == len ? 0 : -1;
 }
 
@@ -143,6 +176,19 @@ int32_t card_read(uint32_t sector, uint8_t *dest, size_t len) {
     }
     memcpy(dest, window + (sector - first) * 512, 512);
     return 0;
+}
+
+int32_t card_write(uint32_t sector, const uint8_t *src, size_t len) {
+    // Never seek past the image or extend it. A short write can change a prefix.
+    if (!len || len % 512 || sector >= f_size(&image) / 512 || len > f_size(&image) - sector * 512) return -1;
+    if (!seek_image(sector)) return -1;
+    window_start = UINT32_MAX;
+    UINT written;
+    return f_write(&image, src, len, &written) == FR_OK && written == len ? 0 : -1;
+}
+
+int32_t card_flush(void) {
+    return f_sync(&image) == FR_OK ? 0 : -1;
 }
 
 void card_check(uint8_t *buffer, size_t chunk) {

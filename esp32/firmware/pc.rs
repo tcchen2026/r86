@@ -1,5 +1,5 @@
-//! An r86 PC run by the RV32 JIT or the interpreter with SeaBIOS and a
-//! frozen disk image. `crate::host` supplies files, guest RAM and the
+//! An r86 PC run by the RV32 JIT or the interpreter with SeaBIOS.
+//! `crate::host` supplies the disk, files, guest RAM and the
 //! cost counter through QEMU semihosting or the board's loader.
 //! `run.txt` holds `<jit|interp> <steps> [MiB]` and `keys.txt` an optional
 //! keyboard script (`cortex-m/firmware/w95a.keys`). NestStation also accepts
@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use r86::{
     FirmwareDisplay,
-    disk::Disk,
     machine::Machine,
     x86::{
         SegmentReg,
@@ -76,11 +75,7 @@ pub fn run(mut poll: impl FnMut(&mut Machine, bool)) -> ! {
     machine.load_bios_rom(bios).unwrap();
     let vga = include_bytes!("../../firmware/seabios/vgabios-stdvga.bin");
     machine.load_option_rom(0xc0000, vga).unwrap();
-    machine.attach_disk(
-        Disk::platform(0, host::disk_sectors(), false)
-            .unwrap()
-            .frozen(),
-    );
+    machine.attach_disk(host::disk());
     machine.set_jit_enabled(engine == "jit").unwrap();
     #[cfg(feature = "neststation")]
     if live {

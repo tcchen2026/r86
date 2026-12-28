@@ -8,14 +8,15 @@
   bash esp32/build.sh neststation <directory>
   python esp32/board.py <directory> --port <port> --sd r86/disk.img --live
 
-Run with ESP-IDF's Python. The loader and r86 arrive over serial. The
-host (--disk) or NestStation SD (--sd) image stays read-only. Guest writes
-live in RAM until reset. Fixed runs write log and frame.png to <directory>.
+Run with ESP-IDF's Python. Serial runs keep the host (--disk) or SD (--sd)
+image read-only. Guest writes live in RAM until board reset. Fixed runs
+write log and frame.png to <directory>.
 Compare RAM hashes with esp32/machine.sh at the same step count and RAM.
 
 NestStation live mode starts the JIT with 20 MiB and releases the port.
-With --pack, save that request for a flash build without opening a port.
-This tool never writes flash.
+Use --sd without a path to select the first .img in the SD root or r86/.
+With --sd --live --pack, save a pathless request without opening a port.
+The standalone flash app opens the selected SD image read/write.
 Center the stick at startup. Move it to point and press it to left-click.
 SW1..6 send Esc, Tab, Ctrl+Esc, left click, right click and Enter.
 """
@@ -41,7 +42,8 @@ def main():
     parser.add_argument("directory", type=Path, help="output of esp32/build.sh")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--disk", type=Path)
-    source.add_argument("--sd", help="NestStation raw disk path on the SD card, e.g. r86/disk.img")
+    source.add_argument("--sd", nargs="?", const="", metavar="PATH",
+                        help="NestStation SD disk, default to the first .img in / then /r86/")
     source.add_argument("--probe", action="store_true", help="test NestStation LCD, controls and SD")
     parser.add_argument("--check-sd", action="store_true", help="with --sd, print CRC-32 without booting")
     parser.add_argument("--test-sd-write", action="store_true",
@@ -50,31 +52,30 @@ def main():
     mode.add_argument("--run", help="engine, steps and MiB, e.g. 'jit 650000000 24'")
     mode.add_argument("--live", action="store_true", help="boot from SD with LCD and controls, then disconnect")
     parser.add_argument("--keys", type=Path)
-    parser.add_argument("--pack", type=Path, help="save the --sd --live payload without connecting to hardware")
+    parser.add_argument("--pack", type=Path, help="save the standalone --sd --live payload without a disk path")
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
+    sd = args.sd is not None
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive number")
     if args.test_sd_write and not args.probe:
         parser.error("--test-sd-write requires --probe")
-    if args.check_sd and not args.sd:
+    if args.check_sd and not sd:
         parser.error("--check-sd requires --sd")
     if (args.probe or args.check_sd) and (args.run or args.live or args.keys):
         parser.error("diagnostics cannot be combined with a guest run")
-    if args.live and (not args.sd or args.keys):
+    if args.live and (not sd or args.keys):
         parser.error("--live requires --sd and uses physical controls instead of --keys")
-    if args.pack and not args.live:
-        parser.error("--pack requires --sd and --live")
+    if args.pack and (not args.live or args.sd):
+        parser.error("--pack requires --sd --live without a disk path")
     path = (args.sd or "").encode()
-    if args.sd is not None and (
-        not path or len(path) > 511 or not path.lower().endswith((b".img", b".raw"))
-    ):
-        parser.error("--sd needs a raw .img or .raw path of at most 511 UTF-8 bytes")
+    if path and (len(path) > 511 or not path.lower().endswith((b".img", b".raw"))):
+        parser.error("the optional --sd path must end in .img or .raw and fit in 511 UTF-8 bytes")
     if args.run is not None:
         request = re.fullmatch(r"(?:jit|interp) ([1-9][0-9]{0,19})(?: ([1-9][0-9]{0,9}))?", args.run)
         if not request or int(request[1]) >= 2**64 or int(request[2] or 1) >= 2**32:
             parser.error("--run requires 'jit|interp steps [MiB]' with positive integers")
-        if args.sd and request[2] and int(request[2]) > NEST_MAX_MIB:
+        if sd and request[2] and int(request[2]) > NEST_MAX_MIB:
             parser.error(f"NestStation supports at most {NEST_MAX_MIB} MiB")
     # Read and validate the request before resetting the board.
     disk = args.disk.open("rb") if args.disk else None
@@ -83,7 +84,7 @@ def main():
         header = struct.pack("<6I", 0x52383650, args.test_sd_write, 0, 0, 0, 0)
     else:
         if not args.check_sd:
-            default = f"jit 250000000 {NEST_MIB if args.sd else 8}"
+            default = f"jit 250000000 {NEST_MIB if sd else 8}"
             run = (f"jit live {NEST_MIB}" if args.live else args.run or default).encode()
             program = (args.directory / "r86.bin").read_bytes()
             if not program:
@@ -91,7 +92,7 @@ def main():
             keys = args.keys.read_bytes() if args.keys else b""
             if len(run) + len(keys) > 32768:
                 parser.error("run and key script exceed 32 KiB")
-        if path:
+        if sd:
             # The P4 ROM expands the firmware into its final PSRAM range.
             if program:
                 if len(program) > P4_PROGRAM_BYTES:
@@ -126,7 +127,7 @@ def main():
     model = next((t.CHIP_NAME for t in ROM_LIST if t.IMAGE_CHIP_ID == chip_id), None)
     if model not in ("ESP32-S31", "ESP32-P4"):
         parser.error(f"unsupported RAM loader target in {loader}")
-    if (args.sd or args.probe) and model != "ESP32-P4":
+    if (sd or args.probe) and model != "ESP32-P4":
         parser.error("NestStation requires the ESP32-P4 loader")
     image = LoadFirmwareImage(model, data)
     if any(image.is_flash_addr(s.addr) for s in image.segments):
@@ -140,7 +141,7 @@ def main():
     revision = chip.get_chip_revision()
     if not image.min_rev_full <= revision <= image.max_rev_full or (model == "ESP32-P4" and revision < 301):
         parser.error(f"{loader} does not support {model} v{revision // 100}.{revision % 100}")
-    if args.sd or args.probe:
+    if sd or args.probe:
         chip.change_baud(BAUD)
     load_ram(chip, data)
     port = chip._port

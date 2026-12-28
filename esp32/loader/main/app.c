@@ -1,5 +1,5 @@
 // ESP32-S31 and ESP32-P4 v3. Load r86 from UART0 or the NestStation app
-// into PSRAM and run it on core 1. Guest disks stay read-only.
+// into PSRAM and run it on core 1. Only the flash app writes the SD image.
 #include <stdio.h>
 #include <string.h>
 #include "driver/uart.h"
@@ -62,6 +62,8 @@ struct host {
     uint32_t (*input)(void);
     bool (*ready)(void);
     void (*submit)(const void *, nest_draw_t);
+    int32_t (*write)(uint32_t, const uint8_t *, size_t);
+    int32_t (*flush)(void);
 #endif
 };
 
@@ -176,6 +178,9 @@ static struct host host = {
     .publish = publish, .cycles = cycles, .finish = finish,
 #ifdef R86_NESTSTATION
     .micros = micros, .input = nest_input, .ready = nest_ready, .submit = nest_submit,
+#if CONFIG_APP_BUILD_TYPE_APP_2NDBOOT
+    .write = card_write, .flush = card_flush,
+#endif
 #endif
 };
 
@@ -216,7 +221,7 @@ void app_main(void) {
     nest_init();
 #endif
     // R86C carries the serial disk's sector count. R86Z sends a zlib program
-    // and substitutes the length of a UTF-8 SD path after run.txt and keys.txt.
+    // and the length of an optional SD path after run.txt and keys.txt.
     uint32_t header[6];
 #if CONFIG_APP_BUILD_TYPE_RAM
     say("loader: ready\n");
@@ -229,10 +234,10 @@ void app_main(void) {
     size_t length = _binary_autorun_end - _binary_autorun_start;
     if (length < sizeof header) fail("short autorun header", length);
     memcpy(header, _binary_autorun_start, sizeof header);
-    if (header[0] != 0x5238365a || !header[1] || header[3]) fail("autorun header", header[0]);
+    if (header[0] != 0x5238365a || !header[1] || header[3] || header[4]) fail("autorun header", header[0]);
     say("loader: flash boot\n");
 #endif
-    size_t path = 0;
+    bool sd = false;
 #ifdef R86_NESTSTATION
 #if CONFIG_APP_BUILD_TYPE_RAM
     if (header[0] == 0x52383650) {
@@ -241,12 +246,11 @@ void app_main(void) {
         finish(1);
     }
 #endif
-    if (header[0] == 0x5238365a) {
-        path = header[4];
-        if (!path || path > 511) fail("SD path", path);
-    }
+    sd = header[0] == 0x5238365a;
 #endif
-    if ((!path && header[0] != 0x52383643) || header[1] > PROGRAM_BYTES ||
+    size_t path = sd ? header[4] : 0;
+    if (path > 511) fail("SD path", path);
+    if ((!sd && header[0] != 0x52383643) || header[1] > PROGRAM_BYTES ||
         header[2] > 32768 || header[3] > 32768 - header[2]) fail("header", header[0]);
     size_t text = header[2] + header[3] + path;
     uint8_t *files = heap_caps_malloc(text + 1, MALLOC_CAP_INTERNAL);
@@ -255,7 +259,7 @@ void app_main(void) {
     uint8_t *payload = PROGRAM;
 #ifdef R86_NESTSTATION
     // Leave space for the ROM inflater before the compressed serial data.
-    if (path) payload = GUEST + sizeof(tinfl_decompressor);
+    if (sd) payload = GUEST + sizeof(tinfl_decompressor);
 #endif
     receive(payload, header[1]);
     receive(files, text);
@@ -270,7 +274,7 @@ void app_main(void) {
     host.files[1] = (struct file){files + header[2], header[3]};
     host.sectors = header[4];
 #ifdef R86_NESTSTATION
-    if (path) {
+    if (sd) {
         if (header[1]) {
             // r86 clears guest RAM before use. The inflater alone would
             // exceed the main task's stack.
@@ -283,7 +287,7 @@ void app_main(void) {
                 fail("firmware decompression", status);
         }
         files[text] = 0;
-        host.sectors = card_open((char *)files + text - path);
+        host.sectors = card_open((char *)files + text - path, host.write != NULL);
         read_sectors = card_read;
         if (!header[1]) {
             card_check(PROGRAM, 65536);

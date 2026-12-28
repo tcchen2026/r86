@@ -5,7 +5,7 @@ use core::{
     arch::asm,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use r86::disk::SECTOR_SIZE;
+use r86::disk::{Disk, SECTOR_SIZE};
 
 pub const GUEST: usize = 0x8800_0000;
 
@@ -51,11 +51,11 @@ pub fn text(name: &[u8]) -> Option<String> {
     Some(String::from_utf8(bytes).unwrap())
 }
 
-/// Opens `disk.img` and returns its length in sectors.
-pub fn disk_sectors() -> u64 {
+pub fn disk() -> Disk {
     let disk = open(b"disk.img\0", 1).expect("disk.img");
     DISK.store(disk, Relaxed);
-    (semihost(SYS_FLEN, &[disk]) / SECTOR_SIZE) as u64
+    let sectors = (semihost(SYS_FLEN, &[disk]) / SECTOR_SIZE) as u64;
+    Disk::platform(0, sectors, false).unwrap().frozen()
 }
 
 pub fn save(name: &[u8], emit: impl FnOnce(&mut dyn FnMut(&[u8]))) {

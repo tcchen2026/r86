@@ -116,7 +116,7 @@ impl Snapshot {
         self.mode = if let Some(rows) = vga.graphics_rows() {
             let (bytes, pitch, row_bytes) = rows.span(0..info.height);
             // The 640x480 planar desktop needs only 150 KiB. Leave the
-            // rest of the heap available for the frozen disk overlay.
+            // rest of the heap available for the VM and RAM-run overlays.
             self.pixels.clear();
             self.pixels.reserve_exact(bytes.len());
             self.pixels.extend_from_slice(bytes);

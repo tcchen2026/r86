@@ -11,7 +11,7 @@ unsupported instructions use the shared interpreter.
 | `esp32s31` | ESP32-S31, v0.0 and later v0.x | Serial RAM load, host disk, fixed step count |
 | `esp32p4` | ESP32-P4, v3.1 and later v3.x | Serial RAM load, host disk, fixed step count |
 | `neststation` | OSPTEK NestStation 3.95-inch P4+C5 | Serial RAM load with display, controls and SD |
-| `neststation-flash` | The same NestStation with the [16 MiB P4 layout](esp32/loader/partitions.neststation.csv) | Standalone boot with the disk on SD |
+| `neststation-flash` | The same NestStation with the [16 MiB P4 layout](esp32/loader/partitions.neststation.csv) | Standalone boot with a writable SD image |
 
 The chip targets use UART0 and PSRAM. The default 8 MiB guest needs at
 least 16 MiB of PSRAM. ESP32-P4 revisions before v3.1 are unsupported.
@@ -51,12 +51,13 @@ Insert the card before booting and center the stick during startup.
 
 ```sh
 out=tmp/nest-ram
-disk=r86/disk.img
 bash esp32/build.sh neststation "$out"
-python esp32/board.py "$out" --port "$port" --sd "$disk" --live
+python esp32/board.py "$out" --port "$port" --sd --live
 ```
 
-Replace `r86/disk.img` with the path relative to the card root. The host
+Bare `--sd` uses the [flash selection rule](#neststation-from-flash).
+To choose a specific file in RAM, use `--sd r86/disk.img` with a path
+relative to the card root. Both runs keep the image frozen. The host
 releases the port when the 20 MiB VM starts. The guest then boots through
 SeaBIOS. Leave the serial monitor closed while using the board.
 
@@ -67,19 +68,24 @@ and press it to left-click. The speaker stays muted.
 | --- | --- | --- | --- | --- | --- |
 | Esc | Tab | Ctrl+Esc | Left click | Right click | Enter |
 
-For diagnostics, replace `--sd "$disk" --live` with `--probe` for color
-bars, input readings and a list of images, or with `--sd "$disk" --check-sd`
-for the disk CRC32. Each diagnostic starts a fresh RAM load.
+For diagnostics, replace `--sd --live` with `--probe` for color bars,
+input readings and a list of images. Use `--sd --check-sd` to preview
+the selected path, size and CRC32 read-only before installing flash
+firmware. Each diagnostic starts a fresh RAM load.
 
 ## NestStation from flash
 
-The standalone build embeds r86 and the SD path. It opens the disk on
-each boot. The same VM binary works with different raw disks.
+**Back up the SD image first.** On every boot the standalone app opens
+the first visible `.img` **read/write**. It checks the card root first,
+then `r86/` if the root has no match. Selection follows FAT directory
+order, ignores case on the extension and skips directories, dotfiles,
+hidden and system files. Keep one candidate for predictable selection.
+The firmware embeds no filename. A failed open, empty image or partial
+sector stops startup. It never creates or expands a disk.
 
 ```sh
 out=tmp/nest-flash
-disk=r86/disk.img
-bash esp32/build.sh neststation-flash "$out" "$disk"
+bash esp32/build.sh neststation-flash "$out"
 ```
 
 **Back up the P4 before replacing its firmware.** Check the device and
@@ -113,8 +119,8 @@ python -m esptool --chip esp32p4 --port "$port" -b 230400 write-flash \
 For an application update with that bootloader already installed, write
 only `0x10000 "$out/flash/r86_loader.bin"`. Check the write verification.
 The board can now boot without a host. At 115200 baud the startup log
-reports `loader: flash boot`, the read-only sector count and
-`r86 on RV32, jit, live, 20 MiB`. The last line marks VM startup.
+reports `loader: flash boot`, the selected path and the sector count with
+`read/write`. The line `r86 on RV32, jit, live, 20 MiB` marks VM startup.
 The files `loader.bin`, `r86.bin` and `autorun.bin` are never flash images.
 
 ## Serial runs on either chip
@@ -136,10 +142,16 @@ on QEMU with the same step count and memory size.
 
 ## Disk lifetime
 
-All these runs use a [frozen disk](src/disk.rs). The base image stays
-read-only. Each distinct modified sector uses 512 bytes plus indexing
+Flash boots write guest sectors directly into the selected SD file.
+ATA FLUSH CACHE and guest power-off call FatFs `f_sync`. Shut down the
+guest before resetting the board, removing the card or disconnecting
+power. The serial message `guest powered off` follows a successful sync.
+Opening a new serial connection can itself reset the board.
+
+Serial RAM runs (including `--live`) and QEMU use a
+[frozen disk](src/disk.rs). The base image stays read-only.
+Each distinct modified sector uses 512 bytes plus indexing
 and allocation overhead in the firmware heap. The guest can read its own
 writes. A guest reboot keeps them while the same disk remains attached.
 Board reset or power loss clears them, even after a guest flush.
-Write-heavy applications can exhaust the shared heap. Installing the
-firmware in flash does not make guest writes persistent.
+Write-heavy applications can exhaust the shared heap in these runs.
