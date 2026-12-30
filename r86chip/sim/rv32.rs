@@ -604,6 +604,9 @@ use super::memory::Memory;
 
 #[path = "tlb_stats.rs"]
 pub mod tlb_stats;
+#[cfg(feature = "r86chip-iss-xnext")]
+#[path = "xnext_stats.rs"]
+pub mod xnext_stats;
 
 /// Arithmetic status only; EFLAGS control/system/reserved bits belong to software.
 const STATUS_MASK: u32 = 0x8d5;
@@ -739,6 +742,9 @@ pub struct Core {
     /// Optional host-only miss/replacement attribution. Encoding-valid attempts
     /// include native faults; unlike the counters above these are not retirements.
     pub tlb_stats: Option<Box<tlb_stats::TlbStats>>,
+    /// Host-only observations from the first XNEXT, never used to select a PC.
+    #[cfg(feature = "r86chip-iss-xnext")]
+    pub xnext_stats: Option<Box<xnext_stats::Stats>>,
     /// Completed FENCE.I operations; diagnostic only, not a CSR.
     pub fences: u64,
     /// Successful bank-0-to-bank-1 entries, for checking that emitted code ran.
@@ -829,6 +835,8 @@ impl Core {
             xea_ops: 0,
             xea_hits: 0,
             tlb_stats: None,
+            #[cfg(feature = "r86chip-iss-xnext")]
+            xnext_stats: None,
             fences: 0,
             bank_enters: 0,
             bank: false,
@@ -1166,6 +1174,44 @@ impl Core {
         let default_ss = base == Some(4) || base == Some(5);
         Ok(Some((offset, (consumed << 1) | u32::from(default_ss))))
     }
+
+    /// Fresh native bytes within an authorized cursor. The miss sentinel
+    /// cannot equal a zero-extended byte or a packed opcode descriptor.
+    #[inline]
+    fn window_bytes(&self, m: &Memory, eip: u32, opcode: bool) -> Result<u32, Trap> {
+        let (first, bias, len) = self.window;
+        let offset = eip.wrapping_sub(first);
+        let addr = eip.wrapping_add(bias);
+        if offset >= len || addr == 0 || addr >= 0x8000_0000 {
+            return Ok(u32::MAX);
+        }
+        let available = if opcode {
+            (len - offset).min(32 - (addr & 31)).min(3)
+        } else {
+            1
+        };
+        if u64::from(addr) + u64::from(available) > m.ram.len() as u64 {
+            return Err(self.trap(Cause::LoadAccess, addr));
+        }
+        let mut bytes = m.read(addr, (available * 8) as u8);
+        if !opcode {
+            return Ok(bytes);
+        }
+        let mut overrides = 0;
+        let mut count = 1;
+        while count < available {
+            overrides |= match bytes as u8 {
+                0x66 => 1,
+                0x67 => 2,
+                _ => break,
+            };
+            bytes >>= 8;
+            count += 1;
+        }
+        let sizes = overrides ^ if self.window_default16 { 3 } else { 0 };
+        Ok((bytes & 255) | (sizes << 8) | (count << 16))
+    }
+
     /// Attempt at most `steps` native words, returning on the first trap. With a
     /// zero budget nothing executes. StepLimit preserves the next PC and can be
     /// resumed with another call; it is unrelated to guest x86 timer accounting.
@@ -1562,39 +1608,46 @@ impl Core {
             // includes the final byte, which can itself be a prefix. No
             // EIP, cursor, flags or memory updates occur.
             0x53 if !self.bank && f == 7 && k <= 1 && b_reg == 0 => {
-                let (first, bias, len) = self.window;
-                let offset = a.wrapping_sub(first);
-                let addr = a.wrapping_add(bias);
-                result = Some(if offset >= len || addr == 0 || addr >= 0x8000_0000 {
-                    u32::MAX
+                result = Some(check!(self.window_bytes(m, a, k == 1)));
+            }
+            // Experimental XNEXT, one-bank ISS only. Opcode 0x53, funct3=7,
+            // bit 31 set, rd=s10, rs1=s4 (start EIP), rs2=s3 (attempts
+            // left including the current one). Bits 29:25 are the high bits
+            // of the 64 KiB aligned native vector base V (bits 20:16).
+            // Bit 30 charges the previous attempt on a backedge, saturating
+            // at zero. Clear it at batch entry and on retry after a refill.
+            // At zero jump to V+4096 before fetching. On an XWOP miss jump
+            // to V+4100 with the current attempt still available. Both exits
+            // preserve s1 and s10. A native load fault commits nothing.
+            //
+            // Otherwise write the XWOP descriptor to s1 and the post-opcode
+            // EIP to s10. Jump to V+16*opcode. The target is always aligned.
+            // Check access on the next fetch. No cursor, flag or memory
+            // changes. Firmware still publishes EIP and handles prefixes.
+            // Up to three GPR writes can take multiple clocks on one port.
+            #[cfg(feature = "r86chip-iss-xnext")]
+            0x53 if self.one_bank && f == 7 && k >= 64 && (d, a_reg, b_reg) == (26, 20, 19) => {
+                let base = (k & 31) << 16;
+                let backedge = k & 32 != 0;
+                let left = b.saturating_sub(u32::from(backedge));
+                if left == 0 {
+                    next = base + 4096;
                 } else {
-                    let available = if k == 0 {
-                        1
+                    let decoded = check!(self.window_bytes(m, a, true));
+                    if decoded == u32::MAX {
+                        next = base + 4100;
                     } else {
-                        (len - offset).min(32 - (addr & 31)).min(3)
-                    };
-                    if u64::from(addr) + u64::from(available) > m.ram.len() as u64 {
-                        return Ok(Some(self.trap(Cause::LoadAccess, addr)));
+                        result = Some(a.wrapping_add(decoded >> 16));
+                        self.x[9] = decoded;
+                        next = base + (decoded & 255) * 16;
                     }
-                    let mut bytes = m.read(addr, (available * 8) as u8);
-                    if k == 0 {
-                        bytes
-                    } else {
-                        let mut overrides = 0;
-                        let mut count = 1;
-                        while count < available {
-                            overrides |= match bytes as u8 {
-                                0x66 => 1,
-                                0x67 => 2,
-                                _ => break,
-                            };
-                            bytes >>= 8;
-                            count += 1;
-                        }
-                        let sizes = overrides ^ if self.window_default16 { 3 } else { 0 };
-                        (bytes & 255) | (sizes << 8) | (count << 16)
-                    }
-                });
+                }
+                if backedge {
+                    self.x[19] = left;
+                }
+                self.xnext_stats
+                    .get_or_insert_with(Box::default)
+                    .observe(backedge, base, next);
             }
             0x53 if !self.bank && k == 0 => match f {
                 3 if d == 0 => self.window = (a, b, 0),

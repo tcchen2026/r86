@@ -109,6 +109,8 @@ the software cursor.
 The ordinary decoder continues at any remaining prefix. Keep EIP after
 the last opcode live across dispatch for the first operand. The 0F path
 recovers 66h presence from the effective operand size and the CS default.
+The opt-in [XNEXT experiment](../experiments/XNEXT.md) measures fixed
+native entry slots on the one-bank ISS. It leaves the board ISA unchanged.
 The [XWEA adapter](../interp/mod.rs) reads the current GPR array and
 instruction bytes, then returns the offset, default segment and consumed
 length. Rust applies the segment override. A miss leaves the same

@@ -57,6 +57,8 @@ neststation = ["esp32p4", "clock-rate"]
 jit-rv32-check = ["jit-rv32", "machine"]
 # Standalone, non-production FPGA instruction-set experiment.
 r86chip = ["jit"]
+# Opt-in instruction-set simulation only. Board RTL does not implement XNEXT.
+r86chip-iss-xnext = ["r86chip"]
 # The PC interpreter uses chip arithmetic and bounded instruction decode.
 r86chip-flags = ["r86chip", "machine"]
 # Standalone interpreter measurements also use the guest-memory primitives.

@@ -383,6 +383,175 @@ fn fetch_window_reads_fresh_bytes_and_folds_only_bounded_size_prefixes() {
 }
 
 #[test]
+fn xnext_is_reserved_outside_the_experimental_one_bank_iss() {
+    let mut m = Memory::new(4096);
+    let word = 0xa33a_7d53;
+    put(&mut m, 0x100, &[word]);
+    let mut c = Core::new(0x100);
+    assert_eq!(
+        c.step(&mut m).unwrap().unwrap().cause,
+        Cause::IllegalInstruction
+    );
+    // Other register combinations stay reserved even in the experiment.
+    for bad in [word ^ 1 << 7, word ^ 1 << 15, word ^ 1 << 20]
+        .into_iter()
+        .chain((!cfg!(feature = "r86chip-iss-xnext")).then_some(word))
+    {
+        put(&mut m, 0x100, &[bad]);
+        let mut c = Core::one_bank(0x100);
+        c.x[19] = 2;
+        let t = c.step(&mut m).unwrap().unwrap();
+        assert_eq!(
+            (t.pc, t.cause, t.value),
+            (0x100, Cause::IllegalInstruction, bad)
+        );
+        assert_eq!((c.x[19], c.retired_steps), (2, 0));
+    }
+}
+
+#[cfg(feature = "r86chip-iss-xnext")]
+#[test]
+fn xnext_keeps_the_start_and_decodes_current_bytes_at_bounded_slots() {
+    let mut m = Memory::new(4096);
+    let mut c = Core::one_bank(0x100);
+    c.x[1] = 0x200;
+    c.x[2] = 33;
+    c.x[3] = 1;
+    c.x[19] = 2;
+    c.x[13] = 0x1234;
+    c.x[27] = 0x5678;
+    put(
+        &mut m,
+        0x100,
+        &[
+            i(0x53, 0, 0, 3, 1),
+            i(0x53, 0, 2, 4, 3),
+            i(0x53, 26, 20, 7, 0xa33),
+            i(0x53, 26, 20, 7, 0xe33),
+        ],
+    );
+    for _ in 0..2 {
+        assert_eq!(c.step(&mut m).unwrap(), None);
+    }
+    for (eip, bytes, packed, slot) in [
+        (0, [0x8b, 0, 0], 0x1038b, 0x1108b0),
+        (0, [0x66, 0x90, 0], 0x20290, 0x110900),
+        (0, [0x66, 0x67, 0xff], 0x300ff, 0x110ff0),
+        (0, [0x67, 0x67, 0x66], 0x30166, 0x110660),
+        (31, [0x66, 0x90, 0], 0x10366, 0x110660),
+        (32, [0x67, 0x90, 0], 0x10367, 0x110670),
+    ] {
+        m.write(0x200 + eip, &bytes).unwrap();
+        c.pc = 0x108;
+        c.x[20] = eip;
+        let mut expected = c.x;
+        expected[9] = packed;
+        expected[26] = eip + (packed >> 16);
+        let retired = c.retired_steps;
+        assert_eq!(c.step(&mut m).unwrap(), None);
+        assert_eq!((c.pc, c.x, c.retired_steps), (slot, expected, retired + 1));
+        let fault = c.step(&mut m).unwrap().unwrap();
+        assert_eq!((fault.pc, fault.cause), (slot, Cause::InstructionAccess));
+    }
+    // The charging form dispatches an ordinary opcode even when its byte is zero.
+    m.write(0x220, &[0]).unwrap();
+    c.x[26] = 0xbeef;
+    c.pc = 0x10c;
+    let mut expected = c.x;
+    expected[19] = 1;
+    expected[9] = 0x10300;
+    expected[26] = 33;
+    assert_eq!(c.step(&mut m).unwrap(), None);
+    assert_eq!((c.pc, c.x), (0x110000, expected));
+}
+
+#[cfg(feature = "r86chip-iss-xnext")]
+#[test]
+fn xnext_charges_the_backedge_once_across_refill_and_wrap() {
+    let mut m = Memory::new(0x2000);
+    let mut c = Core::one_bank(0x100);
+    c.x[1] = 0x202;
+    c.x[2] = 3;
+    c.x[19] = 2;
+    c.x[20] = 0xffff_fffe;
+    c.x[26] = 0xfeed;
+    let again = i(0x53, 26, 20, 7, 0xc13);
+    put(&mut m, 0x100, &[again]);
+    // The sole remaining attempt follows a miss and a non-charging entry.
+    put(
+        &mut m,
+        0x1004,
+        &[
+            i(0x53, 0, 20, 3, 1),
+            i(0x53, 0, 2, 4, 0),
+            i(0x53, 26, 20, 7, 0x813),
+        ],
+    );
+    m.write(0x200, &[0x66, 0x67, 0x90]).unwrap();
+    put(&mut m, 0x900, &[again]);
+    let mut expected = c.x;
+    expected[19] = 1;
+    assert_eq!(c.step(&mut m).unwrap(), None);
+    assert_eq!((c.pc, c.x), (0x1004, expected));
+    for _ in 0..3 {
+        assert_eq!(c.step(&mut m).unwrap(), None);
+    }
+    assert_eq!(
+        (c.pc, c.x[19], c.x[20], c.x[26]),
+        (0x900, 1, 0xffff_fffe, 1)
+    );
+    let mut expected = c.x;
+    expected[19] = 0;
+    assert_eq!(c.step(&mut m).unwrap(), None);
+    assert_eq!((c.pc, c.x), (0x1000, expected));
+}
+
+#[cfg(feature = "r86chip-iss-xnext")]
+#[test]
+fn xnext_checks_budget_before_fetch_and_traps_without_partial_state() {
+    for (address, left, exit) in [
+        (0, 3, 0x1004),
+        (0x8000_0000, 3, 0x1004),
+        (0x1000, 0, 0x1000),
+        (0x1000, 1, 0x1000),
+        (0x1000, 2, 0),
+    ] {
+        let mut m = Memory::new(4096);
+        let mut c = Core::one_bank(0x100);
+        c.x[1] = address;
+        c.x[2] = 1;
+        c.x[19] = left;
+        c.x[9] = 0x5432;
+        c.x[26] = 19;
+        put(
+            &mut m,
+            0x100,
+            &[
+                i(0x53, 0, 0, 3, 1),
+                i(0x53, 0, 2, 4, 0),
+                i(0x53, 26, 20, 7, 0xc13),
+            ],
+        );
+        let mut expected = c.x;
+        let t = c.run(&mut m, 3).unwrap();
+        if exit == 0 {
+            assert_eq!(
+                (t.pc, t.cause, t.value),
+                (0x108, Cause::LoadAccess, address)
+            );
+            assert_eq!(c.retired_steps, 2);
+        } else {
+            expected[19] = left.saturating_sub(1);
+            assert_eq!(
+                (t.pc, t.cause, c.retired_steps),
+                (exit, Cause::StepLimit, 3)
+            );
+        }
+        assert_eq!(c.x, expected);
+    }
+}
+
+#[test]
 fn fetch_window_folds_across_words_but_never_across_lines() {
     let mut m = Memory::new(0x220);
     let mut c = Core::new(0x100);

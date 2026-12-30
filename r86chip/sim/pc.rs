@@ -214,6 +214,10 @@ fn board_iss(
     write("frame.bin", &frame)?;
     write("config.bin", &memory.ram[CONFIG..CONFIG + 1024])?;
     write("retired", format!("{}\n", core.retired_steps).as_bytes())?;
+    #[cfg(feature = "r86chip-iss-xnext")]
+    if let Some(stats) = &core.xnext_stats {
+        println!("{stats}");
+    }
     println!(
         "board ISS steps={end} retired={} frame={width}x{height}",
         core.retired_steps
