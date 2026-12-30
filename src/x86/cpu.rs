@@ -1,7 +1,10 @@
 use crate::x86::addr::{LinearAddr, PhysAddr};
 use crate::x86::mem::{BackingToken, PhysWrite};
 
+// On the chip, match the width of a ModR/M memory offset. A partial
+// register payload otherwise keeps stack spills live across the whole loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(chip_jit, repr(u32))]
 pub enum Reg32 {
     Eax = 0,
     Ecx = 1,
@@ -255,6 +258,7 @@ impl LazyFlags {
         self.kind != 0
     }
 
+    #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
     #[inline(always)]
     fn rhs(self) -> u32 {
         let carry = (self.kind >> 6) & 1;
@@ -322,19 +326,21 @@ impl LazyFlags {
 
     #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
     #[inline(always)]
-    fn chip_eflags_width<const WIDTH: u32>(self, previous: u32) -> u32 {
+    fn chip_eflags_width<const WIDTH: u32>(self, previous: u32, rhs: u32) -> u32 {
         use crate::chipinterp::flags;
         let carry = (self.kind >> 6) & 1;
         match self.kind & 31 {
-            Self::LOGIC => flags::<WIDTH, 1>(self.result, 0, 0, previous),
-            Self::ADD => flags::<WIDTH, 0>(self.lhs, self.rhs(), 0, previous),
-            Self::ADC => flags::<WIDTH, 2>(self.lhs, self.rhs(), carry, previous),
-            Self::SUB => flags::<WIDTH, 5>(self.lhs, self.rhs(), 0, previous),
-            Self::SBB => flags::<WIDTH, 3>(self.lhs, self.rhs(), carry, previous),
-            18 => flags::<WIDTH, 32>(self.lhs, 1, previous & 1, previous),
-            20 => flags::<WIDTH, 37>(self.lhs, 1, previous & 1, previous),
+            // OR a lane with itself to set logic flags without a zero temporary.
+            Self::LOGIC => flags::<WIDTH, 1>(self.result, self.result, 0, previous),
+            Self::ADD => flags::<WIDTH, 0>(self.lhs, rhs, 0, previous),
+            Self::ADC => flags::<WIDTH, 2>(self.lhs, rhs, carry, previous),
+            Self::SUB => flags::<WIDTH, 5>(self.lhs, rhs, 0, previous),
+            Self::SBB => flags::<WIDTH, 3>(self.lhs, rhs, carry, previous),
+            // INC and DEC preserve only CF from the status loaded by XFLOAD.
+            18 => flags::<WIDTH, 32>(self.lhs, 1, previous, previous),
+            20 => flags::<WIDTH, 37>(self.lhs, 1, previous, previous),
             Self::SHIFT => {
-                flags::<WIDTH, 1>(self.result, 0, 0, previous) | carry | (self.lhs << 11)
+                flags::<WIDTH, 1>(self.result, self.result, 0, previous) | carry | (self.lhs << 11)
             }
             _ => unreachable!("invalid native arithmetic operation"),
         }
@@ -342,11 +348,11 @@ impl LazyFlags {
 
     #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
     #[inline(always)]
-    fn chip_eflags(self, previous: u32) -> u32 {
+    fn chip_eflags(self, previous: u32, rhs: u32) -> u32 {
         match self.kind >> 8 {
-            7 => self.chip_eflags_width::<2>(previous),
-            15 => self.chip_eflags_width::<1>(previous),
-            31 => self.chip_eflags_width::<0>(previous),
+            7 => self.chip_eflags_width::<2>(previous, rhs),
+            15 => self.chip_eflags_width::<1>(previous, rhs),
+            31 => self.chip_eflags_width::<0>(previous, rhs),
             0 if self.kind == 0 => previous,
             _ => unreachable!("invalid native arithmetic width"),
         }
@@ -369,10 +375,7 @@ pub struct Cpu {
     pub eip: u32,
     pub eflags: u32,
     lazy_flags: LazyFlags,
-    // Observe time through tsc()/set_tsc(), including chip batch progress.
     tsc_base: u64,
-    #[cfg(feature = "r86chip")]
-    tsc_remaining: u32,
     pub segment_override: Option<SegmentReg>,
     segments: [SegmentCache; 6],
     flat_segment_read_mask: u8,
@@ -427,11 +430,11 @@ pub struct Cpu {
     pub msr_sysenter_esp: u64,
     pub msr_sysenter_eip: u64,
     pub fpu: FpuState,
-    // Keep the translation tag and row base in signed 12-bit reach on NestStation.
-    #[cfg(feature = "neststation")]
+    // Keep the translation tag and row base in signed 12-bit reach on RV32.
+    #[cfg(any(feature = "neststation", chip_jit))]
     pub translation_cache: LinearTranslationCache,
     pub fetch_cache: FetchCache,
-    #[cfg(not(feature = "neststation"))]
+    #[cfg(not(any(feature = "neststation", chip_jit)))]
     pub translation_cache: LinearTranslationCache,
     // Any cached 2/4 MiB translation makes INVLPG cover its containing 4 MiB
     // region. The bitmap also covers execute links which outlive the fetch
@@ -443,6 +446,8 @@ pub struct Cpu {
     jit_mapping_epoch: u64,
     #[cfg(feature = "jit")]
     jit_global_epoch: u64,
+    #[cfg(chip_jit)]
+    pub(crate) chip_jump_pages: u32,
     #[cfg(all(chip_jit, not(rv32_jit)))]
     jit_changed_segments: u8,
     /// Rights, base and inclusive offset bounds used by ARM11 Win16 memory operands.
@@ -491,8 +496,10 @@ const FETCH_PAGE_MASK: u32 = 0xffff_f000;
 const FETCH_PAGE_OFFSET_MASK: u32 = 0x0000_0fff;
 const CACHE_CONTEXT_EFLAGS_VM: u32 = 1 << 17;
 const FETCH_CACHE_SLOTS: usize = 64;
-const FETCH_PHYS_FILTER_WORDS: usize = 64;
-const FETCH_PHYS_FILTER_BITS: u64 = (FETCH_PHYS_FILTER_WORDS as u64) * 64;
+// A positive bit only requests an exact scan. A 32-byte chip filter
+// bounds the clearing cost on frequent fetch context changes.
+const FETCH_PHYS_FILTER_BITS: u64 = if cfg!(chip_jit) { 256 } else { 4096 };
+const FETCH_PHYS_FILTER_WORDS: usize = FETCH_PHYS_FILTER_BITS as usize / TRANSLATION_WORD_BITS;
 const FETCH_CACHE_GENERATION_STEP: u64 = 1 << 32;
 const FETCH_CACHE_GENERATION_MASK: u64 = 0xffff_ffff_0000_0000;
 // One hot cache layout for interpreter and JIT builds. 2048 rows reduce
@@ -523,11 +530,11 @@ pub struct FetchCache {
     // Translation-only cache for instruction bytes. Bytes are still read from
     // the bus so self-modifying code observes committed memory contents.
     entries: [FetchCacheEntry; FETCH_CACHE_SLOTS],
-    phys_filter: [u64; FETCH_PHYS_FILTER_WORDS],
+    phys_filter: [usize; FETCH_PHYS_FILTER_WORDS],
     generation: u64,
     valid_count: u8,
     global_entries: u64,
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     rechecks: [TranslationRecheck; FETCH_CACHE_SLOTS],
 }
 
@@ -625,7 +632,7 @@ impl LinearTranslationCacheEntry {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-#[cfg_attr(feature = "neststation", repr(C))]
+#[cfg_attr(any(feature = "neststation", chip_jit), repr(C))]
 pub struct LinearTranslationCache {
     // Generation plus the current CPL's user bit. Keeping both in one word
     // lets the dominant read hit compare a prebuilt tag.
@@ -636,11 +643,11 @@ pub struct LinearTranslationCache {
     // checked on an ordinary RAM hit. Fill removes stale ownership on reuse.
     ioram_entries: [usize; LINEAR_TRANSLATION_BITMAP_WORDS],
     ioram_active: bool,
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) rechecks: [TranslationRecheck; LINEAR_TRANSLATION_CACHE_SLOTS],
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) recheck_context: u64,
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) walk_root: u64,
 }
 
@@ -682,12 +689,14 @@ impl LinearTranslationCache {
     /// Native rechecks and the cold Rust refill may update derived cache rows;
     /// control/segment state stays fixed and live GPRs/flags are not observed.
     /// Tags and pointers use a C ABI, not Cpu or cache object layout.
-    #[cfg(feature = "jit")]
+    #[cfg(any(jit_rechecks, rv32_jit))]
     pub(crate) fn jit_view(&mut self) -> (*mut LinearTranslationCacheEntry, u64) {
         (self.entries.as_mut_ptr(), u64::from(self.state))
     }
 
     pub(crate) fn revoke_writable_aliases(&mut self, backing_page: u64) {
+        #[cfg(chip_decode)]
+        crate::chipjit::native::flush_data();
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::flush();
         // This token names byte zero of the guest page. Pointer-based tokens
@@ -725,18 +734,18 @@ impl LinearTranslationCache {
             global_entries: [0; LINEAR_TRANSLATION_BITMAP_WORDS],
             ioram_entries: [0; LINEAR_TRANSLATION_BITMAP_WORDS],
             ioram_active: false,
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             rechecks: [TranslationRecheck::EMPTY; LINEAR_TRANSLATION_CACHE_SLOTS],
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             recheck_context: 1,
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             walk_root: 0,
         }
     }
 
     #[inline]
     pub fn invalidate(&mut self) {
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         {
             self.recheck_context = self.recheck_context.wrapping_add(1);
             if self.recheck_context == 0 {
@@ -748,13 +757,19 @@ impl LinearTranslationCache {
     }
 
     fn invalidate_for_cr3(&mut self) {
+        self.global_entries.fill(0);
+        self.advance_generation();
+    }
+
+    fn advance_generation(&mut self) {
+        #[cfg(chip_decode)]
+        crate::chipjit::native::flush_data();
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::flush();
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         {
             self.walk_root = 0;
         }
-        self.global_entries.fill(0);
         let user = self.state & LINEAR_TRANSLATION_USER;
         let next_generation = (self.state & LINEAR_TRANSLATION_GENERATION_MASK)
             .wrapping_add(LINEAR_TRANSLATION_GENERATION_STEP)
@@ -769,10 +784,12 @@ impl LinearTranslationCache {
 
     fn invalidate_non_global(&mut self) {
         let old = self.state & LINEAR_TRANSLATION_GENERATION_MASK;
-        let globals = self.global_entries;
-        self.invalidate_for_cr3();
+        self.advance_generation();
         let generation = self.state & LINEAR_TRANSLATION_GENERATION_MASK;
-        for (word, mut bits) in globals.into_iter().enumerate() {
+        // Most globals survive a CR3 reload. Prune stale bits in place
+        // after INVLPG or generation wrap instead of rebuilding the bitmap.
+        for (word, slots) in self.global_entries.iter_mut().enumerate() {
+            let mut bits = *slots;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -782,13 +799,20 @@ impl LinearTranslationCache {
                     if entry.write_tag != 0 {
                         entry.write_tag = entry.tag;
                     }
-                    self.global_entries[word] |= 1 << bit;
+                } else {
+                    *slots &= !(1 << bit);
                 }
             }
         }
     }
 
     fn invalidate_linear_range(&mut self, base: u32, mask: u32) {
+        #[cfg(chip_decode)]
+        if mask == LINEAR_TRANSLATION_PAGE_MASK {
+            crate::chipjit::native::invalidate_data(base);
+        } else {
+            crate::chipjit::native::flush_data();
+        }
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::flush();
         let entries = if mask == LINEAR_TRANSLATION_PAGE_MASK {
@@ -807,6 +831,10 @@ impl LinearTranslationCache {
 
     #[inline]
     fn set_current_user(&mut self, user: bool) {
+        #[cfg(all(chip_decode, feature = "tang-nano20k"))]
+        if user != (self.state & LINEAR_TRANSLATION_USER != 0) {
+            crate::chipjit::native::flush_data();
+        }
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         if user != (self.state & LINEAR_TRANSLATION_USER != 0) {
             crate::chipinterp::native::disable_guest();
@@ -902,7 +930,7 @@ impl LinearTranslationCache {
         let slot = Self::slot(linear);
         self.ioram_entries[slot / TRANSLATION_WORD_BITS] &=
             !(1usize << (slot % TRANSLATION_WORD_BITS));
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         {
             self.rechecks[slot] = TranslationRecheck::EMPTY;
         }
@@ -915,10 +943,16 @@ impl LinearTranslationCache {
         crate::chipinterp::native::invalidate(current.tag as u32 & LINEAR_TRANSLATION_PAGE_MASK);
         // A hardware grant is a subset of its shared row. A software fill
         // (including an interpreted access) must evict the same collider.
-        #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
+        #[cfg(all(chip_jit, not(feature = "r86chip-native"), not(chip_decode)))]
         crate::chipjit::native::invalidate_data(linear.0);
         let expected_identity = Self::tag(linear_page, self.state_for(user));
         let preserve_write = current.write_tag == expected_identity && current.bias == bias;
+        #[cfg(chip_decode)]
+        if self.state == self.state_for(user) && bias & 4095 == 0 {
+            crate::chipinterp::probe::publish(linear.0, backing, write || preserve_write);
+        } else {
+            crate::chipjit::native::invalidate_data(linear.0);
+        }
         self.entries[slot] = LinearTranslationCacheEntry {
             bias,
             tag: expected_identity,
@@ -947,7 +981,7 @@ impl LinearTranslationCache {
             1usize << (slot % TRANSLATION_WORD_BITS);
         // Native resident rechecks only certify guest page tables. They must
         // not resurrect a device pointer without asking its owner again.
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         {
             self.rechecks[slot] = TranslationRecheck::EMPTY;
         }
@@ -970,7 +1004,7 @@ impl LinearTranslationCache {
                 bits &= bits - 1;
                 let slot = word * TRANSLATION_WORD_BITS + bit;
                 self.entries[slot] = LinearTranslationCacheEntry::EMPTY;
-                #[cfg(feature = "jit")]
+                #[cfg(jit_rechecks)]
                 {
                     self.rechecks[slot] = TranslationRecheck::EMPTY;
                 }
@@ -992,7 +1026,7 @@ impl FetchCache {
             generation: FETCH_CACHE_GENERATION_STEP,
             valid_count: 0,
             global_entries: 0,
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             rechecks: [TranslationRecheck::EMPTY; FETCH_CACHE_SLOTS],
         }
     }
@@ -1065,9 +1099,12 @@ impl FetchCache {
     }
 
     #[inline]
-    fn phys_filter_index(phys_page: u64) -> (usize, u64) {
-        let bit = (phys_page >> 12) & (FETCH_PHYS_FILTER_BITS - 1);
-        ((bit >> 6) as usize, 1u64 << (bit & 63))
+    fn phys_filter_index(phys_page: u64) -> (usize, usize) {
+        let bit = ((phys_page >> 12) & (FETCH_PHYS_FILTER_BITS - 1)) as usize;
+        (
+            bit / TRANSLATION_WORD_BITS,
+            1 << (bit % TRANSLATION_WORD_BITS),
+        )
     }
 
     #[inline]
@@ -1103,7 +1140,11 @@ impl FetchCache {
             .0
             .wrapping_sub(phys.0 & u64::from(FETCH_PAGE_OFFSET_MASK));
         let slot = Self::slot(linear);
-        #[cfg(all(chip_jit, not(feature = "r86chip-native")))]
+        #[cfg(all(
+            chip_jit,
+            not(feature = "r86chip-native"),
+            not(feature = "tang-nano20k")
+        ))]
         if self.entries[slot].valid_for(self.generation) {
             crate::chipjit::native::invalidate_data(linear.0);
         }
@@ -1111,7 +1152,7 @@ impl FetchCache {
         if self.entries[slot].valid_for(self.generation) {
             crate::chipinterp::native::invalidate(self.entries[slot].tag as u32 & FETCH_PAGE_MASK);
         }
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         {
             self.rechecks[slot] = TranslationRecheck::EMPTY;
         }
@@ -1202,6 +1243,39 @@ impl FetchCursor {
         self.window_len = 0;
         self.u16_start_count = 0;
         self.u32_start_count = 0;
+        #[cfg(chip_jit)]
+        crate::chipinterp::window::clear();
+    }
+
+    #[cfg(chip_jit)]
+    #[inline(always)]
+    pub(crate) fn publish(&self, default16: bool) {
+        crate::chipinterp::window::publish(
+            self.start_eip,
+            self.start_backing as u32,
+            self.window_len,
+            default16,
+        );
+    }
+
+    #[cfg(chip_decode)]
+    #[inline(always)]
+    pub(crate) fn save(&self, default16: bool) {
+        crate::chipinterp::window::save(self.window_len, default16);
+    }
+
+    /// Used only by the active batch, after the caller publishes its cursor.
+    #[inline(always)]
+    pub(crate) fn lookup<const WIDTH: u32>(&self, eip: u32) -> Option<BackingToken> {
+        #[cfg(chip_jit)]
+        return crate::chipinterp::window::lookup::<WIDTH>(eip);
+        #[cfg(not(chip_jit))]
+        match WIDTH {
+            0 => self.take_u8(eip),
+            1 => self.take_u16(eip),
+            2 => self.take_u32(eip),
+            _ => unreachable!(),
+        }
     }
 
     #[inline(always)]
@@ -1313,8 +1387,6 @@ impl Cpu {
             msr_sysenter_esp: 0,
             msr_sysenter_eip: 0,
             tsc_base: 0,
-            #[cfg(feature = "r86chip")]
-            tsc_remaining: 0,
             fpu: FpuState::new(),
             segment_override: None,
             segments: [real_seg; 6],
@@ -1337,6 +1409,8 @@ impl Cpu {
             jit_mapping_epoch: 0,
             #[cfg(feature = "jit")]
             jit_global_epoch: 0,
+            #[cfg(chip_jit)]
+            chip_jump_pages: 0,
             #[cfg(any(rv32_jit, chip_jit))]
             jit_changed_segments: 0x3f,
             #[cfg(arm32_pm16)]
@@ -1402,6 +1476,16 @@ impl Cpu {
         self.xmm = [[0; 2]; 8];
         self.segment_override = None;
         self.segments = [real_seg; 6];
+        #[cfg(chip_decode)]
+        for seg in [
+            SegmentReg::Es,
+            SegmentReg::Ss,
+            SegmentReg::Ds,
+            SegmentReg::Fs,
+            SegmentReg::Gs,
+        ] {
+            crate::chipinterp::probe::segment(seg, real_seg);
+        }
         #[cfg(arm32_pm16)]
         {
             self.arm_pm16_segments = [[0; 4]; 6];
@@ -1514,59 +1598,20 @@ impl Cpu {
         self.cached_cpl
     }
 
-    /// Current deterministic guest counter, including the current attempt.
-    /// On the chip, a batch publishes its u32 countdown once per instruction;
-    /// this getter subtracts it from the 64-bit base at every observation. Time
-    /// is never rounded to a batch boundary. Other builds store the full value
-    /// directly and compile this accessor to the original single field read.
+    /// Deterministic guest time at the current observation boundary.
     #[inline(always)]
     pub fn tsc(&self) -> u64 {
-        #[cfg(feature = "r86chip")]
-        return self.tsc_base.wrapping_sub(u64::from(self.tsc_remaining));
-        #[cfg(not(feature = "r86chip"))]
         self.tsc_base
     }
 
-    /// WRMSR, reset and state import take effect immediately, even midway
-    /// through a chip batch. Preserve its progress coordinate by adjusting the
-    /// base; the next attempt advances from the newly written value by one.
-    /// Both addition and observation wrap modulo 2^64, as guest TSC does.
     #[inline(always)]
     pub fn set_tsc(&mut self, value: u64) {
-        #[cfg(feature = "r86chip")]
-        let value = value.wrapping_add(u64::from(self.tsc_remaining));
         self.tsc_base = value;
     }
 
-    /// Charge time outside a chip batch (ordinary interpretation, JIT blocks
-    /// or deterministic halted fast-forward). Existing batch progress remains
-    /// represented exactly; adding to the base advances the visible total.
     #[inline(always)]
     pub fn advance_tsc(&mut self, elapsed: u64) {
         self.tsc_base = self.tsc_base.wrapping_add(elapsed);
-    }
-
-    /// Re-anchor before a new batch/chunk reuses the local u32 countdown.
-    /// No guest state is duplicated or deferred to a later observer. In
-    /// particular, faults/REP exits expose the latest elapsed attempt too.
-    #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
-    #[inline(always)]
-    pub(crate) fn begin_tsc_batch(&mut self, attempts: u32) {
-        self.tsc_base = self.tsc().wrapping_add(u64::from(attempts));
-        self.tsc_remaining = attempts;
-    }
-
-    /// Caller supplies the batch attempts remaining AFTER the current attempt.
-    /// This is the execution loop's existing countdown; no separate increment
-    /// or subtraction from its original budget is needed on the common path.
-    /// A larger caller budget starts another chunk after re-anchoring. Exits
-    /// may leave a nonzero remainder: tsc() is still the exact current value,
-    /// and the next batch re-anchors without charging unexecuted instructions.
-    /// Publishing this word replaces a per-instruction 64-bit increment on RV32.
-    #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
-    #[inline(always)]
-    pub(crate) fn set_tsc_remaining(&mut self, remaining: u32) {
-        self.tsc_remaining = remaining;
     }
 
     /// CPL after loading CS with `selector`. It is CS.RPL only in protected
@@ -1586,6 +1631,19 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
+    fn select_data_privilege(&mut self, cpl: u8) {
+        let user = cpl == 3;
+        #[cfg(all(chip_decode, not(feature = "tang-nano20k")))]
+        if user != (self.translation_cache.state & LINEAR_TRANSLATION_USER != 0) {
+            crate::chipinterp::probe::select_cpl(cpl);
+            // Even a round trip completed in the interpreter must reinstall
+            // all segment grants before the next translated instruction.
+            self.jit_changed_segments = 0x3f;
+        }
+        self.translation_cache.set_current_user(user);
+    }
+
     /// During task entry, an invalid incoming SS requires a stack switch if
     /// qualification faults. This transient CPL is independent of visible
     /// CS.RPL until SS has been loaded; ordinary CS loads restore the invariant.
@@ -1595,7 +1653,7 @@ impl Cpu {
         // A qualification fault can enter a handler before the final CS load.
         if (self.cached_cpl == 3) != (cpl == 3) {
             self.invalidate_fetch_translations();
-            self.translation_cache.set_current_user(cpl == 3);
+            self.select_data_privilege(cpl);
         }
         self.cached_cpl = cpl;
     }
@@ -1607,7 +1665,12 @@ impl Cpu {
         #[cfg(any(
             all(
                 feature = "jit",
-                not(any(a64_jit, rv32_jit, all(feature = "jit-t32", target_arch = "arm")))
+                not(any(
+                    a64_jit,
+                    rv32_jit,
+                    feature = "tang-nano20k",
+                    all(feature = "jit-t32", target_arch = "arm")
+                ))
             ),
             all(feature = "r86chip-native", target_arch = "riscv32")
         ))]
@@ -1617,7 +1680,9 @@ impl Cpu {
             crate::chipinterp::native::disable_guest();
         }
         self.segments[seg as usize] = cache;
-        #[cfg(any(rv32_jit, chip_jit))]
+        #[cfg(chip_decode)]
+        crate::chipinterp::probe::segment(seg, cache);
+        #[cfg(any(rv32_jit, all(chip_jit, not(feature = "tang-nano20k"))))]
         {
             self.jit_changed_segments |= 1 << seg as u8;
         }
@@ -1626,6 +1691,9 @@ impl Cpu {
             let (rights, base, low, high) = self.jit_data_segment_range(seg);
             self.arm_pm16_segments[seg as usize] = [rights, base, low, high];
         }
+        // The interpreter probes the current segment first. The translator
+        // takes the change mask above and reinstalls its own grants at entry.
+        #[cfg(not(chip_decode))]
         self.update_flat_segment_mask(seg);
         if matches!(seg, SegmentReg::Cs) {
             let was_user = self.cached_cpl == 3;
@@ -1642,7 +1710,12 @@ impl Cpu {
             // qualifies the base in its context and admits only 32-bit, 4 GiB CS.
             #[cfg(all(
                 feature = "jit",
-                not(any(a64_jit, rv32_jit, all(feature = "jit-t32", target_arch = "arm")))
+                not(any(
+                    a64_jit,
+                    rv32_jit,
+                    feature = "tang-nano20k",
+                    all(feature = "jit-t32", target_arch = "arm")
+                ))
             ))]
             if previous.base != cache.base
                 || previous.limit != cache.limit
@@ -1651,8 +1724,7 @@ impl Cpu {
                 self.invalidate_jit_fetch_context();
             }
             self.fetch_cursor.invalidate();
-            self.translation_cache
-                .set_current_user(self.cached_cpl == 3);
+            self.select_data_privilege(self.cached_cpl);
         }
     }
 
@@ -1696,6 +1768,9 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn flat_segment_access(&self, seg: SegmentReg, write: bool) -> bool {
+        if cfg!(chip_decode) {
+            return flat_data_segment(self.seg(seg), write);
+        }
         let mask = if write {
             self.flat_segment_write_mask
         } else {
@@ -1704,6 +1779,7 @@ impl Cpu {
         (mask & (1u8 << seg as u8)) != 0
     }
 
+    #[cfg(any(not(chip_decode), test))]
     #[inline(always)]
     pub(crate) fn flat_32bit_stack(&self) -> bool {
         (self.flat_segment_write_mask & FLAT_32BIT_STACK_MASK) != 0
@@ -1769,8 +1845,9 @@ impl Cpu {
         (u32::from(rights), cache.base, low, high)
     }
 
-    #[cfg_attr(not(rv32_jit), inline(never))]
-    #[cfg_attr(rv32_jit, inline(always))]
+    #[cfg(not(chip_decode))]
+    #[cfg_attr(not(any(rv32_jit, chip_jit)), inline(never))]
+    #[cfg_attr(any(rv32_jit, chip_jit), inline(always))]
     fn update_flat_segment_mask(&mut self, seg: SegmentReg) {
         let bit = 1u8 << seg as u8;
         self.flat_segment_read_mask &= !bit;
@@ -1863,7 +1940,20 @@ impl Cpu {
         len: u32,
         window_len: u32,
     ) {
+        // The chip's HostBus qualifies the entire linear page. Include
+        // earlier branch targets on it without extending past CS offset 0.
+        #[cfg(chip_jit)]
+        let (eip, backing, window_len) = {
+            let back = eip.min(self.seg(SegmentReg::Cs).base.wrapping_add(eip) & 4095);
+            (
+                eip - back,
+                BackingToken(backing.0 - u64::from(back)),
+                window_len + back,
+            )
+        };
         self.fetch_cursor.fill_after(eip, backing, len, window_len);
+        #[cfg(chip_jit)]
+        self.fetch_cursor.publish(self.code_default16());
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::publish_fetch(self, eip, backing);
     }
@@ -1881,6 +1971,24 @@ impl Cpu {
         backing: BackingToken,
         global: bool,
     ) {
+        // A compiled transfer can bypass lookup, but it cannot extend
+        // the lifetime of a paged fetch past a conflicting fill. The next
+        // visit may have to set A again. Drop the old cursor as well.
+        #[cfg(feature = "jit")]
+        if self.cr0 & CR0_PG != 0 {
+            let old = self.fetch_cache.entries[FetchCache::slot(linear)];
+            if old.valid_for(self.fetch_cache.generation)
+                && (old.tag as u32 ^ linear.0) & FETCH_PAGE_MASK != 0
+            {
+                self.fetch_cursor.invalidate();
+                // Chip lookup can resume bank 1 immediately. The jump
+                // table and return stack share one flush instruction.
+                #[cfg(chip_jit)]
+                crate::chipjit::native::invalidate_jumps(self, old.tag as u32, FETCH_PAGE_MASK);
+                #[cfg(not(chip_jit))]
+                self.invalidate_jit_fetch_range(old.tag as u32, FETCH_PAGE_MASK);
+            }
+        }
         self.fetch_cache.fill(linear, phys, backing, global);
         #[cfg(test)]
         {
@@ -1907,6 +2015,18 @@ impl Cpu {
         self.jit_global_epoch = self.jit_mapping_epoch;
     }
 
+    #[cfg(feature = "jit")]
+    fn invalidate_jit_fetch_range(&mut self, base: u32, mask: u32) {
+        let range = (base, mask);
+        match self.jit_invalidated_range {
+            None => self.jit_invalidated_range = Some(range),
+            Some(previous) if previous == range => {}
+            // Coalesce several pending link invalidations without
+            // evicting unrelated interpreter fetch translations.
+            Some(_) => self.invalidate_jit_fetch_context(),
+        }
+    }
+
     #[inline]
     fn invalidate_fetch_translations(&mut self) {
         if self.fetch_cache.is_valid() {
@@ -1918,8 +2038,9 @@ impl Cpu {
                     .wrapping_add(1);
             }
             self.fetch_cache.invalidate();
-            self.fetch_cursor.invalidate();
         }
+        // An interpreter-only ROM cursor has no fetch-cache row.
+        self.fetch_cursor.invalidate();
     }
 
     #[cfg(any(
@@ -2000,21 +2121,23 @@ impl Cpu {
         backing
     }
 
+    // A JIT service queries both rights before publishing the final grant.
+    // Leave the hardware row untouched during these software lookups.
     #[cfg(any(test, chip_jit))]
     #[inline(always)]
     pub(crate) fn cached_current_read_translation(
-        &mut self,
+        &self,
         linear: LinearAddr,
     ) -> Option<BackingToken> {
-        self.cached_current_scalar(linear, 1, false)
+        self.translation_cache.lookup_current_read(linear)
     }
 
     #[inline(always)]
     pub(crate) fn cached_current_write_translation(
-        &mut self,
+        &self,
         linear: LinearAddr,
     ) -> Option<BackingToken> {
-        self.cached_current_scalar(linear, 1, true)
+        self.translation_cache.lookup_current_write(linear)
     }
 
     #[inline(always)]
@@ -2026,18 +2149,28 @@ impl Cpu {
     ) -> Option<BackingToken> {
         debug_assert!(matches!(len, 1 | 2 | 4));
         let cache = &self.translation_cache;
-        let backing = if cfg!(feature = "neststation") && !cfg!(feature = "r86chip-native") {
-            // Index by the first byte and compare the last byte's page.
-            // Adjacent pages use distinct slots even at a 32-bit wrap.
-            let last = linear.0.wrapping_add(len - 1);
-            cache.lookup_row(linear, last, cache.state, write)
-        } else if (linear.0 & 4095) + len > 4096 {
-            None
-        } else if write {
-            cache.lookup_current_write(linear)
-        } else {
-            cache.lookup_current_read(linear)
-        };
+        let backing =
+            if cfg!(any(feature = "neststation", chip_jit)) && !cfg!(feature = "r86chip-native") {
+                // Index by the first byte and compare the last byte's page.
+                // Adjacent pages use distinct slots even at a 32-bit wrap.
+                let last = linear.0.wrapping_add(len - 1);
+                cache.lookup_row(linear, last, cache.state, write)
+            } else if (linear.0 & 4095) + len > 4096 {
+                None
+            } else if write {
+                cache.lookup_current_write(linear)
+            } else {
+                cache.lookup_current_read(linear)
+            };
+        // A privilege transition may clear the chip table while this
+        // software row stays live. Only restore current-CPL scalar hits.
+        #[cfg(chip_decode)]
+        if let Some(token) = backing {
+            let row = cache.entries[LinearTranslationCache::slot(linear)];
+            if row.bias & 4095 == 0 {
+                crate::chipinterp::probe::publish(linear.0, token, row.write_tag == row.tag);
+            }
+        }
         #[cfg(test)]
         if backing.is_some() {
             self.cache_stats.linear_translation_hits =
@@ -2153,7 +2286,7 @@ impl Cpu {
         }
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) fn record_translation_recheck(
         &mut self,
         linear: LinearAddr,
@@ -2169,7 +2302,7 @@ impl Cpu {
             };
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) fn record_fetch_recheck(
         &mut self,
         linear: LinearAddr,
@@ -2226,19 +2359,7 @@ impl Cpu {
             self.cache_stats.fetch_translation_invalidations += u64::from(_invalidated);
         }
         #[cfg(feature = "jit")]
-        {
-            let range = (base, mask);
-            match self.jit_invalidated_range {
-                None => self.jit_invalidated_range = Some(range),
-                Some(previous) if previous == range => {}
-                Some(_) => {
-                    // Ordinary JIT boundaries consume one invalidation at a
-                    // time. An interpreter-only batch may issue several: a
-                    // full execute epoch safely coalesces them without a queue.
-                    self.invalidate_fetch_cache();
-                }
-            }
-        }
+        self.invalidate_jit_fetch_range(base, mask);
     }
 
     #[inline(always)]
@@ -2287,8 +2408,7 @@ impl Cpu {
         }
         if vm_changed {
             self.cached_cpl = self.mode_cpl(self.segments[SegmentReg::Cs as usize].selector);
-            self.translation_cache
-                .set_current_user(self.cached_cpl == 3);
+            self.select_data_privilege(self.cached_cpl);
             self.invalidate_translation_context();
         }
     }
@@ -2398,13 +2518,20 @@ impl Cpu {
     /// or live hardware flag value crosses a Rust call.
     #[inline(always)]
     fn install_flags(&mut self, flags: LazyFlags) {
+        self.install_alu_flags(flags, 0);
+    }
+
+    // XALU takes the original operands. Lazy hosts recover rhs from the
+    // truncated result only when a flag reader actually needs it.
+    #[inline(always)]
+    fn install_alu_flags(&mut self, flags: LazyFlags, _rhs: u32) {
         #[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
         {
             self.lazy_flags = flags;
         }
         #[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
         {
-            self.eflags = flags.chip_eflags(self.eflags | 2);
+            self.eflags = flags.chip_eflags(self.eflags | 2, _rhs);
         }
     }
 
@@ -2424,135 +2551,75 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub fn set_add_flags8(&mut self, lhs: u8, _rhs: u8, result: u8) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADD,
-            8,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_add_flags8(&mut self, lhs: u8, rhs: u8, result: u8) {
+        let flags = LazyFlags::new(LazyFlags::ADD, 8, lhs as u32, result as u32, 0);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_add_flags16(&mut self, lhs: u16, _rhs: u16, result: u16) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADD,
-            16,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_add_flags16(&mut self, lhs: u16, rhs: u16, result: u16) {
+        let flags = LazyFlags::new(LazyFlags::ADD, 16, lhs as u32, result as u32, 0);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_add_flags32(&mut self, lhs: u32, _rhs: u32, result: u32) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADD,
-            32,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_add_flags32(&mut self, lhs: u32, rhs: u32, result: u32) {
+        let flags = LazyFlags::new(LazyFlags::ADD, 32, lhs, result, 0);
+        self.install_alu_flags(flags, rhs);
     }
 
     #[inline(always)]
-    pub fn set_adc_flags8(&mut self, lhs: u8, _rhs: u8, carry: u8, result: u8) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADC,
-            8,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_adc_flags8(&mut self, lhs: u8, rhs: u8, carry: u8, result: u8) {
+        let flags = LazyFlags::new(LazyFlags::ADC, 8, lhs as u32, result as u32, carry as u32);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_adc_flags16(&mut self, lhs: u16, _rhs: u16, carry: u16, result: u16) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADC,
-            16,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_adc_flags16(&mut self, lhs: u16, rhs: u16, carry: u16, result: u16) {
+        let flags = LazyFlags::new(LazyFlags::ADC, 16, lhs as u32, result as u32, carry as u32);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_adc_flags32(&mut self, lhs: u32, _rhs: u32, carry: u32, result: u32) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::ADC,
-            32,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_adc_flags32(&mut self, lhs: u32, rhs: u32, carry: u32, result: u32) {
+        let flags = LazyFlags::new(LazyFlags::ADC, 32, lhs, result, carry);
+        self.install_alu_flags(flags, rhs);
     }
 
     #[inline(always)]
-    pub fn set_sub_flags8(&mut self, lhs: u8, _rhs: u8, result: u8) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SUB,
-            8,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_sub_flags8(&mut self, lhs: u8, rhs: u8, result: u8) {
+        let flags = LazyFlags::new(LazyFlags::SUB, 8, lhs as u32, result as u32, 0);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_sub_flags16(&mut self, lhs: u16, _rhs: u16, result: u16) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SUB,
-            16,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_sub_flags16(&mut self, lhs: u16, rhs: u16, result: u16) {
+        let flags = LazyFlags::new(LazyFlags::SUB, 16, lhs as u32, result as u32, 0);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_sub_flags32(&mut self, lhs: u32, _rhs: u32, result: u32) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SUB,
-            32,
-            lhs as u32,
-            result as u32,
-            0,
-        ));
+    pub fn set_sub_flags32(&mut self, lhs: u32, rhs: u32, result: u32) {
+        let flags = LazyFlags::new(LazyFlags::SUB, 32, lhs, result, 0);
+        self.install_alu_flags(flags, rhs);
     }
 
     #[inline(always)]
-    pub fn set_sbb_flags8(&mut self, lhs: u8, _rhs: u8, carry: u8, result: u8) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SBB,
-            8,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_sbb_flags8(&mut self, lhs: u8, rhs: u8, carry: u8, result: u8) {
+        let flags = LazyFlags::new(LazyFlags::SBB, 8, lhs as u32, result as u32, carry as u32);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_sbb_flags16(&mut self, lhs: u16, _rhs: u16, carry: u16, result: u16) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SBB,
-            16,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_sbb_flags16(&mut self, lhs: u16, rhs: u16, carry: u16, result: u16) {
+        let flags = LazyFlags::new(LazyFlags::SBB, 16, lhs as u32, result as u32, carry as u32);
+        self.install_alu_flags(flags, rhs as u32);
     }
 
     #[inline(always)]
-    pub fn set_sbb_flags32(&mut self, lhs: u32, _rhs: u32, carry: u32, result: u32) {
-        self.install_flags(LazyFlags::new(
-            LazyFlags::SBB,
-            32,
-            lhs as u32,
-            result as u32,
-            carry as u32,
-        ));
+    pub fn set_sbb_flags32(&mut self, lhs: u32, rhs: u32, carry: u32, result: u32) {
+        let flags = LazyFlags::new(LazyFlags::SBB, 32, lhs, result, carry);
+        self.install_alu_flags(flags, rhs);
     }
 
     #[inline(always)]
@@ -2704,57 +2771,6 @@ fn flag_bit(mask: u32, set: bool) -> u32 {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "r86chip")]
-    #[test]
-    fn chip_tsc_observations_survive_partial_batches_writes_and_counter_wrap() {
-        let mut cpu = Cpu::new();
-        cpu.set_tsc(u64::MAX - 1);
-        cpu.begin_tsc_batch(20);
-        assert_eq!(cpu.tsc(), u64::MAX - 1); // Planning does not charge time.
-        cpu.set_tsc_remaining(19);
-        assert_eq!(cpu.tsc(), u64::MAX);
-        cpu.set_tsc_remaining(18);
-        assert_eq!(cpu.tsc(), 0);
-
-        // A write during execution is immediately visible. Neither the next
-        // attempt nor an early exit may restore the old counter's high bits.
-        cpu.set_tsc(0x1234_5678_ffff_ffff);
-        assert_eq!(cpu.tsc(), 0x1234_5678_ffff_ffff);
-        cpu.set_tsc_remaining(17);
-        assert_eq!(cpu.tsc(), 0x1234_5679_0000_0000);
-        let snapshot = cpu.clone();
-        cpu.advance_tsc(19); // E.g. a halted fast-forward between batches.
-        assert_eq!(snapshot.tsc(), 0x1234_5679_0000_0000);
-        cpu.begin_tsc_batch(8); // Old batch exited with 17 unexecuted attempts.
-        assert_eq!(cpu.tsc(), 0x1234_5679_0000_0013);
-        cpu.set_tsc_remaining(7);
-        assert_eq!(cpu.tsc(), 0x1234_5679_0000_0014);
-
-        // Reset and a subsequent fresh batch must not include stale progress.
-        cpu.reset_bios();
-        assert_eq!(cpu.tsc(), 0);
-        cpu.begin_tsc_batch(1);
-        cpu.set_tsc_remaining(0);
-        assert_eq!(cpu.tsc(), 1);
-    }
-
-    #[cfg(feature = "r86chip")]
-    #[test]
-    fn chip_tsc_reanchors_at_u32_chunk_boundary_without_losing_high_bits() {
-        // Exercise the >u32::MAX budget boundary without executing billions of
-        // guest NOPs. Only the public timestamp observations are asserted.
-        let mut cpu = Cpu::new();
-        cpu.set_tsc(u64::MAX - 2);
-        cpu.begin_tsc_batch(u32::MAX);
-        assert_eq!(cpu.tsc(), u64::MAX - 2);
-        cpu.set_tsc_remaining(0);
-        assert_eq!(cpu.tsc(), u64::from(u32::MAX) - 3);
-        cpu.begin_tsc_batch(17);
-        assert_eq!(cpu.tsc(), u64::from(u32::MAX) - 3);
-        cpu.set_tsc_remaining(0);
-        assert_eq!(cpu.tsc(), u64::from(u32::MAX) + 14);
-    }
-
     fn flag(cpu: &Cpu, mask: u32) -> bool {
         cpu.flag(mask)
     }
@@ -2798,6 +2814,23 @@ mod tests {
         let hit = cpu.fetch_cache_lookup(LinearAddr(0x13ab)).unwrap();
         assert_eq!(hit.phys, PhysAddr(0x53ab));
         assert_eq!(hit.backing, BackingToken(0x1000_01ee));
+    }
+
+    #[test]
+    fn fetch_cache_filter_alias_needs_an_exact_physical_match() {
+        let mut cpu = Cpu::new();
+        let low = 0x3f000;
+        let high = low + (FETCH_PHYS_FILTER_BITS << 12);
+        cpu.fill_fetch_cache(LinearAddr(0x1000), PhysAddr(low));
+        cpu.fill_fetch_cache(LinearAddr(0x2000), PhysAddr(high));
+        cpu.invalidate_fetch_cache_for_phys_range(PhysAddr(low + 4095), 1);
+        assert_eq!(cpu.fetch_cache_phys(LinearAddr(0x1000)), None);
+        assert_eq!(
+            cpu.fetch_cache_phys(LinearAddr(0x2000)),
+            Some(PhysAddr(high))
+        );
+        cpu.invalidate_fetch_cache_for_phys_range(PhysAddr(high), 1);
+        assert_eq!(cpu.fetch_cache_phys(LinearAddr(0x2000)), None);
     }
 
     #[test]
@@ -3051,6 +3084,20 @@ mod tests {
         assert_eq!(cpu.jit_invalidated_range, None);
     }
 
+    #[cfg(feature = "jit")]
+    #[test]
+    fn coalescing_link_invalidations_keeps_unrelated_fetch_translations() {
+        let mut cpu = Cpu::new();
+        cpu.cr0 |= CR0_PG;
+        cpu.fill_fetch_cache(LinearAddr(0x2000), PhysAddr(0x8000));
+        cpu.invalidate_translation_page(LinearAddr(0x1000));
+        cpu.invalidate_translation_page(LinearAddr(0x4000));
+        assert_eq!(
+            cpu.fetch_cache_phys(LinearAddr(0x2012)),
+            Some(PhysAddr(0x8012))
+        );
+    }
+
     #[test]
     fn jit_code_promotion_revokes_physical_aliases_only() {
         let mut cache = LinearTranslationCache::new();
@@ -3109,6 +3156,17 @@ mod tests {
             Some(BackingToken(0x2000))
         );
         assert_eq!(cpu.cached_current_write_translation(local), None);
+        cpu.invalidate_translation_page(data);
+        cpu.invalidate_non_global_translations();
+        assert_eq!(cpu.cached_current_read_translation(data), None);
+        assert_eq!(
+            cpu.cached_current_read_translation(code),
+            Some(BackingToken(0x1000))
+        );
+        assert_eq!(cpu.cached_current_write_translation(code), None);
+        cpu.fill_cached_write_translation(data, BackingToken(0x9000), false);
+        cpu.invalidate_non_global_translations();
+        assert_eq!(cpu.cached_current_write_translation(data), None);
     }
 
     #[test]

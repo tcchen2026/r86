@@ -1,5 +1,5 @@
 //! Small bank/context boundary. Only explicit arrays cross it, never Cpu layout.
-use crate::x86::cpu::EFLAGS_DF;
+use crate::x86::cpu::{Cpu, EFLAGS_DF, SegmentReg};
 use core::arch::{asm, naked_asm};
 
 #[unsafe(naked)]
@@ -21,24 +21,27 @@ pub(super) fn literals() {
     }
 }
 
+// XBLW and XBSW transfer the eight contiguous GPRs directly. The
+// explicit x8..x15 fields name parked registers. Only the base pointer
+// and the flag scratch operand use the active compiler register file.
 pub(super) fn import(regs: &[u32; 8], flags: u32, pop_mask: u32) {
     let step = if flags & EFLAGS_DF == 0 { 1i32 } else { -1 };
     unsafe {
         asm!(
-            "lw t0, 0({regs})", ".insn i 0x7b, 7, x8, t0, 0",
-            "lw t0, 4({regs})", ".insn i 0x7b, 7, x9, t0, 0",
-            "lw t0, 8({regs})", ".insn i 0x7b, 7, x10, t0, 0",
-            "lw t0, 12({regs})", ".insn i 0x7b, 7, x11, t0, 0",
-            "lw t0, 16({regs})", ".insn i 0x7b, 7, x12, t0, 0",
-            "lw t0, 20({regs})", ".insn i 0x7b, 7, x13, t0, 0",
-            "lw t0, 24({regs})", ".insn i 0x7b, 7, x14, t0, 0",
-            "lw t0, 28({regs})", ".insn i 0x7b, 7, x15, t0, 0",
+            ".insn i 0x03, 6, x8, {regs}, 0",
+            ".insn i 0x03, 6, x9, {regs}, 4",
+            ".insn i 0x03, 6, x10, {regs}, 8",
+            ".insn i 0x03, 6, x11, {regs}, 12",
+            ".insn i 0x03, 6, x12, {regs}, 16",
+            ".insn i 0x03, 6, x13, {regs}, 20",
+            ".insn i 0x03, 6, x14, {regs}, 24",
+            ".insn i 0x03, 6, x15, {regs}, 28",
             ".insn i 0x7b, 7, x17, {step}, 0",
             ".insn i 0x7b, 7, x18, {flags}, 0",
             ".insn i 0x7b, 7, x19, {mask}, 0",
             ".insn i 0x0b, 4, x0, {flags}, 0",
             step = in(reg) step, mask = in(reg) pop_mask,
-            regs = in(reg) regs, flags = in(reg) flags, out("t0") _, options(nostack)
+            regs = in(reg) regs, flags = in(reg) flags, options(nostack, readonly)
         );
     }
 }
@@ -46,14 +49,14 @@ pub(super) fn export(regs: &mut [u32; 8]) -> u32 {
     let result;
     unsafe {
         asm!(
-            ".insn i 0x7b, 6, t0, x8, 0", "sw t0, 0({regs})",
-            ".insn i 0x7b, 6, t0, x9, 0", "sw t0, 4({regs})",
-            ".insn i 0x7b, 6, t0, x10, 0", "sw t0, 8({regs})",
-            ".insn i 0x7b, 6, t0, x11, 0", "sw t0, 12({regs})",
-            ".insn i 0x7b, 6, t0, x12, 0", "sw t0, 16({regs})",
-            ".insn i 0x7b, 6, t0, x13, 0", "sw t0, 20({regs})",
-            ".insn i 0x7b, 6, t0, x14, 0", "sw t0, 24({regs})",
-            ".insn i 0x7b, 6, t0, x15, 0", "sw t0, 28({regs})",
+            ".insn s 0x23, 6, x8, 0({regs})",
+            ".insn s 0x23, 6, x9, 4({regs})",
+            ".insn s 0x23, 6, x10, 8({regs})",
+            ".insn s 0x23, 6, x11, 12({regs})",
+            ".insn s 0x23, 6, x12, 16({regs})",
+            ".insn s 0x23, 6, x13, 20({regs})",
+            ".insn s 0x23, 6, x14, 24({regs})",
+            ".insn s 0x23, 6, x15, 28({regs})",
             ".insn i 0x7b, 6, t0, x18, 0",
             ".insn i 0x0b, 5, {result}, t0, 0",
             regs = in(reg) regs, result = lateout(reg) result,
@@ -135,12 +138,40 @@ pub(super) fn ticks(value: u32) {
         asm!(".insn i 0x6b, 5, x0, {0}, 0", in(reg) value, options(nostack));
     }
 }
-pub(super) fn flush_jumps() {
+// Track all linear pages published since the last hardware flush, across
+// CPL changes. A bit covers every 32nd page. Collisions only over-invalidate.
+fn jump_bit(linear: u32) -> u32 {
+    1u32.wrapping_shl(linear >> 12)
+}
+
+pub(crate) fn invalidate_jumps(cpu: &mut Cpu, base: u32, mask: u32) -> bool {
+    if mask == 0xffff_f000 {
+        let bit = jump_bit(base);
+        if cpu.chip_jump_pages & bit == 0 {
+            return false;
+        }
+        // The jump table groups EIPs. The software mask groups linear
+        // pages. Only flat CS makes these groups identical.
+        if cpu.seg(SegmentReg::Cs).base == 0 {
+            cpu.chip_jump_pages &= !bit;
+            unsafe {
+                asm!(".insn i 0x6b, 2, x0, {0}, 1", in(reg) base, options(nostack));
+            }
+            return true;
+        }
+    }
+    flush_jumps(cpu);
+    true
+}
+
+pub(super) fn flush_jumps(cpu: &mut Cpu) {
+    cpu.chip_jump_pages = 0;
     unsafe {
         asm!(".insn i 0x6b, 3, x0, x0, 0", options(nostack));
     }
 }
-pub(super) fn fill_jump(eip: u32, pc: u32) {
+pub(super) fn fill_jump(cpu: &mut Cpu, eip: u32, pc: u32) {
+    cpu.chip_jump_pages |= jump_bit(cpu.seg(SegmentReg::Cs).base.wrapping_add(eip));
     unsafe {
         asm!(".insn r 0x6b, 1, 0, x0, {0}, {1}", in(reg) eip, in(reg) pc, options(nostack));
     }

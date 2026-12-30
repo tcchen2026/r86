@@ -7,13 +7,14 @@ use super::{
 };
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.len() != 2 {
-        return Err("native requires one flat RAM image; initial PC is 0x1000".into());
-    }
+    let mut core = match args {
+        [_, _] => Core::new(0x1000),
+        [_, _, flag] if flag == "--one-bank" => Core::one_bank(0x1000),
+        _ => return Err("expected native RAM_IMAGE.bin [--one-bank]".into()),
+    };
     let bytes = std::fs::read(&args[1])?;
     let mut ram = Memory::new(bytes.len());
     ram.write(0, &bytes)?;
-    let mut core = Core::new(0x1000);
     let t = core.run(&mut ram, 200_000)?;
     let cause = match t.cause {
         Cause::InstructionMisaligned => 0,

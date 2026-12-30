@@ -9,12 +9,27 @@
 // The PC packs all native storage below the end of guest RAM. The direct
 // kernel fixture keeps its larger, sparse image and full trace area.
 const PC: bool = cfg!(all(feature = "mcu", feature = "r86chip"));
+pub const NANO: bool = cfg!(feature = "tang-nano20k");
 pub const CONFIG: usize = if PC { 0x0018_0000 } else { 0x0080_0000 };
 pub const OUTPUT: usize = if PC { CONFIG + 0x8000 } else { 0x0090_0000 };
 pub const OUTPUT_BYTES: usize = if PC { 0x4000 } else { 1024 * 1024 };
 pub const HEAP: usize = if PC { CONFIG + 0x10000 } else { 0x0200_0000 };
-pub const STACK_TOP: usize = if PC { 0x0070_0000 } else { 0x0800_0000 };
-pub const STACK_FLOOR: usize = STACK_TOP - 0x0010_0000;
+pub const STACK_TOP: usize = if NANO {
+    0x0030_0000
+} else if PC {
+    0x0070_0000
+} else {
+    0x0800_0000
+};
+// The PC heap also holds the page watches for up to 128 MiB of guest RAM.
+pub const STACK_FLOOR: usize = STACK_TOP
+    - if NANO {
+        384 * 1024
+    } else if PC {
+        768 * 1024
+    } else {
+        1024 * 1024
+    };
 pub const HEAP_BYTES: usize = if PC {
     STACK_FLOOR - HEAP
 } else {
@@ -34,7 +49,7 @@ pub const BOUNDARY_BYTES: usize = if PC {
 };
 pub const HEAP_PEAK: usize = CONFIG + 0x110;
 pub const JIT_CLEARS: usize = CONFIG + 0x118;
-pub const MAX_GUEST_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_GUEST_BYTES: usize = if NANO { 4 << 20 } else { 128 << 20 };
 
 // The direct kernel fixtures have a fixed guest size. PC loaders pass
 // the actual number of guest bytes at CONFIG + 16.
@@ -53,6 +68,14 @@ pub const WORKLOAD_FLAGS: usize = CONFIG + 28;
 pub const WORKLOAD_LUA: u32 = 1;
 pub const WORKLOAD_JIT: u32 = 2;
 pub const WORKLOAD_PC: u32 = 16;
+/// Run to the final EBREAK without an ISS observation harness.
+pub const WORKLOAD_BOARD: u32 = 32;
+pub const WORKLOAD_NO_CDROM: u32 = 64;
+pub const WORKLOAD_DVI: u32 = 128;
+/// Zero selects the Windows capacity capture schedule. PC firmware only.
+pub const PC_TICKS_PER_STEP: usize = CONFIG + 12;
+/// Board result after cache drain. RGBA address, width and height in words.
+pub const BOARD_FRAME: usize = CONFIG + 0x120;
 pub const WORKLOAD_BOUNDARIES: u32 = 4;
 pub const STATUS: usize = CONFIG + 0x40;
 pub const STEPS_LO: usize = CONFIG + 0x44;
@@ -101,6 +124,6 @@ pub fn boundary(step: u64, cpu: &r86::x86::Cpu) -> [u32; BOUNDARY_WORDS] {
 /// changes: the host runner already exports this buffer verbatim after EBREAK.
 pub const WORKLOAD_JIT_HISTOGRAM: u32 = 8;
 pub const JIT_HIST_MAGIC: u32 = 0x4a49_5432;
-pub const JIT_HIST_BYTES: usize = 4352; // 16-byte header + 536 u64 counters, padded to 64.
+pub const JIT_HIST_BYTES: usize = 4352; // 16-byte header + 535 u64 counters, padded to 64.
 
 const _: () = assert!(JIT_HIST_BYTES <= BOUNDARY_BYTES);

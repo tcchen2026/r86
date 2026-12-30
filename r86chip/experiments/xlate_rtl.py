@@ -425,6 +425,29 @@ def cases():
     test_jump(e2)
     out.append(("jump-cpl", p.finish()))
 
+    # XJTPAGE revokes the selected group at every CPL. The 256th
+    # invalidation empties the rest before a live stamp could recur.
+    p = Program(15)
+    p.at(BANK1, i(0x67, 0, 0, 7, 0))
+    p.li(8, 0)
+    p.li(2, BANK1); p.li(3, 1); p.li(5, 0x1000)
+    a, alias, other = 0x401000, 0x421004, 0x402008
+    for cpl, eip in ((0, a), (0, other), (3, alias)):
+        set_cpl(cpl)
+        p.li(1, eip)
+        p.emit(r(0x6b, 1, 0, rs1=1, rs2=2))
+        test_jump(eip)
+    drop = i(0x6b, 2, 0, 5, 1)
+    p.emit(drop)
+    test_jump(alias)
+    set_cpl(0)
+    test_jump(a); test_jump(other)
+    p.emit(*([drop] * 254))
+    test_jump(other)
+    p.emit(drop)
+    test_jump(other); test_jump(a)
+    out.append(("jump-page", p.finish()))
+
     # Return stack: ten XPUSHRET keep the newest eight; returns pop them in
     # order (x22 records the landings), then fall back to the table (E1) and
     # to a miss (E0). Then a mismatching EIP, an empty stack and a flush.

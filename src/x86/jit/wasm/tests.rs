@@ -420,6 +420,12 @@ fn wasm_regions_match_committed_interpreter_prefixes() {
     chained[..11].copy_from_slice(&[0xb9, 16, 0, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0x40]);
     chained[4096..].copy_from_slice(&[0x01, 0xd0, 0x49, 0x75, 0xfb, 0xc3]);
     programs.push(chained);
+    // Different guest pages, overlapping backing. The shared interpreter
+    // owns the paired page walks even when both tokens are resident.
+    let paged_movs = programs.len();
+    programs.push(vec![
+        0xbe, 0x10, 0x74, 0, 0, 0xbf, 0, 0x24, 0, 0, 0xf3, 0xa5,
+    ]);
     // Undefined shift/rotate flags follow the shared CPU model too. Values
     // straddle each operand's sign/carry boundary and CL includes zero/full width.
     let values = [
@@ -446,6 +452,7 @@ fn wasm_regions_match_committed_interpreter_prefixes() {
         ("repeat_control", offset_of!(Frame, repeat.control)),
         ("repeat_completed", offset_of!(Frame, repeat.completed)),
         ("repeat_next", offset_of!(Frame, repeat.next_eip)),
+        ("refill_intent", offset_of!(Frame, refill_intent)),
         ("tlb_size", size_of::<LinearTranslationCacheEntry>()),
         ("tlb_tag", offset_of!(LinearTranslationCacheEntry, tag)),
         (
@@ -556,6 +563,8 @@ fn wasm_regions_match_committed_interpreter_prefixes() {
                 );
                 let (proofs, expected) = if index == split_range && budget == 99 {
                     ([2, 2, 2], Some(6))
+                } else if index == paged_movs && i % 2 == 0 {
+                    ([2, 2, 0], None) // Source hit, destination miss.
                 } else if index == cmov_denied {
                     ([3, 2, 2], Some(1))
                 } else if index == privilege_proofs {
@@ -588,6 +597,8 @@ fn wasm_regions_match_committed_interpreter_prefixes() {
     for (index, regs, _flags, budget, record, proofs, _expected) in &cases {
         let permissions = if *index == denied_segment {
             0x3f7f & !(1 << 4)
+        } else if *index == paged_movs {
+            0x3f7f | crate::x86::cpu::CR0_PG
         } else {
             0x3f7f
         };
@@ -638,6 +649,9 @@ fn wasm_regions_match_committed_interpreter_prefixes() {
         }
         assert!(words[10] <= budget);
         let executed = budget - words[10];
+        if index == paged_movs && flags & 0x400 == 0 && regs[1] > 4 && budget > 2 {
+            assert_eq!((executed, words[11], words[13]), (2, 6, 0));
+        }
         if let Some(expected) = expected {
             if index == split_range {
                 assert_eq!(

@@ -18,6 +18,11 @@ class BlockRam(addr: Int, width: Int) extends ExtModule(Map(
 )) {
   override def desiredName: String = "r86_blockram"
   val io = FlatIO(new RamIO(addr, width))
+  val read_enable = IO(Input(Bool()))
+  val read_valid = IO(Output(Bool()))
+  // r86_ram.v maps the upper four address bits to physical columns.
+  def separate: Bool = if (addr <= 4) false.B
+    else io.read_addr(addr - 5, 0) =/= io.write_addr(addr - 5, 0)
 }
 
 class LutRam(addr: Int, width: Int) extends ExtModule(Map(
@@ -35,7 +40,7 @@ class LutRam(addr: Int, width: Int) extends ExtModule(Map(
 // swept row cannot match. Users must not read, write or flush while `sweeping`.
 class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int, epochBits: Int = 8) {
   private val ram = Module(new BlockRam(indexBits, epochBits + payloadBits))
-  // A smaller replica can use the same epoch and reset/wrap sweep.
+  // Zero marks a row invalid even after epoch wrap.
   val epoch = RegInit(1.U(epochBits.W))
   val row = RegInit(0.U(indexBits.W))
   val sweeping = RegInit(true.B)
@@ -48,9 +53,11 @@ class EpochTable(clock: Clock, indexBits: Int, payloadBits: Int, epochBits: Int 
   ram.io.clk := clock
   ram.io.read_addr := readIndex
   ram.io.write_enable := sweeping || write
+  val separate = WireDefault(false.B)
+  ram.read_enable := !ram.io.write_enable || (!sweeping && separate)
   ram.io.write_addr := Mux(sweeping, row, writeIndex)
   ram.io.write_data := Mux(sweeping || !writeLive, 0.U, Cat(epoch, writePayload))
-  val live = ram.io.read_data(payloadBits + epochBits - 1, payloadBits) === epoch
+  val live = ram.read_valid && ram.io.read_data(payloadBits + epochBits - 1, payloadBits) === epoch
   val payload = ram.io.read_data(payloadBits - 1, 0)
   when(sweeping) {
     row := row + 1.U

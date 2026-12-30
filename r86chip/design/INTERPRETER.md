@@ -77,19 +77,79 @@ establish building blocks and a baseline, not a complete accelerated interpreter
 
 ## One interpreter, build-time leaf primitives
 
-All guest modes use the same fetch, decode and dispatch loop in
-`src/x86/interp.rs`. On RV32 the [PC build](../experiments/B1_JIT.md)
+All guest modes use the shared interpreter in `src/x86/interp.rs`.
+The compiler specializes its loop on the batch stop rule. Nano needs
+only the continuous loop. Console also uses the control-boundary
+loop to return to the translator after a cold transfer.
+On RV32 the [PC build](../experiments/B1_JIT.md)
 selects `r86chip-flags`. It uses chip arithmetic for interpreted
-instructions. Fetches and data accesses stay in software, leaving the
-hardware tables with the translator. Export bank 1 before interpreting.
+instructions. XCOND.R evaluates Jcc, CMOVcc and SETcc directly from
+the interpreter's EFLAGS and the opcode. It does not rely on status
+left by an earlier native operation. The chip PC build also publishes the current software
+fetch cursor to the [bounded pointer instructions](../sim/rv32.rs) at
+outer batch entry and on refill. The CPU owns the cursor across JIT
+handoffs within that batch. The cursor includes earlier offsets on the
+same approved page down to CS offset zero. Cursor invalidation revokes
+all widths together. XWADDR returns an address for a normal load.
+An immutable firmware page can supply a cursor after a successful
+execute translation. The ROM token stays out of the RAM fetch cache
+and translator. A mapping change also revokes a cursor when the fetch
+cache is empty.
+The board builds use [XWOP and XWBYTE](../sim/rv32.rs) to read fresh bytes
+directly. XWOP applies bounded size prefixes to the current CS default.
+The decoder uses the sign bit for LOCK, tested in the affected handlers.
+The continuous loop packs the last F2/F3 prefix into two spare bits.
+The control-boundary loop keeps it separate for the per-opcode exit test.
+On a software fetch-cache hit, XWSAVE records the checked RAM span.
+On a window miss XWRECALL can reinstall a matching span. Retry XWOP
+for an opcode or read the operand byte through the returned pointer.
+The hardware retains no opcodes, operands or decoded instructions.
+Clearing the cursor revokes all saved spans. Batch entry republishes
+the software cursor.
+The ordinary decoder continues at any remaining prefix. Keep EIP after
+the last opcode live across dispatch for the first operand. The 0F path
+recovers 66h presence from the effective operand size and the CS default.
+The [XWEA adapter](../interp/mod.rs) reads the current GPR array and
+instruction bytes, then returns the offset, default segment and consumed
+length. Rust applies the segment override. A miss leaves the same
+operation to the shared software path with its original fault order.
+The JIT keeps its translation tables. Export bank 1 before interpreting.
 Services that resume a resident invocation must preserve its status.
+
+The chip interpreter counts attempted instructions with the batch
+countdown. Publish elapsed TSC ticks before a timestamp observer and
+at every exit, including faults, interrupt boundaries and JIT handoffs.
+The bus sees the timestamp before each instruction.
+
+Both board builds bind one hart to one machine. The default interpreter
+uses [XPROBE](../sim/rv32.rs) for scalar and
+stack addresses. [The adapter](../interp/probe.rs) installs the ordinary
+RAM aperture and segment descriptors at start and after a cold reset.
+Only aligned whole-page grants for the current access privilege enter
+the hardware table. A software refill replaces the matching hardware
+slot, including on a rejected grant. A privilege change or revocation
+can discard extra hardware entries. A current-privilege scalar hit in
+the software cache republishes its aligned RAM grant, including write
+permission only when the write tag also matches. JIT refill queries
+leave the row alone until the service determines the final grant.
+Single string elements use the same helpers as scalar reads and writes.
+Segment loads publish the new rights, base and limit together.
+Unsupported descriptors miss.
+Firmware accepts only pointers below bit 31. This excludes the miss
+sentinel and covers the full native RAM aperture on both boards.
+Use the result immediately through the existing backing-token accessors
+and write notifications. POP, near RET, LEAVE and current-stack frame
+reads share the stack probe. RET validates the target before changing
+the stack pointer. On a miss, continue the same decoded operation
+through the ordinary segment and MMU checks.
 
 For standalone interpreter measurements, `r86chip-native` adds the
 memory primitives described below. A hardware miss continues the current
 access through the software cache, walker or MMIO handler. Each instruction
 is decoded once. [interpreter_checks.py](../experiments/interpreter_checks.py)
 compares either build with software. Pass `--arithmetic-only` for a
-`r86chip-flags` template.
+`r86chip-flags` template. This build uses XWEA with the bounded fetch
+window. The `machine,r86chip` reference uses the software ModR/M decoder.
 
 Bus instruction-origin attribution is a build-time diagnostic, selected by
 `bus-instruction-context`. The ordinary `host` build enables it; chip firmware
@@ -98,14 +158,16 @@ target-page counters and bounded warning records, but need not calculate/store
 an otherwise unused diagnostic CS.base+EIP on every interpreted instruction.
 This is the same interpreter and bus implementation, with no runtime mode test.
 
-`Cpu` remains the EFLAGS owner. Supported arithmetic/logic/shift status setters
-use [a single XALU.C/XFGET block](../interp/mod.rs), loading CF for ADC/SBB
-and CF-preserving INC/DEC. XFGET merges status into the caller's control flags.
-The hardware flag registers are temporary calculation state, not an ABI across
-Rust calls. Setters still execute at the existing semantic commit point, after
-faultable writes where required. Ordinary targets retain lazy software flags.
+`Cpu` owns EFLAGS. The [arithmetic adapter](../interp/mod.rs) passes
+the original operands to XALU.C and loads CF for ADC/SBB and INC/DEC.
+For SHL, SHR and SAR a nonzero masked count selects XSH. A zero count
+still reads the operand and leaves the destination and flags intact.
+XFGET merges status into the caller's control flags in the same asm
+block. Publish the flags only after a successful destination write.
+Ordinary targets retain lazy software flags.
 
-The hardware data TLB mirrors qualified software-cache proofs. It is leased to
+In the optional `r86chip-native` build the hardware data TLB mirrors
+qualified software-cache proofs. It is leased to
 one Cpu for a batch, with one entry flush and no GPR/flag transfer. Within a
 batch, privilege changes, architectural translation invalidation, software row
 replacement and writable-alias revocation expire the relevant hardware proofs.
@@ -154,18 +216,13 @@ explicit updated-ESP calculation retain their software implementation. The
 software and native builds. The startup measurements in [JIT_COST.md](../experiments/JIT_COST.md)
 cover a bounded prefix. The complete interpreter goal remains open.
 
-The new chip firmware has a completion count distinct from `Machine::step_count()`
-or `BatchResult::ran`. The existing shared loop charges attempts, including
-faults and resumable REP chunks; those diagnostics are not automatically the
-denominator above. Count a fully completed REP once, report its element/chunk
-counts separately, and charge all native work until completion. An unchanged
-EIP cannot by itself identify a retry: a self-branch may be a valid completed
-instruction. Use explicit completion observations and keep guest deterministic
-time/event accounting intact. The optional `chipinterp::Counts` now explicitly
-excludes fault attempts, halted polling and partial REP chunks. It accounts for
-completed instructions at batch return, subtracting those incomplete events
-from the batch's attempts; this does not change guest time. REP element
-counts, full mode/CPL splits and precise corpus endpoints remain unfinished.
+The chip records attempts in bulk at each batch return. At observation,
+[`Counts::completed`](../interp/mod.rs) subtracts fault attempts, halted
+polls and partial REP chunks from cumulative attempts with wrapping arithmetic.
+All the work of a REP counts, but only the last chunk completes a guest
+instruction. A completed self-branch also counts. Guest TSC and event
+deadlines still follow attempts. REP element counts, full mode/CPL splits
+and precise corpus endpoints remain unfinished.
 
 The opcode handlers now live directly in the batch loop. A helper error leaves
 at the current instruction; successful execution does not construct a separate
@@ -205,8 +262,8 @@ all helper work. A fast arithmetic body alone cannot establish the cost of
 fresh decode, operand access, dispatch or exception handling.
 
 [Guest memory](GUEST_MEMORY.md) describes data, fetch and permission
-lifetimes. The [cached pipeline](RTL.md) has a small distributed data
-replica backed by block RAM. Keep invalidation, RMW qualification, precise
+lifetimes. The [cached pipeline](RTL.md) uses a single synchronous
+data table in block RAM. Keep invalidation, RMW qualification, precise
 faults and write tracking in every comparison. Check whole-machine costs
 against [the acceptance corpus](../experiments/workloads/interpreter-corpus.json).
 
@@ -225,8 +282,8 @@ It need not generate an internal uop stream or store decoded instructions.
 The frontend assessment must answer three concrete questions before choosing
 additional encodings:
 
-1. Can qualified fetching and field extraction avoid repeated byte loads/shifts
-   within the area budget? Only bytes actually required by an instruction may
+1. Can qualified fetching and field extraction avoid repeated byte loads and
+   shifts at the routed clock? Only bytes actually required by an instruction may
    cause guest fetch faults; speculative lookahead across a page cannot invent
    a fault. Prefix limits, operand-size overrides and instruction length remain
    architectural obligations, including when the probe requests software service.

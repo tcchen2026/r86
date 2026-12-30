@@ -16,7 +16,7 @@ pub struct Frame {
     pub exit: u32, // 0: dispatch, 1: semantic boundary, 2: budget, 3: IRQ, 4: STI shadow, 5: unsupported instruction, 6: REP continuation, 7: data-segment load
     pub tlb: u32,
     pub tlb_state: u32,
-    pub permissions: u32,
+    pub permissions: u32, // Four segment masks, SS.B at bit 6 and CR0.PG at bit 31.
     pub bases: [u32; 2],
     pub limits: [u32; 2],
     pub selectors: [u32; 6],
@@ -98,7 +98,11 @@ impl Frame {
         let (bases, limits, based_read, based_write) = cpu.jit_based_segments();
         self.tlb = tlb as u32;
         self.tlb_state = tlb_state as u32;
-        self.permissions = read | (write << 8) | (based_read << 16) | (based_write << 24);
+        self.permissions = read
+            | (write << 8)
+            | (based_read << 16)
+            | (based_write << 24)
+            | (cpu.cr0 & crate::x86::cpu::CR0_PG);
         self.bases = bases;
         self.limits = limits;
         self.selectors = core::array::from_fn(|i| {

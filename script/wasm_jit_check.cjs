@@ -41,6 +41,10 @@ for (const [index, regs, [flags, lhs, value, kind], budget, permissions, [state,
     const start = p.regions[0].entry, f = start >> a.entry_bits;
     compiled[index][0][f ? `run${f}` : "run"](start & ((1 << a.entry_bits) - 1),
         ...regs, flags, budget, lhs, value, kind);
+    if (load(frame + a.exit) === 6 && (load(frame + a.repeat_control) & 255) === 0 &&
+        load(frame + a.refill_intent) !== 0) {
+        throw new Error("REP MOVS requested a one-sided refill");
+    }
     const result = regs.map((_, i) => load(frame + a.regs + i * 4));
     for (const key of ["eip", "eflags", "remaining", "exit", "repeat_control", "repeat_completed", "repeat_next", "flag_lhs", "flag_result", "flag_kind"]) result.push(load(frame + a[key]));
     for (let at = 0; at < before.length; at++) if (before[at] !== bytes[ram + at]) result.push(at, bytes[ram + at]);

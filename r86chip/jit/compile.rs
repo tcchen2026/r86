@@ -249,16 +249,8 @@ impl Asm {
     }
     fn value(&mut self, value: Value, dst: u32) {
         let (src, high) = self.raw(value, dst);
-        self.copy(dst, src);
         if let Value::Register(r) = value {
-            if high {
-                self.i(0x13, dst, dst, 5, 8);
-            }
-            if r.bits != 32 {
-                let shift = 32 - u32::from(r.bits);
-                self.i(0x13, dst, dst, 1, shift);
-                self.i(0x13, dst, dst, 5, shift);
-            }
+            self.extend(dst, src, r.bits, false, high);
         }
     }
     fn address(&mut self, address: Address, out: u32) -> (u32, u32) {
@@ -271,7 +263,7 @@ impl Asm {
         if address.bits == 16 {
             // Wrap the complete offset before any segment checks or base add.
             self.add_imm(out, base, disp);
-            self.extend(out, 16, false);
+            self.extend(out, out, 16, false, false);
             return (out, 0);
         }
         if small(disp) {
@@ -372,7 +364,7 @@ impl Asm {
                 0,
             );
             if signed && bits != 32 {
-                self.extend(dst, bits, true);
+                self.extend(dst, dst, bits, true, false);
             }
         }
     }
@@ -401,10 +393,23 @@ impl Asm {
             self.r(0x5b, width + 4, address.segment as u32, 0, base, src);
         }
     }
-    fn extend(&mut self, reg: u32, bits: u8, signed: bool) {
-        let shift = 32 - u32::from(bits);
-        self.i(0x13, reg, reg, 1, shift);
-        self.i(0x13, reg, reg, 5, shift | if signed { 0x400 } else { 0 });
+    // Read the old source once, including when an x86 byte aliases
+    // its destination. No form changes guest status.
+    fn extend(&mut self, dst: u32, src: u32, bits: u8, signed: bool, high: bool) {
+        match (bits, signed, high) {
+            (32, _, false) => self.copy(dst, src),
+            (16, false, false) => self.r(0x33, 4, 4, dst, src, 0), // ZEXT.H
+            (16, true, false) => self.i(0x13, dst, src, 1, 0x605), // SEXT.H
+            (8, false, false) => self.i(0x13, dst, src, 7, 255),
+            (8, false, true) => self.r(0x0b, 2, 0x50, dst, 0, src), // XMERGE
+            (8, true, _) => {
+                if high {
+                    self.i(0x13, dst, src, 5, 8);
+                }
+                self.i(0x13, dst, if high { dst } else { src }, 1, 0x604); // SEXT.B
+            }
+            _ => unreachable!(),
+        }
     }
     fn arithmetic(
         &mut self,
@@ -601,7 +606,7 @@ impl Asm {
                 }
                 self.indexed(A, base, R, width as u8);
                 if address.bits == 16 {
-                    self.extend(A, 16, false);
+                    self.extend(A, A, 16, false, false);
                 }
                 let control = address.segment as u32 | (u32::from(kind != 0) << 3);
                 self.r(0x5b, width, control, L, A, 0);
@@ -613,12 +618,15 @@ impl Asm {
             }
             _ => unreachable!(),
         };
+        // BEXT captures the old bit for CF. Update only scratch until
+        // a fallible store has completed. Register indices wrap at 32.
+        let update = [0, 0x14, 0x24, 0x34][kind as usize];
         match index {
             Value::Immediate(n) => {
                 let bit = n & u32::from(bits - 1);
-                self.i(0x13, R, value, 5, bit);
+                self.i(0x13, R, value, 5, 0x480 | bit);
                 if kind != 0 {
-                    self.literal(V, 1 << bit);
+                    self.i(0x13, V, value, 1, (update << 5) | bit);
                 }
             }
             Value::Register(reg) => {
@@ -628,19 +636,14 @@ impl Asm {
                     self.i(0x13, T, guest(reg), 7, 15);
                     T
                 };
-                self.r(0x33, 5, 0, R, value, by);
+                self.r(0x33, 5, 0x24, R, value, by);
                 if kind != 0 {
-                    self.literal(V, 1);
-                    self.r(0x33, 1, 0, V, V, by);
+                    self.r(0x33, 1, update, V, value, by);
                 }
             }
             _ => unreachable!(),
         }
         if kind != 0 {
-            if kind == 2 {
-                self.i(0x13, V, V, 4, !0);
-            }
-            self.r(0x33, [0, 6, 7, 4][kind as usize], 0, V, value, V);
             match (src, index) {
                 (Value::Register(reg), _) => self.write(reg, V, false),
                 (Value::Memory { address, .. }, Value::Register(_)) => {
@@ -652,7 +655,6 @@ impl Asm {
         }
         self.read_flags(T);
         self.i(0x13, T, T, 7, !1);
-        self.i(0x13, R, R, 7, 1);
         self.r(0x33, 6, 0, T, T, R);
         self.flags(T);
     }
@@ -735,10 +737,7 @@ impl Asm {
         );
         self.add(stop, ECX, stop);
         if scan {
-            self.copy(L, EAX);
-            if bits < 32 {
-                self.extend(L, bits, false);
-            }
+            self.extend(L, EAX, bits, false, false);
         } else {
             self.copy(src, ESI);
         }
@@ -1063,17 +1062,15 @@ fn compare_link(word: u32, bytes: i64, count: u32) -> Option<u32> {
 }
 
 /// Patch a qualified edge. A rejected patch leaves the XJT exit intact.
-pub fn patch_link(code: &mut [u32], at: usize, to_tick: i64, count: u32) -> bool {
+pub fn patch_link(code: &mut [u32], mut at: usize, to_tick: i64, count: u32) -> bool {
     let old = code[at];
     let patch = if old & 3 == 0 {
         compare_link(old, to_tick + 4, count).or_else(|| {
-            // The uncharged branch to the local exit has a short positive
-            // displacement. Redirect it one word earlier. Restoring the
-            // original branch makes this GLINK unreachable.
-            let offset = (old & 0x7c) - 4;
-            let link = link(to_tick - i64::from(offset), count, 16)?;
-            code[at + offset as usize / 4] = link;
-            Some(old - 4)
+            // The uncharged GCMP reaches the first word of its slow exit.
+            // Replace that word with GLINK. Both blocks retire together.
+            let offset = old & 0x7c;
+            at += offset as usize / 4;
+            link(to_tick - i64::from(offset), count, 16)
         })
     } else {
         let cc = if old & 0x707f == 0x307b || old & 3 == 2 {
@@ -1489,25 +1486,7 @@ fn lower(
             } => {
                 let (input, high) = a.raw(src, V);
                 let out = if dst.bits == 32 { guest(dst) } else { V };
-                if !signed && !high && source_bits == 8 {
-                    // ANDI also forwards from the address stage.
-                    a.i(0x13, out, input, 7, 255);
-                } else if !signed {
-                    // XMERGE with a zero container extracts a word or
-                    // either byte without changing arithmetic status.
-                    a.r(
-                        0x0b,
-                        Asm::lane(source_bits, false),
-                        0x40 | (u32::from(high) << 4),
-                        out,
-                        0,
-                        input,
-                    );
-                } else {
-                    let shift = 32 - u32::from(source_bits);
-                    a.i(0x13, out, input, 1, shift - u32::from(high) * 8);
-                    a.i(0x13, out, out, 5, shift | 0x400);
-                }
+                a.extend(out, input, source_bits, signed, high);
                 a.write(dst, out, false);
             }
             Op::Lea { dst, address } => {
@@ -1670,12 +1649,7 @@ fn lower(
                         a.words.push(0);
                         a.exit(instruction.next_eip, MISS);
                         if let Some(word) = cmp {
-                            // The slow taken exit starts just past one unused
-                            // word. A distant link can put GLINK there without
-                            // moving either exit or extending the undo record.
-                            if target != eip {
-                                a.words.push(0);
-                            }
+                            // Keep the entire slow exit displacement in bits 6:2.
                             let bytes = (a.words.len() - at) as i64 * 4;
                             assert!(bytes < 128);
                             a.words[at] = compare_link(word, bytes, 0).unwrap();
@@ -1685,8 +1659,7 @@ fn lower(
                     }
                     a.exit(target, MISS);
                     if cc != 16 && target != eip {
-                        // Patch the condition itself. Its original displacement
-                        // still reaches the slow taken stub after revalidation.
+                        // The miss footer identifies the conditional branch.
                         a.links.last_mut().unwrap().start = at as u32 * 4;
                         let footer = a.words.len() - 1;
                         a.words[footer] = a.source_page | (footer - at) as u32 * 4;
@@ -1732,7 +1705,7 @@ fn lower(
             a.literal(L, displacement);
             a.r(0x5b, width, 0x31, R, L, 0); // XLD.U through CS, fetch intent
             if width == 0 {
-                a.extend(R, 8, true);
+                a.extend(R, R, 8, true, false);
             }
             a.add_imm(PC, L, 1 << width);
             let skip = a.words.len();

@@ -1,0 +1,10 @@
+create_clock -name clk_in -period 37.037 [get_ports {clk_in}]
+set_false_path -to [get_pins {lock_meta/D}]
+create_generated_clock -name core_clk -source [get_ports {clk_in}] -divide_by 27 -multiply_by 60 [get_pins {clock_gen/CLKOUT}]
+set_clock_uncertainty 1.700 -setup -from [get_clocks {core_clk}]
+set_false_path -to [get_pins {video_meta/D}]
+create_generated_clock -name serial_clk -source [get_ports {clk_in}] -multiply_by 12 [get_pins {video_pll/CLKOUT}]
+create_generated_clock -name pixel_clk -source [get_pins {video_pll/CLKOUT}] -divide_by 5 [get_pins {divider/CLKOUT}]
+set_clock_uncertainty 0.950 -setup -from [get_clocks {pixel_clk}]
+set_clock_groups -asynchronous -group [get_clocks {core_clk}] -group [get_clocks {pixel_clk serial_clk}]
+report_timing -setup -max_paths 80

@@ -19,20 +19,25 @@ pub struct Record {
     /// needs the interpreter.
     pub address: u32,
     pub instructions: u32,
-    /// Guest bytes a native block depends on, kept in the code arena.
+    /// The MCU backend revalidates source bytes. The chip retires
+    /// the whole page version, including unchanged callers.
+    #[cfg(rv32_jit)]
     pub source: *const u8,
+    #[cfg(rv32_jit)]
     pub source_len: u32,
 }
 
 impl Record {
-    const EMPTY: Self = Self {
+    pub const EMPTY: Self = Self {
         facts: 0,
         backing: 0,
         version: 0,
         version_ptr: core::ptr::null(),
         address: 0,
         instructions: 0,
+        #[cfg(rv32_jit)]
         source: core::ptr::null(),
+        #[cfg(rv32_jit)]
         source_len: 0,
     };
 
@@ -68,7 +73,7 @@ impl Store {
     }
 
     /// Slot of the record with this key.
-    #[cfg_attr(rv32_jit, inline(always))]
+    #[inline(always)]
     pub fn find(&self, eip: u32, facts: u32, backing: u64) -> Option<usize> {
         let set = self.set(eip, backing);
         self.eips[set].iter().enumerate().find_map(|(way, &tag)| {
@@ -82,6 +87,7 @@ impl Store {
     }
 
     /// Record a new version of an unchanged block.
+    #[cfg(any(rv32_jit, test))]
     pub fn revalidate(&mut self, slot: usize, version: u64, version_ptr: *const u64) {
         self.records[slot].version = version;
         self.records[slot].version_ptr = version_ptr;

@@ -836,7 +836,7 @@ fault_handler:
 """
 
 # A short loop crosses budgets. Rewrite only the taken target of a hot
-# comparison and reuse its caller with both outgoing links.
+# comparison and run the unchanged caller again.
 CASES["compare-link"] = """
     mov esi, 1
 .round:
@@ -1383,6 +1383,194 @@ target:
     ret
 """
 
+# The shared interpreter walks both pages before rejecting an overlapping
+# copy. A cached writable destination must not hide that A-bit update.
+CASES["rep-overlap-walk"] = PAGING + """
+    mov dword [0x5800], 0xa063
+    mov edx, 96
+.warm:
+    call target
+    dec edx
+    jnz .warm
+    mov dword [0x600010], 0xcafebabe
+    and byte [0x5800], 0xdf
+    call target
+    test byte [0x5800], 0x20
+    jz fail
+    cmp dword [0x600000], 0xcafebabe
+    jne fail
+    jmp success
+target:
+    mov esi, 0x600010
+    mov edi, 0x600000
+    mov ecx, 16
+    rep movsd
+    ret
+"""
+
+# The caller and callee use the same fetch slot. A published jump or
+# return cannot bypass the walk after the caller ages the target PTE.
+CASES["execute-collision"] = PAGING + """
+    mov dword [0x41180], 0xc3909043
+    mov ecx, 256
+    xor ebx, ebx
+.again:
+    and byte [0x4104], 0xdf
+    call 0x41180
+    test byte [0x4104], 0x20
+    jz fail
+    dec ecx
+    jnz .again
+    cmp ebx, 256
+    jne fail
+    jmp success
+"""
+
+# Refill the tail of a split jump after a conflicting fetch. A jump
+# table flush still leaves the native caller running. Its self-INVLPG
+# must requalify the very next instruction before a local link can run.
+CASES["split-self-invlpg"] = PAGING + """
+    mov dword [0x49000], 0xc3909090
+    mov byte [0x8ffe], 0xe9
+    mov dword [0x8fff], 0x8200-0x9003
+    mov esi, old_page
+    mov edi, 0x8200
+    mov ecx, old_end-old_page
+    rep movsb
+    mov esi, new_page
+    mov edi, 0xa200
+    mov ecx, new_end-new_page
+    rep movsb
+    mov edx, 0x8063
+    mov ecx, 192
+.prime:
+    call 0x8200
+    dec ecx
+    jnz .prime
+    mov ecx, 192
+.hot:
+    call 0x8ffe
+    dec ecx
+    jnz .hot
+    mov ecx, 288
+    xor ebx, ebx
+.again:
+    ; Remap on the final visit without changing the call site.
+    mov edx, ecx
+    sub edx, 2
+    shr edx, 31
+    shl edx, 13
+    or edx, 0x8063
+    call 0x49000
+    call 0x8ffe
+    dec ecx
+    jnz .again
+    cmp ebx, 286
+    jne fail
+    jmp success
+old_page:
+    mov [0x4020], edx
+    invlpg [0x8000]
+    inc ebx
+    ret
+old_end:
+new_page:
+    mov [0x4020], edx
+    invlpg [0x8000]
+    dec ebx
+    ret
+new_end:
+"""
+
+# Watch code in one part of a page and store to another. Force a cold
+# data row on each iteration. Its read grant must also survive a CR3
+# reload when the page is global. No fetch can set A during the test.
+CASES["watched-write-read"] = PAGING + """
+    mov dword [0x3008], 0x6003
+    mov dword [0x6024], 0xa063
+    mov dword [0x9000], 0xc3909043
+    mov ecx, 192
+    xor ebx, ebx
+.warm:
+    call 0x9000
+    dec ecx
+    jnz .warm
+    cmp ebx, 192
+    jne fail
+    mov eax, cr4
+    or eax, 0x80
+    mov cr4, eax
+    mov edx, 512
+.next:
+    mov ecx, [0x809000]
+    mov dword [0x4024], 0x9163
+    mov [0x9e00], edx
+    and byte [0x4024], 0xdf
+    cmp [0x9e00], edx
+    jne fail
+    test byte [0x4024], 0x20
+    jnz fail
+    dec edx
+    jnz .next
+    mov eax, cr3
+    mov cr3, eax
+    cmp dword [0x9e00], 1
+    jne fail
+    test byte [0x4024], 0x20
+    jnz fail
+    jmp success
+"""
+
+# A write to a watched page cannot get a writable token. It must still
+# displace the unrelated read translation in the same software TLB slot.
+CASES["watched-write-collision"] = PAGING + """
+    mov dword [0x3008], 0x6003
+    mov dword [0x6004], 0xa023
+    mov edx, 96
+.warm:
+    call target
+    dec edx
+    jnz .warm
+    mov ebx, [0x801000]
+    and byte [0x6004], 0xdf
+    mov eax, 0xcafebabe
+    mov edi, 0x1e00
+    mov ecx, 8
+    rep stosd
+    cmp ebx, [0x801000]
+    jne fail
+    test byte [0x6004], 0x20
+    jz fail
+    mov ecx, 96
+.scalar:
+    and byte [0x6004], 0xdf
+    mov [0x1e00], al
+    cmp ebx, [0x801000]
+    jne fail
+    test byte [0x6004], 0x20
+    jz fail
+    and byte [0x6004], 0xdf
+    mov [0x1e04], ax
+    cmp ebx, [0x801000]
+    jne fail
+    test byte [0x6004], 0x20
+    jz fail
+    and byte [0x6004], 0xdf
+    mov [0x1e08], eax
+    cmp ebx, [0x801000]
+    jne fail
+    test byte [0x6004], 0x20
+    jz fail
+    dec ecx
+    jnz .scalar
+    cmp dword [0x1e1c], eax
+    jne fail
+    jmp success
+target:
+    inc ebx
+    ret
+"""
+
 # A complete copy or fill updates indices once. Physical overlap and
 # backwards copies retain the interpreter's element ordering.
 CASES["rep-ranges"] = PAGING + """
@@ -1636,6 +1824,7 @@ CASES["return-stub"] = """
 
 # A data counter shares a page with code. Cross a 64-byte line with the
 # subsequent edit and execute both an unchanged caller and its changed target.
+# Repeat after each edit to exercise native re-entry and its deferred flush.
 CASES["mixed-code-data"] = """
     mov ecx, 128
 .loop:
@@ -1646,9 +1835,13 @@ CASES["mixed-code-data"] = """
     dec ecx
     jnz .loop
     mov dword [target-1], 0x0007b890
+    mov ecx, 96
+.again:
     call caller
     cmp eax, 7
     jne fail
+    dec ecx
+    jnz .again
     cmp dword [0x1f80], 128
     jne fail
     jmp success
@@ -1683,9 +1876,13 @@ CASES["write-line"] = PAGING + """
     cmp dword [0x401e20], 96
     jne fail
     mov byte [0x401e01], 7
+    mov ecx, 96
+.again:
     call edi
     cmp eax, 7
     jne fail
+    dec ecx
+    jnz .again
     jmp success
 """
 
@@ -1710,9 +1907,13 @@ CASES["watched-store"] = PAGING + """
     cmp dword [0x401e00], 1
     jne fail
     mov byte [target + 0x400000 + 1], 7
+    mov ecx, 96
+.again:
     call target
     cmp eax, 7
     jne fail
+    dec ecx
+    jnz .again
     jmp success
 target:
     mov eax, 1

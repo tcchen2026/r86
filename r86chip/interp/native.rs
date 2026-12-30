@@ -83,8 +83,7 @@ impl CacheScope {
             state.owner = &cpu.translation_cache;
             // XEA32 reads this native software array on demand. There is no
             // second GPR bank; Cpu moves/clones get a fresh pointer at entry.
-            asm!(".insn r 0x7b, 2, 0, x0, {registers}, x0",
-                registers = in(reg) cpu.regs.as_ptr(), options(nostack));
+            super::publish_regs(cpu);
             // Data reads use the existing flat-data proofs. CS fetch has its
             // own execute proof, including the actual base and byte limit:
             // executable code need not be readable as a data operand. CS load
@@ -156,32 +155,6 @@ pub(crate) fn fetch<const WIDTH: u32>(offset: u32) -> Option<u32> {
             out("t6") status, options(nostack, readonly));
     }
     (status == 0).then_some(value)
-}
-
-/// Compute a 32-bit memory operand's offset from current code/GPR bytes.
-/// Call only inside the same Cpu's CacheScope, after rejecting ModR/M.mod=3.
-/// Info is scratch local to this asm: no Rust call may separate XEA32/XEAINFO.
-/// A negative info value preserves EIP and continues the original decoder.
-/// Successful info supplies consumed bytes and DS/SS; software applies any
-/// segment override and still qualifies the eventual guest operand access.
-#[inline(always)]
-pub(crate) fn ea32(modrm: u8, eip: u32) -> Option<(u32, u32)> {
-    let offset: u32;
-    let info: u32;
-    unsafe {
-        asm!(
-            ".insn r 0x7b, 0, 0, {offset}, {modrm}, {eip}",
-            ".insn r 0x7b, 1, 0, {info}, x0, x0",
-            offset = lateout(reg) offset, info = lateout(reg) info,
-            modrm = in(reg) u32::from(modrm), eip = in(reg) eip,
-            options(nostack, readonly),
-        );
-    }
-    if (info as i32) < 0 {
-        None
-    } else {
-        Some((offset, info))
-    }
 }
 
 /// An already successful software fetch supplies X, never inferred from R/W.

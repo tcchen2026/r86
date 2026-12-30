@@ -5,7 +5,7 @@
 //!
 //! # Reading the executable specification
 //!
-//! The current ISA is RV32IM + Zifencei + Zba + private x86 arithmetic/status (0x0b),
+//! The current ISA is RV32IM + Zifencei + Zba/Zbb/Zbs + private x86 arithmetic/status (0x0b),
 //! guest translation/context (0x2b), guest memory (0x5b), and address-calculation
 //! and bank-control (0x7b) instructions, plus the translator words described
 //! under "Translator words" below. All instructions occupy one little-endian
@@ -31,6 +31,11 @@
 //! .uw forms are absent. These are register address calculations, not accesses:
 //! an x86 segment/TLB check still belongs to a subsequent guest memory word.
 //!
+//! RV32 Zbb and Zbs use the same register and status rules. Their OP and
+//! OP-IMM arms in `step` list legal funct7/funct3 and imm12 combinations.
+//! The unary operations read OLD rs1. Register counts and bit indices use
+//! OLD rs2[4:0], immediate forms use bits 24:20. No other state changes.
+//!
 //! Native LH, LHU, LW, SH and SW accept any byte address in ordinary RAM.
 //! The effective address wraps to u32, the byte span does not. A transfer
 //! may span two words, cache lines or 4 KiB pages. Validate the whole span
@@ -39,6 +44,13 @@
 //! next instruction. There is no inter-hart atomicity guarantee. Unaligned
 //! accesses touching the device half of the address space trap before any
 //! device transfer. This does not change instruction or guest-memory checks.
+//!
+//! XBLW and XBSW use the native LW and SW opcodes with funct3=6 in bank 0
+//! of a two-bank core. The base is an active rs1. XBLW writes parked rd
+//! and XBSW reads parked rs2. These use ordinary native displacements,
+//! alignment, device and fault rules, including accesses for parked x0.
+//! No bank switch, flag or guest-translation change occurs. Reject the
+//! encoding before an access in bank 1 or on a single-bank core.
 //!
 //! The context operations
 //! below use custom-3 (opcode 0x7b); arithmetic/status operations follow them.
@@ -52,6 +64,12 @@
 //! | XREAD rd, bank1_reg | funct3=6, funct7=0, rs2=0, rs1=bank1_reg | Bank 0: copy a parked register into active rd |
 //! | XINFO rd, selector | funct3=6, funct7=1, rs2=0, rs1=selector | Bank 0: read leave reason (0), saved bank-1 PC (1), or ISA identity (2) |
 //! | XWRITE bank1_reg, rs1 | funct3=7, imm12=0, rd=bank1_reg | Bank 0: copy active rs1's value into a parked register |
+//!
+//! The one-bank interpreter configuration omits XENTER, XLEAVE, XREAD,
+//! XINFO, XWRITE, XPUSHRET and the entire 0x6b jump and budget group.
+//! These words trap as illegal before any address check, service or write.
+//! Bank-1-only words remain illegal. XJcc, XEA and same-bank services work
+//! normally. The two-bank configuration is the default.
 //!
 //! Both banks have a read-zero/write-discard x0. Invalid operand fields, bank
 //! usage and XINFO selectors trap. XENTER checks four-byte target alignment
@@ -87,6 +105,7 @@
 //! | XFGET rd, rs1 | funct3=5, imm12=0 | rd = (rs1 & !0x8d5) OR committed status; no flag changes |
 //! | XFCOMMIT rd, rs1 | funct3=6, imm12=0 | Copy rs1 to rd AND publish pending status atomically as one native instruction |
 //! | XCOND rd, cc | funct3=7, imm12=0, rs1=cc (0..15) | Set rd to 0/1 from committed status and the x86 condition code |
+//! | XCOND.R rd, rs1, rs2 | funct3=7, funct7=1 | Set rd to 0/1 from EFLAGS in rs1 and condition rs2[3:0]. Ignores high opcode bits and leaves both status sets intact |
 //!
 //! XALU lane: 0=32 bits, 1=low word, 2=low byte, 3=high byte (bits 15:8).
 //! funct7 bits 2:0 select ADD/OR/ADC/SBB/AND/SUB/XOR/NEG respectively.
@@ -144,7 +163,8 @@
 //!
 //! Directly decoded words manage separate DATA and FETCH tables, shared by both
 //! RF banks. Both cache 4 KiB mappings and reset invalid. Data has 1024 direct-mapped
-//! entries (linear index 21:12, tag 31:22); fetch has four (index 13:12, tag 31:14).
+//! entries (linear index 21:12, tag 31:22) with two banks and 512 (index 20:12,
+//! tag 31:21) with one bank. Fetch has four (index 13:12, tag 31:14).
 //! Fetch intent selects the fetch table; all other intents select data. There is
 //! no search of the other table on a miss. Software qualifies a mapping
 //! for the CURRENT guest access context before filling it. Data tags include
@@ -401,6 +421,7 @@
 //! |---|---|---|
 //! | XEAREGS rs1 | funct3=2, rd=rs2=funct7=0 | Set native address of eight little-endian u32 GPRs in EAX..EDI order; reset EAINFO to -1 |
 //! | XEA32 rd, rs1, rs2 | funct3=0, funct7=0 | rs1=raw ModR/M byte, rs2=CS offset immediately after it; on success rd=offset, EAINFO=(consumed_bytes<<1)|default_SS |
+//! | XWEA16 / XWEA32 | funct3=0, funct7=2 / 3 | Same inputs and outputs, bank 0 only. Read code through the interpreter cursor |
 //! | XEAINFO rd | funct3=1, rs1=rs2=funct7=0 | Read EAINFO; -1 means software continuation, otherwise length=0..5 and SS=0/1 |
 //!
 //! XEAREGS accepts aligned native bases <= 0xffffffe0; it performs no read.
@@ -411,8 +432,8 @@
 //! Firmware must republish this pointer when its Cpu moves; a batch lease does
 //! so at entry. No memory ownership or native privilege is inferred from it.
 //!
-//! XEA32 rejects reserved fields, rs1>255 and ModR/M.mod=3 as illegal BEFORE
-//! checking context or accessing data. Legal operations require a configured
+//! All three reject reserved fields, rs1>255 and ModR/M.mod=3 as illegal BEFORE
+//! checking context or accessing data. XEA32 requires a configured
 //! array and published PE=1, VM=0; otherwise EAINFO=-1, rd unchanged. A needed
 //! SIB and signed disp8 or wrapping disp32 are read from original GUEST code
 //! bytes using CS/X proofs, never native addresses. All consumed code bytes
@@ -420,6 +441,16 @@
 //! is accelerated. The same software fetch/walker handles every rejection.
 //! Zero consumed bytes require no CS/X proof. Guest data permissions are never
 //! used for code. No guest operand memory is accessed here.
+//!
+//! XWEA16/32 require the same configured array but work in any x86 mode.
+//! Each needed code byte must be in the current XWBASE/XWLEN span and
+//! the native page containing rs2+bias. Reject native zero and devices.
+//! Zero consumed bytes need no cursor. XWEA32 uses the same SIB rules
+//! as XEA32. XWEA16 maps r/m 0..7 to BX+SI, BX+DI, BP+SI, BP+DI, SI,
+//! DI, BP, BX. A BP base selects SS. Mod 00 r/m 6 has no base and uses
+//! a direct disp16 and DS. Mod 01 adds signed disp8, mod 10 adds disp16.
+//! Return the low 16 bits zero-extended. Both forms share the fault,
+//! rejection and publication rules below and leave the cursor intact.
 //!
 //! Check/fetch required code bytes first (SIB, then displacement), then read
 //! native base/index GPRs. ESP is never an index; absent base in mod=0/rm=5 or
@@ -460,7 +491,8 @@
 //! | XJT.R rs1 | same, imm12=1 | Pop the return stack if it is not empty; when the popped EIP equals rs1 jump to its native address, otherwise behave as XJT |
 //! | XJTFILL rs1, rs2 | funct3 1, rd=0, funct7=0 | Replace the indexed row with guest EIP rs1, current CPL and native target rs2 (four-byte aligned) |
 //! | XJTINV rs1 | funct3 2, rd=0, imm12=0 | Empty the row rs1 indexes, whatever EIP it holds |
-//! | XJTFLUSH | funct3 3, rd=rs1=0, imm12=0 | Empty the jump table |
+//! | XJTPAGE rs1 | funct3 2, rd=0, imm12=1 | Empty all rows with EIP[16:12] equal to rs1[16:12], across all CPLs |
+//! | XJTFLUSH | funct3 3, rd=rs1=0, imm12=0 | Empty the jump table and clear its 32 page counters |
 //! | XTICK n | funct3 4, rd=rs1=0, imm12=n unsigned | Bank 1 only. If the guest budget is at least n, subtract n. Otherwise leave bank 1 as XLEAVE does, with reason 0xfff and THIS word's PC recorded; the budget is unchanged |
 //! | XTSET rs1 | funct3 5, rd=0, imm12=0 | Guest budget = rs1 |
 //! | XTGET rd | funct3 6, rs1=0, imm12=0 | rd = guest budget |
@@ -532,7 +564,10 @@
 //! when code is retired or CS, address space or backing assumptions change.
 //!
 //! The return stack holds the newest eight XPUSHRET records; a ninth drops the
-//! oldest. XJTINV, XJTFLUSH and any changed XGCTX empty it. A record promises that its native
+//! oldest. XJTINV, XJTPAGE, XJTFLUSH and any changed XGCTX empty it.
+//! Each XJTPAGE increments the selected eight-bit counter, initially zero.
+//! On overflow it performs XJTFLUSH, including the other page counters.
+//! A record promises that its native
 //! address is an entry for its EIP for as long as the record can be popped:
 //! emit the return block (or a stub that leaves with that EIP) at the recorded
 //! address and empty the stack with the jump table. A serviced XPUSHRET
@@ -678,6 +713,7 @@ pub struct Trap {
 /// The harness stops on a returned trap; the ISS does not vector, switch banks
 /// or reinterpret a failing native instruction on its behalf.
 pub struct Core {
+    one_bank: bool,
     /// Active x0..x31. Instruction writes to x0 are discarded. Harness code may
     /// initialize GPRs directly, but must preserve x[0] == 0 in legal states.
     pub x: [u32; 32],
@@ -727,7 +763,7 @@ pub struct Core {
     pending_flags: u32,
     /// Software-filled data table; ordinary RV fetches/loads/stores never use
     /// either guest table. Native bank switches preserve both tables.
-    guest_dtlb: Box<[Option<GuestMapping>; DATA_ROWS]>,
+    guest_dtlb: Box<[Option<GuestMapping>]>,
     /// Guest linear bits 31:6 for the last data fill's limited write proof.
     guest_write_line: Option<u32>,
     /// Execute-only translation capacity, not cached x86 bytes or decoded code.
@@ -746,8 +782,14 @@ pub struct Core {
     ea_regs: Option<u32>,
     /// Scratch result metadata; -1 means the latest legal XEA32 needs software.
     ea_info: u32,
+    /// Bank-0 bounded pointer arithmetic. First offset, native address bias
+    /// and count. A zero count disables all widths, including at reset.
+    window: (u32, u32, u32),
+    window_default16: bool,
+    saved_windows: [Option<(u32, u32, u32, bool)>; 16],
     /// (guest EIP, native target, CPL).
-    jump_table: Box<[Option<(u32, u32, u32)>; JUMP_ROWS]>,
+    jump_table: Box<[Option<(u32, u32, u32, u8)>; JUMP_ROWS]>,
+    jump_pages: [u8; 32],
     /// Guest instruction budget consumed by XTICK and taken links.
     tick: u32,
     /// XPUSHRET records, oldest first: (return EIP, native entry).
@@ -763,7 +805,17 @@ impl Core {
     /// and ISS/RTL comparisons must initialize every GPR they use, except x0.
     /// Entry alignment/access is checked by the first fetch, not this constructor.
     pub fn new(pc: u32) -> Self {
+        Self::with_banks(pc, false)
+    }
+
+    /// Interpreter firmware has neither a parked bank nor translated links.
+    pub fn one_bank(pc: u32) -> Self {
+        Self::with_banks(pc, true)
+    }
+
+    fn with_banks(pc: u32, one_bank: bool) -> Self {
         Self {
+            one_bank,
             x: [0; 32],
             pc,
             host_steps: 0,
@@ -786,7 +838,7 @@ impl Core {
             return_pc: 0,
             flags: 0,
             pending_flags: 0,
-            guest_dtlb: Box::new([None; DATA_ROWS]),
+            guest_dtlb: vec![None; if one_bank { 512 } else { DATA_ROWS }].into_boxed_slice(),
             guest_write_line: None,
             guest_itlb: [None; FETCH_ROWS],
             guest_region: (0, 0),
@@ -797,12 +849,17 @@ impl Core {
             guest_service_active: false,
             ea_regs: None,
             ea_info: u32::MAX,
+            window: (0, 0, 0),
+            window_default16: false,
+            saved_windows: [None; 16],
             jump_table: Box::new([None; JUMP_ROWS]),
+            jump_pages: [0; 32],
             tick: 0,
             return_stack: Vec::new(),
             fetched: [None; 256],
         }
     }
+
     fn trap(&self, cause: Cause, value: u32) -> Trap {
         Trap {
             pc: self.pc,
@@ -847,6 +904,10 @@ impl Core {
     }
     /// Qualify one guest access: the native byte address, or the service reason.
     fn guest_qualify(&mut self, g: GuestAccess) -> Result<u32, u32> {
+        self.guest_pointer(g, false)
+    }
+
+    fn guest_pointer(&mut self, g: GuestAccess, probe: bool) -> Result<u32, u32> {
         let required = if g.store {
             2
         } else if g.fetch {
@@ -870,7 +931,10 @@ impl Core {
         } else {
             last <= u64::from(seg.limit)
         };
-        let reason = if !self.guest_context.is_some_and(|(ctl, _)| ctl & 9 == 1) {
+        let reason = if !self
+            .guest_context
+            .is_some_and(|(ctl, _)| probe || ctl & 9 == 1)
+        {
             1
         } else if seg.rights & required != required || !in_bounds {
             2
@@ -1004,21 +1068,54 @@ impl Core {
     /// ModR/M validity is checked by the instruction arm before this helper.
     /// Stage every output locally: even a fault on the second GPR read leaves
     /// both architectural results unchanged. No x86 instruction is executed.
-    fn ea32(&self, m: &Memory, modrm: u32, start: u32) -> Result<Option<(u32, u32)>, Trap> {
+    fn effective_address(
+        &self,
+        m: &Memory,
+        modrm: u32,
+        start: u32,
+        form: u32,
+    ) -> Result<Option<(u32, u32)>, Trap> {
         let Some(regs) = self.ea_regs else {
             return Ok(None);
         };
-        if !self.guest_context.is_some_and(|(ctl, _)| ctl & 9 == 1) {
+        if form == 0 && !self.guest_context.is_some_and(|(ctl, _)| ctl & 9 == 1) {
             return Ok(None);
         }
+        let code = |pos: u32, bytes: u32| {
+            if form == 0 {
+                return self.ea_code(m, start, start.wrapping_add(pos), bytes);
+            }
+            let (first, bias, len) = self.window;
+            let addr = start.wrapping_add(bias);
+            if addr == 0
+                || addr >= 0x8000_0000
+                || pos + bytes > len
+                || start.wrapping_sub(first) > len - pos - bytes
+                || (addr & 4095) + pos + bytes > 4096
+            {
+                return Ok(None);
+            }
+            self.address_range(m, addr + pos, bytes, false)?;
+            Ok(Some(m.read(addr + pos, (bytes * 8) as u8)))
+        };
+        let narrow = form == 2;
         let mode = modrm >> 6;
         let rm = modrm & 7;
         let mut consumed: u32 = 0;
         let mut base = Some(rm);
         let mut index = None;
         let mut scale = 0;
-        if rm == 4 {
-            let Some(sib) = self.ea_code(m, start, start, 1)? else {
+        if narrow {
+            base = if mode == 0 && rm == 6 {
+                None
+            } else {
+                Some([3, 3, 5, 5, 6, 7, 5, 3][rm as usize])
+            };
+            if rm < 4 {
+                index = Some(6 + (rm & 1));
+            }
+        } else if rm == 4 {
+            let Some(sib) = code(0, 1)? else {
                 return Ok(None);
             };
             consumed = 1;
@@ -1029,18 +1126,18 @@ impl Core {
             }
             scale = sib >> 6;
         }
-        if mode == 0 && base == Some(5) {
+        if !narrow && mode == 0 && base == Some(5) {
             base = None;
         }
         let bytes = if mode == 1 {
             1
         } else if mode == 2 || base.is_none() {
-            4
+            if narrow { 2 } else { 4 }
         } else {
             0
         };
         let disp = if bytes != 0 {
-            let Some(value) = self.ea_code(m, start, start.wrapping_add(consumed), bytes)? else {
+            let Some(value) = code(consumed, bytes)? else {
                 return Ok(None);
             };
             consumed += bytes;
@@ -1062,6 +1159,9 @@ impl Core {
             let native = regs + reg * 4;
             self.address(m, native, 4, false)?;
             offset = offset.wrapping_add(m.read(native, 32) << scale);
+        }
+        if narrow {
+            offset &= 0xffff;
         }
         let default_ss = base == Some(4) || base == Some(5);
         Ok(Some((offset, (consumed << 1) | u32::from(default_ss))))
@@ -1238,7 +1338,7 @@ impl Core {
             }
             // LB/LH/LW/LBU/LHU. All use rs1 + signed imm12; LB/LH sign-extend,
             // LBU/LHU zero-extend, LW keeps all bits. Check even when rd=x0.
-            0x03 if matches!(f, 0..=2 | 4 | 5) => {
+            0x03 if matches!(f, 0..=2 | 4 | 5) || (f == 6 && !self.one_bank && !self.bank) => {
                 let bytes = 1 << (f & 3);
                 let addr = a.wrapping_add(imm);
                 // The optional platform device is synchronous and word-only.
@@ -1252,15 +1352,22 @@ impl Core {
                     check!(self.address(m, addr, bytes, false));
                     m.read(addr, (bytes * 8) as u8)
                 };
-                result = Some(if f < 2 { sign(v, bytes * 8) } else { v });
+                if f == 6 {
+                    if d != 0 {
+                        self.inactive[d] = v;
+                    }
+                } else {
+                    result = Some(if f < 2 { sign(v, bytes * 8) } else { v });
+                }
             }
             // SB/SH/SW: S-immediate is [31:25|11:7], sign-extended from 12 bits.
             // Write only the low 8/16/32 bits of rs2 in little-endian order,
             // after validating the entire access. Other bytes remain unchanged.
-            0x23 if f <= 2 => {
+            0x23 if f <= 2 || (f == 6 && !self.one_bank && !self.bank) => {
                 let offset = (word >> 25) << 5 | (word >> 7) & 31;
                 let addr = a.wrapping_add(sign(offset, 12));
-                let bytes = 1 << f;
+                let bytes = 1 << (f & 3);
+                let b = if f == 6 { self.inactive[b_reg] } else { b };
                 if addr & 0x8000_0003 == 0x8000_0000
                     && bytes == 4
                     && let Some(port) = &mut m.device
@@ -1286,6 +1393,23 @@ impl Core {
                     1 if k == 0 => a << (imm & 31),
                     5 if k == 0 => a >> (imm & 31),
                     5 if k == 32 => ((a as i32) >> (imm & 31)) as u32,
+                    // RV32 Zbb unary operations have fixed imm12 values.
+                    // Zero has 32 leading and trailing zero bits.
+                    1 if imm == 0x600 => a.leading_zeros(),
+                    1 if imm == 0x601 => a.trailing_zeros(),
+                    1 if imm == 0x602 => a.count_ones(),
+                    1 if imm == 0x604 => a as i8 as i32 as u32,
+                    1 if imm == 0x605 => a as i16 as i32 as u32,
+                    5 if imm == 0x287 => u32::from_le_bytes(
+                        a.to_le_bytes().map(|byte| if byte == 0 { 0 } else { 255 }),
+                    ),
+                    5 if imm == 0x698 => a.swap_bytes(),
+                    5 if k == 0x30 => a.rotate_right(imm & 31),
+                    // RV32 Zbs immediate indices occupy bits 24:20.
+                    1 if k == 0x14 => a | (1 << (imm & 31)),
+                    1 if k == 0x24 => a & !(1 << (imm & 31)),
+                    1 if k == 0x34 => a ^ (1 << (imm & 31)),
+                    5 if k == 0x24 => (a >> (imm & 31)) & 1,
                     _ => return Ok(Some(illegal)),
                 });
             }
@@ -1311,6 +1435,23 @@ impl Core {
                         // Standard RV32 Zba. Fixed shifts, then wrapping add;
                         // these do not consume/update either x86 status value.
                         (0x10, 2 | 4 | 6) => (a << (f / 2)).wrapping_add(b),
+                        // RV32 Zbb: inverted logic, extrema, ZEXT.H and
+                        // rotates. Reserved rs2 values of ZEXT.H trap.
+                        (32, 4) => !(a ^ b),
+                        (32, 6) => a | !b,
+                        (32, 7) => a & !b,
+                        (5, 4) => (a as i32).min(b as i32) as u32,
+                        (5, 5) => a.min(b),
+                        (5, 6) => (a as i32).max(b as i32) as u32,
+                        (5, 7) => a.max(b),
+                        (4, 4) if b_reg == 0 => a & 0xffff,
+                        (0x30, 1) => a.rotate_left(b),
+                        (0x30, 5) => a.rotate_right(b),
+                        // RV32 Zbs register indices wrap modulo 32.
+                        (0x14, 1) => a | (1 << (b & 31)),
+                        (0x24, 1) => a & !(1 << (b & 31)),
+                        (0x34, 1) => a ^ (1 << (b & 31)),
+                        (0x24, 5) => (a >> (b & 31)) & 1,
                         _ => return Ok(Some(illegal)),
                     }
                 });
@@ -1330,6 +1471,144 @@ impl Core {
             // visible, with no link/register write or automatic bank return.
             0x73 if word == 0x00000073 => return Ok(Some(self.trap(Cause::Ecall, 0))),
             0x73 if word == 0x00100073 => return Ok(Some(self.trap(Cause::Breakpoint, 0))),
+            // XPROBE.R/W rd,offset,segment. Bank 0 only, funct3 5/6.
+            // funct7 = (log2(bytes) << 3) | segment. Widths 1,2,4.
+            // Segment 0..5 requires rs2=x0. Encoding 6 uses the old rs2
+            // value (0..5). Reject reserved encodings before probing.
+            // Like XTLOOK, return a native pointer or -1. Check the
+            // software-published segment and data proofs together. A
+            // complete unaligned span must fit both segment and page.
+            // Firmware owns x86 mode checks in the interpreter and can
+            // publish these proofs for any installed XGCTX, including
+            // real mode and VM86. XLD/XSW still require protected mode.
+            // No memory effect, service, status or fetch-window change.
+            // Use the pointer before either proof can expire. Keep write
+            // notification and all miss/fault handling in software.
+            0x53 if !self.bank && matches!(f, 5 | 6) => {
+                let segment = if k & 7 == 6 { b } else { k & 7 };
+                if k >> 3 > 2 || segment >= 6 || (k & 7 != 6 && b_reg != 0) {
+                    return Ok(Some(illegal));
+                }
+                let access = GuestAccess {
+                    offset: a,
+                    segment: segment as usize,
+                    bytes: 1 << (k >> 3),
+                    store: f == 6,
+                    rmw: false,
+                    fetch: false,
+                    span: true,
+                };
+                result = Some(self.guest_pointer(access, true).unwrap_or(u32::MAX));
+            }
+            // XWBASE (funct3 3) installs first and bias, disabling the span.
+            // XWLEN (4) sets a byte count in rs1 up to one page and the
+            // CS default (rs2 bit 0, one for 16 bits). Count zero clears it.
+            // XWADDR (0/1/2) returns rs1+bias if the whole 1/2/4-byte operand
+            // fits, or zero otherwise. Both address differences and sums are
+            // modulo 2^32. Firmware reserves zero as an invalid pointer.
+            // The interpreter publishes a checked ordinary-RAM fetch cursor
+            // and expires it along with the software cursor. These words do
+            // not check x86 rights or change on guest context updates.
+            // Bank 1 cannot access the window and leaves it intact. Reserved
+            // fields and oversized counts fault before modifying any state.
+            //
+            // XWSAVE (funct3 4, funct7 1) sets the same length/default as
+            // XWLEN and retains a nonempty span in slot first[15:12].
+            // XWBASE disables only the current span. Either length setter
+            // with length zero also revokes ALL saved spans. The firmware
+            // must do so before any mapping or CS proof can expire.
+            // XWRECALL (funct3 0, funct7 1, rs2=x0) indexes by EIP[15:12]
+            // from OLD rs1. If that slot covers this byte and the resulting
+            // pointer is neither zero nor device space, install its span and
+            // default and return the pointer. Otherwise leave the current
+            // window untouched and return zero. No instruction bytes are
+            // retained, read or prefetched. As usual x0 discards only rd.
+            0x53 if !self.bank && f == 0 && k == 1 && b_reg == 0 => {
+                let mut pointer = 0;
+                if let Some((first, bias, len, default16)) =
+                    self.saved_windows[(a >> 12) as usize & 15]
+                {
+                    let addr = a.wrapping_add(bias);
+                    if a.wrapping_sub(first) < len && (1..0x8000_0000).contains(&addr) {
+                        self.window = (first, bias, len);
+                        self.window_default16 = default16;
+                        pointer = addr;
+                    }
+                }
+                result = Some(pointer);
+            }
+            0x53 if !self.bank && f == 4 && k <= 1 && d == 0 && a <= 4096 => {
+                self.window.2 = a;
+                self.window_default16 = b & 1 != 0;
+                if a == 0 {
+                    self.saved_windows.fill(None);
+                } else if k == 1 {
+                    let (first, bias, len) = self.window;
+                    self.saved_windows[(first >> 12) as usize & 15] =
+                        Some((first, bias, len, self.window_default16));
+                }
+            }
+            // XWBYTE and XWOP (funct3=7, funct7=0/1, rs2=x0) take an EIP
+            // in rs1. Outside the span, at native zero or in device space,
+            // return -1 without accessing memory. XWBYTE reads one byte
+            // and zero-extends it. XWOP reads up to three current bytes
+            // starting at rs1+bias, stopping at the cursor or 32-byte
+            // line boundary. Missing RAM in the requested span traps with
+            // LoadAccess at the starting native address.
+            // XWOP returns opcode | operand16<<8 | address16<<9 | count<<16.
+            // Up to two leading 66/67 bytes override the respective defaults
+            // by presence, so duplicate prefixes never cancel.
+            // Skip only when another byte is available in the span. Count
+            // includes the final byte, which can itself be a prefix. No
+            // EIP, cursor, flags or memory updates occur.
+            0x53 if !self.bank && f == 7 && k <= 1 && b_reg == 0 => {
+                let (first, bias, len) = self.window;
+                let offset = a.wrapping_sub(first);
+                let addr = a.wrapping_add(bias);
+                result = Some(if offset >= len || addr == 0 || addr >= 0x8000_0000 {
+                    u32::MAX
+                } else {
+                    let available = if k == 0 {
+                        1
+                    } else {
+                        (len - offset).min(32 - (addr & 31)).min(3)
+                    };
+                    if u64::from(addr) + u64::from(available) > m.ram.len() as u64 {
+                        return Ok(Some(self.trap(Cause::LoadAccess, addr)));
+                    }
+                    let mut bytes = m.read(addr, (available * 8) as u8);
+                    if k == 0 {
+                        bytes
+                    } else {
+                        let mut overrides = 0;
+                        let mut count = 1;
+                        while count < available {
+                            overrides |= match bytes as u8 {
+                                0x66 => 1,
+                                0x67 => 2,
+                                _ => break,
+                            };
+                            bytes >>= 8;
+                            count += 1;
+                        }
+                        let sizes = overrides ^ if self.window_default16 { 3 } else { 0 };
+                        (bytes & 255) | (sizes << 8) | (count << 16)
+                    }
+                });
+            }
+            0x53 if !self.bank && k == 0 => match f {
+                3 if d == 0 => self.window = (a, b, 0),
+                0..=2 if b_reg == 0 => {
+                    let (first, bias, len) = self.window;
+                    let bytes = 1 << f;
+                    result = Some(if len >= bytes && a.wrapping_sub(first) <= len - bytes {
+                        a.wrapping_add(bias)
+                    } else {
+                        0
+                    });
+                }
+                _ => return Ok(Some(illegal)),
+            },
             // A partial-register copy shares XALU's lane encoding but does not
             // even replace pending flags. Preserve the OLD rs1 container.
             0x0b if f < 4 && k & 0x40 != 0 => {
@@ -1359,6 +1638,9 @@ impl Core {
                     self.flags = flags;
                 }
             }
+            0x0b if f == 7 && k == 1 => {
+                result = Some(u32::from(condition((b & 15) as usize, a)));
+            }
             0x0b if word >> 20 == 0 => match f {
                 4 if d == 0 => {
                     self.flags = a & STATUS_MASK;
@@ -1378,7 +1660,7 @@ impl Core {
             // the runtime branches to software while old guest state is intact.
             // Indexing the table cannot touch guest RAM or perform MMIO.
             0x2b => {
-                let index = (a >> 12) as usize & (DATA_ROWS - 1);
+                let index = (a >> 12) as usize & (self.guest_dtlb.len() - 1);
                 match f {
                     0 if word >> 24 == 0 && (word >> 20) & 3 != 3 => {
                         let mode = word >> 20;
@@ -1571,7 +1853,7 @@ impl Core {
                 }
             }
             // XPUSHRET: PUSH of a return EIP that also records its native block.
-            0x77 if f == 7 => {
+            0x77 if f == 7 && !self.one_bank => {
                 let offset = a.wrapping_sub(4);
                 let access = GuestAccess {
                     offset,
@@ -1670,8 +1952,9 @@ impl Core {
                 }
             }
             // Jump table and guest budget.
-            0x6b => {
+            0x6b if !self.one_bank => {
                 let row = a as usize & (JUMP_ROWS - 1);
+                let page = (a >> 12 & 31) as usize;
                 match f {
                     0 if d == 0 && word >> 21 == 0 => {
                         let popped = if word >> 20 == 1 {
@@ -1681,22 +1964,33 @@ impl Core {
                         };
                         if let Some((_, native)) = popped.filter(|e| e.0 == a) {
                             next = native;
-                        } else if let Some((eip, native, cpl)) = self.jump_table[row]
+                        } else if let Some((eip, native, cpl, generation)) = self.jump_table[row]
                             && eip == a
                             && cpl == self.guest_cpl()
+                            && generation == self.jump_pages[page]
                         {
                             next = native;
                         }
                     }
                     1 if d == 0 && k == 0 && b & 3 == 0 => {
-                        self.jump_table[row] = Some((a, b, self.guest_cpl()));
+                        self.jump_table[row] =
+                            Some((a, b, self.guest_cpl(), self.jump_pages[page]));
                     }
                     2 if d == 0 && word >> 20 == 0 => {
                         self.jump_table[row] = None;
                         self.return_stack.clear();
                     }
+                    2 if d == 0 && word >> 20 == 1 => {
+                        self.jump_pages[page] = self.jump_pages[page].wrapping_add(1);
+                        if self.jump_pages[page] == 0 {
+                            self.jump_table.fill(None);
+                            self.jump_pages.fill(0);
+                        }
+                        self.return_stack.clear();
+                    }
                     3 if d == 0 && a_reg == 0 && word >> 20 == 0 => {
                         self.jump_table.fill(None);
+                        self.jump_pages.fill(0);
                         self.return_stack.clear();
                     }
                     4 if self.bank && d == 0 && a_reg == 0 => {
@@ -1711,10 +2005,10 @@ impl Core {
             // guard is part of the encoding: a disallowed bank or nonzero
             // reserved field traps instead of partially performing the operation.
             0x7b => match f {
-                0 if k == 0 && a <= 255 && a >> 6 != 3 => {
+                0 if (k == 0 || (!self.bank && matches!(k, 2 | 3))) && a <= 255 && a >> 6 != 3 => {
                     // Code qualification failure is a try-result, not a native
                     // service redirect. The same Rust decoder continues once.
-                    match self.ea32(m, a, b) {
+                    match self.effective_address(m, a, b, k) {
                         Ok(Some((offset, info))) => {
                             result = Some(offset);
                             self.ea_info = info;
@@ -1737,6 +2031,7 @@ impl Core {
                         next = self.pc.wrapping_add(sign(offset, 13));
                     }
                 }
+                _ if self.one_bank => return Ok(Some(illegal)),
                 // XENTER rs1: funct3=4, rd=0, imm12=0, bank 0 only.
                 // Validate target alignment before parking the runtime bank.
                 // Save PC+4, select bank 1, then fetch rs1's OLD bank-0 value.
@@ -1779,7 +2074,7 @@ impl Core {
                         match a_reg {
                             0 => self.bank_reason,
                             1 => self.bank_pc,
-                            2 => 0x4232_0006,
+                            2 => 0x4232_0007,
                             _ => return Ok(Some(illegal)),
                         }
                     });

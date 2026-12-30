@@ -1,10 +1,11 @@
 # r86chip
 
 One in-order RV32IM core runs the shared Rust PC, x86 interpreter and
-translator. One execution thread owns the machine. The current FPGA
-target is the Sipeed Tang Retro Console 138K. Budget the **core, tables,
-prediction and cache controllers together** at 15,000 routed LUT4 sites.
-Count block RAM and the board interfaces separately.
+translator. One execution thread owns the machine. The Tang Console 138K
+uses both engines. The [Tang Nano 20K](board/nano20/README.md) runs the
+shared interpreter on a single register bank. Optimize throughput on the
+complete routed board design. Report logic, RAM, timing margins and
+measured execution cost together.
 
 ## Current system
 
@@ -22,14 +23,17 @@ Count block RAM and the board interfaces separately.
   and exceptions through the existing PC. Real mode, VM86 and CS16 stay
   in the shared interpreter.
 - [System.scala](rtl/src/main/scala/r86chip/System.scala) connects the
-  [six-stage pipeline and caches](design/RTL.md) to a single burst
+  [pipeline and caches](design/RTL.md) to a single burst
   RAM port and an uncached word port. The default system has two banks
   and 256 KiB each of instruction and data cache.
 - [Windows validation](experiments/B1_JIT.md) distinguishes uninterrupted
   firmware execution on the ISS from individual RTL windows.
   [Cost and fit](experiments/JIT_COST.md) covers routed occupancy and
-  TinyCore comparisons. [Open work](TODO.md) includes real external RAM,
-  display and interactive measurements. There is no board boot result.
+  TinyCore comparisons. The [Tang Console](board/tang138/README.md) boots
+  Micro95, Windows 98 and Windows 2000 from frozen host disks on physical
+  SDRAM. The Nano boots
+  Windows 3.1 with 4 MiB of guest RAM and drives DVI for indexed
+  graphics modes. See [Open work](TODO.md) for remaining measurements.
 
 ## Checks
 
@@ -44,17 +48,19 @@ cargo build --locked --release --no-default-features --features r86chip --bin r8
 python3 -B r86chip/experiments/rtl.py --out "$OUT/rtl" --simulator "$SIM"
 python3 -B r86chip/experiments/xlate_rtl.py --rtl "$OUT/rtl" --simulator "$SIM"
 python3 -B r86chip/experiments/cache_rtl.py --out "$OUT/cache" --simulator "$SIM"
-python3 -B r86chip/experiments/system_rtl.py --out "$OUT/system" --gowin
+python3 -B r86chip/experiments/system_rtl.py --out "$OUT/system"
+python3 -B r86chip/board/tang138/build.py "$OUT/tang"
+python3 -B r86chip/board/nano20/build.py "$OUT/nano"
 ```
 
 [rtl.py](experiments/rtl.py) checks retirement, trap and RAM against a
 sequential oracle. Add `--four-state` to check unknowns with Icarus.
 [xlate_rtl.py](experiments/xlate_rtl.py) checks translator words.
 [cache_rtl.py](experiments/cache_rtl.py) varies capacity and burst stalls.
-[system_rtl.py](experiments/system_rtl.py) runs firmware and optionally
-routes the timing probe. Use the pinned Chisel build under `rtl/`,
-Verilator, Icarus, GW5A-capable Yosys and the Rust
-`riscv32im-unknown-none-elf` target.
+[system_rtl.py](experiments/system_rtl.py) runs firmware under Verilator.
+Use the pinned Chisel build under `rtl/`, Icarus and the Rust
+`riscv32im-unknown-none-elf` target. The [board build](board/tang138/README.md)
+uses Gowin synthesis and place and route with the revision C database.
 
 # Guide
 
@@ -94,8 +100,8 @@ Verilator, Icarus, GW5A-capable Yosys and the Rust
   decode, dispatch, execution and amortized misses/services, and report cycles
   and whole-machine costs too. Do not substitute ALU-only measurements for this
   target or hide software work inside an unmeasured long-latency instruction.
-  The 300 MHz and 100 x86 MIPS goals remain unverified under the core budget
-  above. Memory acceleration uses a small software-filled guest TLB.
+  The 300 MHz and 100 x86 MIPS goals remain unverified. Memory acceleration
+  uses a software-filled guest TLB.
   Fix workloads, endpoints and counting rules before measuring.
   Use total native / total guest counts, including misses and fallbacks. JIT
   execution cannot satisfy the interpreter target. See
@@ -107,7 +113,8 @@ Verilator, Icarus, GW5A-capable Yosys and the Rust
   must match the current x86 access context; changes invalidate stale TLB proofs.
   Keep firmware/r86 runtime addresses separate from guest linear/physical
   addresses. A miss must reach software at a precise boundary, never silently
-  use a guest address as a native pointer. Standalone interpreter firmware can use one RF bank.
+  use a guest address as a native pointer. [Core::one_bank](sim/rv32.rs)
+  specifies the interpreter core without translator control state.
   The translator uses two. Banking saves context and never selects the
   address space, x86 mode, privilege or rollback. See the
   [design principle and its limits](design/ADDRESS_SPACE.md#different-instructions-different-views).

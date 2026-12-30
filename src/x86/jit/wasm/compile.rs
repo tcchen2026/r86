@@ -1260,12 +1260,16 @@ impl Compiler<'_> {
         // and its live-register spills at every generated memory access. The
         // core may warm a resident translation, then interprets precisely this
         // instruction (or the unfinished REP suffix). No future access occurs.
-        self.code.get(F);
-        self.code.get(ADDR);
-        self.code.store(32, offset_of!(Frame, refill_linear) as u32);
-        self.code.get(F);
-        self.code.constant(1 + u32::from(write));
-        self.code.store(32, offset_of!(Frame, refill_intent) as u32);
+        // REP MOVS walks both pages on a miss. A one-sided refill could
+        // leave A clear on the cached page when the guest ages it.
+        if !self.repeat.is_some_and(|(control, _)| control & 255 == 0) {
+            self.code.get(F);
+            self.code.get(ADDR);
+            self.code.store(32, offset_of!(Frame, refill_linear) as u32);
+            self.code.get(F);
+            self.code.constant(1 + u32::from(write));
+            self.code.store(32, offset_of!(Frame, refill_intent) as u32);
+        }
         self.branch(failed);
         self.end();
         self.code.get(PTR);
@@ -1278,23 +1282,26 @@ impl Compiler<'_> {
         self.branch(done);
         self.end();
         if let Some((control, next)) = self.repeat {
-            for (offset, value) in [
-                (offset_of!(Frame, repeat.control), control),
-                (offset_of!(Frame, repeat.next_eip), next),
-            ] {
-                self.code.get(F);
-                self.code.constant(value);
-                self.code.store(32, offset as u32);
-            }
-            self.code.get(F);
-            self.code.get(COUNT);
-            self.code
-                .store(32, offset_of!(Frame, repeat.completed) as u32);
-            self.exit_const(self.pc, 6);
+            self.exit_repeat(control, next);
         } else {
             self.exit_const(self.pc, 1);
         }
         self.end();
+    }
+    fn exit_repeat(&mut self, control: u32, next: u32) {
+        for (offset, value) in [
+            (offset_of!(Frame, repeat.control), control),
+            (offset_of!(Frame, repeat.next_eip), next),
+        ] {
+            self.code.get(F);
+            self.code.constant(value);
+            self.code.store(32, offset as u32);
+        }
+        self.code.get(F);
+        self.code.get(COUNT);
+        self.code
+            .store(32, offset_of!(Frame, repeat.completed) as u32);
+        self.exit_const(self.pc, 6);
     }
     fn value(&mut self, value: Value) {
         match value {
@@ -1981,27 +1988,31 @@ impl Compiler<'_> {
             self.alu(Alu::Cmp, bits, false);
             self.flush_flags();
         } else if source && destination {
-            // memory.copy has memmove semantics. Forward x86 MOVS instead
-            // propagates bytes when the destination overwrites a later source
-            // element. Compare backing pointers to include aliased guest pages.
+            // Test disjoint backing ranges, including aliases. Overlap
+            // requires paired walks under paging and ordered elements
+            // otherwise. memory.copy alone has memmove semantics.
             self.code.get(BIAS);
             self.code.binary(0x74, shift);
             self.code.set(TMP);
-            self.code.get(DEST);
-            self.code.get(SRC);
-            self.code.byte(0x4d);
-            self.code.get(DEST);
-            self.code.get(SRC);
-            self.code.byte(0x6b);
-            self.code.get(TMP);
-            self.code.byte(0x4f);
-            self.code.byte(0x72);
+            for (a, b) in [(DEST, SRC), (SRC, DEST)] {
+                self.code.get(a);
+                self.code.get(b);
+                self.code.byte(0x6b);
+                self.code.get(TMP);
+                self.code.byte(0x4f);
+            }
+            self.code.byte(0x71);
             self.if_();
             self.code.get(DEST);
             self.code.get(SRC);
             self.code.get(TMP);
             self.code.0.extend_from_slice(&[0xfc, 10, 0, 0]); // memory.copy
             self.code.else_();
+            self.code.get(PERMISSIONS);
+            self.code.binary(0x71, crate::x86::cpu::CR0_PG);
+            self.if_();
+            self.exit_repeat(control, instruction.next_eip);
+            self.end();
             self.repeat_copy_loop(bits, true);
             self.end();
         } else if destination {

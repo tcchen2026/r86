@@ -44,6 +44,155 @@ fn one(word: u32, a: u32, b: u32) -> Core {
 }
 
 #[test]
+fn bit_operations_use_old_sources_and_rv32_indices() {
+    let a = 0x8000_8180;
+    for (imm, f, expected) in [
+        (0x600, 1, 0),
+        (0x601, 1, 7),
+        (0x602, 1, 4),
+        (0x604, 1, 0xffff_ff80),
+        (0x605, 1, 0xffff_8180),
+        (0x287, 5, 0xff00_ffff),
+        (0x698, 5, 0x8081_0080),
+        (0x61f, 5, 0x0001_0301),
+    ] {
+        assert_eq!(one(i(0x13, 17, 17, f, imm), a, 0).x[17], expected);
+    }
+    for imm in [0x600, 0x601] {
+        assert_eq!(one(i(0x13, 17, 17, 1, imm), 0, 0).x[17], 32);
+    }
+    assert_eq!(one(r(17, 17, 0, 4, 4), a, 0).x[17], 0x8180);
+    for (k, f, b, expected) in [
+        (32, 4, 0xffff, 0x7fff_8180),
+        (32, 6, 0xffff, 0xffff_8180),
+        (32, 7, 0xffff, 0x8000_0000),
+        (5, 4, 1, a),
+        (5, 5, 1, 1),
+        (5, 6, 1, 1),
+        (5, 7, 1, a),
+        (0x30, 1, 33, 0x0001_0301),
+        (0x30, 5, 33, 0x4000_40c0),
+    ] {
+        assert_eq!(one(r(31, 17, 31, f, k), a, b).x[31], expected);
+    }
+    for (k, f, index, expected) in [
+        (0x14, 1, 0, a | 1),
+        (0x24, 1, 31, 0x8180),
+        (0x34, 1, 15, 0x8000_0180),
+        (0x24, 5, 7, 1),
+    ] {
+        assert_eq!(one(r(17, 17, 31, f, k), a, index + 32).x[17], expected);
+        assert_eq!(
+            one(i(0x13, 17, 17, f, (k * 32 + index) as i32), a, 0).x[17],
+            expected
+        );
+    }
+    for bad in [
+        r(1, 0, 2, 4, 4),
+        i(0x13, 1, 0, 1, 0x603),
+        i(0x13, 1, 0, 5, 0x6b8),
+    ] {
+        let mut m = Memory::new(4096);
+        put(&mut m, 0x100, &[bad]);
+        let mut cpu = Core::new(0x100);
+        assert_eq!(
+            cpu.step(&mut m).unwrap().unwrap().cause,
+            Cause::IllegalInstruction
+        );
+    }
+}
+
+#[test]
+fn bank_memory_uses_active_base_and_parked_words() {
+    let mut m = Memory::new(8192);
+    let mut c = Core::new(0x100);
+    c.x[9] = 0x1000;
+    c.x[10] = 0x1234;
+    put(&mut m, 0xfff, &[0x9876_5432]);
+    put(
+        &mut m,
+        0x100,
+        &[
+            i(0x03, 9, 9, 6, -1),
+            store(9, 9, 6, 5),
+            i(0x03, 10, 9, 6, 5),
+            i(0x03, 0, 9, 6, 5),
+            store(9, 0, 6, -1),
+            i(0x7b, 11, 10, 6, 0),
+            0x0010_0073,
+        ],
+    );
+    assert_eq!(c.run(&mut m, 20).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(&c.x[9..12], &[0x1000, 0x1234, 0x9876_5432]);
+    assert_eq!(&c.register_banks()[1][9..11], &[0x9876_5432; 2]);
+    assert_eq!(c.register_banks()[1][0], 0);
+    assert_eq!(m.read(0xfff, 32), 0);
+    assert_eq!(m.read(0x1005, 32), 0x9876_5432);
+}
+
+#[test]
+fn bank_memory_faults_before_changing_registers_or_partial_words() {
+    for (word, cause) in [
+        (i(0x03, 2, 1, 6, 0), Cause::LoadAccess),
+        (i(0x03, 0, 1, 6, 0), Cause::LoadAccess),
+        (store(1, 2, 6, 0), Cause::StoreAccess),
+    ] {
+        let mut m = Memory::new(4096);
+        m.write(4094, &[0xfe, 0xca]).unwrap();
+        put(&mut m, 0x100, &[i(0x7b, 2, 3, 7, 0), word]);
+        let mut c = Core::new(0x100);
+        c.x[1] = 4094;
+        c.x[3] = 0x1234_5678;
+        let t = c.run(&mut m, 4).unwrap();
+        assert_eq!((t.cause, t.value), (cause, 4094));
+        assert_eq!(c.register_banks()[1][2], 0x1234_5678);
+        assert_eq!(m.read(4094, 16), 0xcafe);
+        let mut single = Core::one_bank(0x104);
+        assert_eq!(
+            single.run(&mut m, 2).unwrap().cause,
+            Cause::IllegalInstruction
+        );
+        let mut guest = Core::new(0x100);
+        guest.x[1] = 0x104;
+        put(&mut m, 0x100, &[i(0x7b, 0, 1, 4, 0)]);
+        assert_eq!(
+            guest.run(&mut m, 3).unwrap().cause,
+            Cause::IllegalInstruction
+        );
+    }
+}
+
+#[test]
+fn one_bank_rejects_translator_state_before_service_or_alignment_checks() {
+    let mut m = Memory::new(4096);
+    for word in [
+        i(0x7b, 0, 1, 4, 0),
+        i(0x7b, 2, 1, 6, 0),
+        i(0x7b, 2, 2, 6, 32),
+        i(0x7b, 2, 1, 7, 0),
+        i(0x77, 1, 1, 7, 2),
+        i(0x6b, 0, 1, 0, 0),
+        i(0x6b, 0, 1, 0, 1),
+        i(0x6b, 0, 1, 1, 2),
+        i(0x6b, 0, 0, 3, 0),
+        i(0x6b, 2, 0, 6, 0),
+    ] {
+        put(&mut m, 0x100, &[word]);
+        let mut c = Core::one_bank(0x100);
+        c.x[1] = 7;
+        c.x[2] = 0x224;
+        let old = c.register_banks();
+        let trap = c.step(&mut m).unwrap().unwrap();
+        assert_eq!((trap.cause, trap.value), (Cause::IllegalInstruction, word));
+        assert_eq!((c.pc, c.retired_steps, c.register_banks()), (0x100, 0, old));
+    }
+    put(&mut m, 0x100, &[i(0x7b, 1, 0, 1, 0), 0x00100073]);
+    let mut c = Core::one_bank(0x100);
+    assert_eq!(c.run(&mut m, 3).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(c.x[1], u32::MAX);
+}
+
+#[test]
 fn b1_contexts_preserve_runtime_and_use_ordinary_rv_semantics() {
     let mut memory = Memory::new(4096);
     let mut core = Core::new(0x100);
@@ -76,9 +225,283 @@ fn b1_contexts_preserve_runtime_and_use_ordinary_rv_semantics() {
     assert_eq!(core.run(&mut memory, 100).unwrap().cause, Cause::Breakpoint);
     assert_eq!(
         &core.x[..8],
-        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320006, 0]
+        &[0, 0x200, 123, 128, 17, 0x20c, 0x42320007, 0]
     );
     assert_eq!(core.bank_enters, 1);
+}
+
+#[test]
+fn fetch_window_bounds_rebinding_and_illegal_updates() {
+    let mut m = Memory::new(4096);
+    let mut c = Core::new(0x100);
+    c.x[1] = 0xffff_fffc;
+    c.x[2] = 0x1004;
+    c.x[3] = 4;
+    c.x[4] = u32::MAX;
+    c.x[5] = 0xffff_fffb;
+    c.x[6] = 4097;
+    let base = i(0x53, 0, 1, 3, 2);
+    let len = i(0x53, 0, 3, 4, 0);
+    let clear = i(0x53, 0, 0, 4, 0);
+    let invalid = i(0x53, 0, 6, 4, 0);
+    put(
+        &mut m,
+        0x100,
+        &[
+            i(0x53, 7, 1, 0, 0),
+            base,
+            len,
+            i(0x53, 8, 1, 2, 0),
+            i(0x53, 9, 4, 0, 0),
+            i(0x53, 10, 4, 1, 0),
+            i(0x53, 11, 5, 0, 0),
+            i(0x53, 12, 0, 0, 0),
+            invalid,
+            i(0x53, 13, 1, 1, 0),
+            clear,
+            i(0x53, 14, 1, 0, 0),
+            len,
+            base,
+            i(0x53, 15, 1, 0, 0),
+            0x00100073,
+        ],
+    );
+    let trap = c.run(&mut m, 80).unwrap();
+    assert_eq!(trap.value, invalid);
+    assert_eq!(trap.cause, Cause::IllegalInstruction);
+    c.pc += 4;
+    assert_eq!(c.run(&mut m, 80).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(&c.x[7..16], &[0, 0x1000, 0x1003, 0, 0, 0, 0x1000, 0, 0]);
+}
+
+#[test]
+fn fetch_window_recall_checks_span_replacement_and_revocation() {
+    let mut m = Memory::new(8192);
+    let mut c = Core::new(0x100);
+    c.x[1] = 0x2000;
+    c.x[2] = 0xffff_f000;
+    c.x[3] = 3;
+    c.x[4] = 0x2003;
+    c.x[5] = 0x3000;
+    c.x[6] = 0x12000;
+    c.x[7] = 0x2002;
+    c.x[8] = 4097;
+    let base = |r| i(0x53, 0, r, 3, 2);
+    let save = i(0x53, 0, 3, 4, 32 + 3);
+    let bad = i(0x53, 0, 8, 4, 32);
+    let recall = |d, r| i(0x53, d, r, 0, 32);
+    put(&mut m, 0x1000, &[0x90909090]);
+    put(
+        &mut m,
+        0x100,
+        &[
+            recall(9, 1),
+            base(1),
+            save,
+            base(5),
+            i(0x53, 0, 3, 4, 0),
+            recall(10, 4),
+            i(0x53, 11, 5, 0, 0),
+            bad,
+            recall(7, 7),
+            i(0x53, 12, 1, 7, 32),
+            base(6),
+            save,
+            recall(13, 1),
+            recall(14, 6),
+            i(0x53, 0, 0, 4, 0),
+            recall(15, 6),
+            0x00100073,
+        ],
+    );
+    assert_eq!(c.run(&mut m, 80).unwrap().value, bad);
+    c.pc += 4;
+    assert_eq!(c.run(&mut m, 80).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(c.x[7], 0x1002);
+    assert_eq!(&c.x[9..16], &[0, 0, 0x2000, 0x10390, 0, 0x11000, 0]);
+}
+
+#[test]
+fn fetch_window_reads_fresh_bytes_and_folds_only_bounded_size_prefixes() {
+    let mut m = Memory::new(4096);
+    let mut c = Core::one_bank(0x100);
+    c.x[1] = 0xffff_fffe;
+    c.x[2] = 0x202;
+    c.x[3] = 6;
+    c.x[4] = 0;
+    c.x[5] = 1;
+    c.x[6] = 2;
+    c.x[7] = 4;
+    c.x[8] = 0xffff_fffd;
+    let byte = i(0x53, 11, 1, 7, 0);
+    let op = |d, a| i(0x53, d, a, 7, 32);
+    m.write(0x200, &[0x66, 0x67, 0x90, 0x66, 0x67, 0x66, 0x90, 0x90])
+        .unwrap();
+    put(
+        &mut m,
+        0x100,
+        &[
+            op(10, 1),
+            i(0x53, 0, 1, 3, 2),
+            i(0x53, 0, 3, 4, 0),
+            byte,
+            op(12, 1),
+            op(13, 4),
+            op(14, 5),
+            op(15, 6),
+            op(16, 7),
+            op(17, 8),
+            op(18, 1),
+            op(19, 1),
+            i(0x53, 0, 0, 4, 0),
+            byte,
+            0x00100073,
+        ],
+    );
+    for _ in 0..10 {
+        assert_eq!(c.step(&mut m).unwrap(), None);
+    }
+    assert_eq!(
+        &c.x[10..18],
+        &[
+            u32::MAX,
+            0x66,
+            0x30390,
+            0x10090,
+            0x30366,
+            0x20266,
+            u32::MAX,
+            u32::MAX
+        ]
+    );
+    m.write(0x200, &[0x66, 0x66, 0x67]).unwrap();
+    assert_eq!(c.step(&mut m).unwrap(), None);
+    m.write(0x200, &[0xf3, 0x66]).unwrap();
+    assert_eq!(c.run(&mut m, 12).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(&c.x[18..20], &[0x30167, 0x100f3]);
+    assert_eq!(c.x[11], u32::MAX);
+}
+
+#[test]
+fn fetch_window_folds_across_words_but_never_across_lines() {
+    let mut m = Memory::new(0x220);
+    let mut c = Core::new(0x100);
+    c.x[1] = 0x200;
+    c.x[2] = 64;
+    c.x[3] = 3;
+    c.x[4] = 30;
+    c.x[5] = 31;
+    c.x[6] = 32;
+    m.write(0x203, &[0x67, 0x66, 0x89]).unwrap();
+    m.write(0x21e, &[0x66, 0x67]).unwrap();
+    put(
+        &mut m,
+        0x100,
+        &[
+            i(0x53, 0, 0, 3, 1),
+            i(0x53, 0, 2, 4, 0),
+            i(0x53, 10, 3, 7, 32),
+            i(0x53, 11, 4, 7, 32),
+            i(0x53, 12, 5, 7, 32),
+            i(0x53, 13, 6, 7, 32),
+        ],
+    );
+    let trap = c.run(&mut m, 10).unwrap();
+    assert_eq!(&c.x[10..14], &[0x30389, 0x20167, 0x10067, 0]);
+    assert_eq!((trap.cause, trap.value), (Cause::LoadAccess, 0x220));
+}
+
+#[test]
+fn fetch_window_applies_code_defaults_once_and_keeps_byte_reads_raw() {
+    let mut m = Memory::new(4096);
+    let mut c = Core::one_bank(0x100);
+    c.x[1] = 0x200;
+    c.x[2] = 8;
+    c.x[3] = 0xffff_ffff;
+    c.x[4] = 1;
+    c.x[5] = 2;
+    c.x[6] = 4;
+    c.x[7] = 5;
+    let op = |d, a| i(0x53, d, a, 7, 32);
+    m.write(0x200, &[0x66, 0x67, 0x90, 0x66, 0x66, 0x66, 0x90, 0x90])
+        .unwrap();
+    put(
+        &mut m,
+        0x100,
+        &[
+            i(0x53, 0, 0, 3, 1),
+            i(0x53, 0, 2, 4, 3),
+            op(10, 0),
+            op(11, 4),
+            op(12, 5),
+            op(13, 6),
+            op(14, 7),
+            i(0x53, 15, 0, 7, 0),
+            i(0x53, 0, 4, 4, 3),
+            op(16, 0),
+            i(0x53, 0, 2, 4, 2),
+            op(17, 0),
+            i(0x53, 0, 0, 4, 3),
+            op(18, 0),
+            0x00100073,
+        ],
+    );
+    assert_eq!(c.run(&mut m, 32).unwrap().cause, Cause::Breakpoint);
+    assert_eq!(
+        &c.x[10..19],
+        &[
+            0x30090,
+            0x20190,
+            0x10390,
+            0x30290,
+            0x20290,
+            0x66,
+            0x10366,
+            0x30390,
+            u32::MAX
+        ]
+    );
+}
+
+#[test]
+fn fetch_window_refuses_devices_and_traps_bad_memory_and_encodings() {
+    for (addr, imm, cause) in [
+        (0, 0, Cause::Breakpoint),
+        (0x8000_000c, 32, Cause::Breakpoint),
+        (4099, 32, Cause::LoadAccess),
+        (4099, 0, Cause::LoadAccess),
+        (4, 1, Cause::IllegalInstruction),
+        (4, 64, Cause::IllegalInstruction),
+    ] {
+        let mut m = Memory::new(4096);
+        let mut c = Core::new(0x100);
+        c.x[1] = addr;
+        c.x[2] = 1;
+        c.x[3] = 99;
+        put(
+            &mut m,
+            0x100,
+            &[
+                i(0x53, 0, 0, 3, 1),
+                i(0x53, 0, 2, 4, 0),
+                i(0x53, 3, 0, 7, imm),
+                0x00100073,
+            ],
+        );
+        let t = c.run(&mut m, 10).unwrap();
+        assert_eq!(t.cause, cause);
+        if cause == Cause::LoadAccess {
+            assert_eq!(t.value, addr);
+        }
+        assert_eq!(
+            c.x[3],
+            if cause == Cause::Breakpoint {
+                u32::MAX
+            } else {
+                99
+            }
+        );
+    }
 }
 
 #[test]

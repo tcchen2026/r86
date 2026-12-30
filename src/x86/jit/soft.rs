@@ -48,7 +48,7 @@ pub struct View {
     entries: *mut LinearTranslationCacheEntry,
     // Native X16: low data-context bits plus the fixed CS base in the high half.
     state: u64,
-    // W7: four segment masks and SS.B at bit 6.
+    // W7 carries four segment masks, SS.B at bit 6 and CR0.PG at bit 31.
     // Segment helpers refresh it; a flat stack fact also proves SS.B.
     permissions: u32,
     bases: [u32; 6],
@@ -157,6 +157,7 @@ impl View {
 
     /// Set up the translation context. Attach the view after installing
     /// the bus and helpers, before entering generated code.
+    #[cfg(jit_rechecks)]
     pub fn new(cpu: &mut Cpu, rechecks: bool) -> Self {
         let (entries, state) = cpu.translation_cache.jit_view();
         let cs = cpu.seg(SegmentReg::Cs);
@@ -245,7 +246,7 @@ impl View {
             }
         }
         let unchanged = code16 || (permissions ^ self.permissions) & FLAT_SEGMENT_PROOFS == 0;
-        self.permissions = permissions;
+        self.permissions = permissions | (cpu.cr0 & crate::x86::cpu::CR0_PG);
         unchanged
     }
 
@@ -268,7 +269,7 @@ impl View {
     }
 }
 
-const PERMISSIONS: Reg = Reg::new(7);
+pub(super) const PERMISSIONS: Reg = Reg::new(7);
 const VIEW: Reg = Reg::new(9);
 const ADDRESS: Reg = Reg::new(10);
 const ENTRY: Reg = Reg::new(11);
@@ -497,6 +498,7 @@ pub struct Guard<'a> {
     pub miss: Label,
     pub segments: &'a core::cell::Cell<u32>,
     pub range: Option<AccessRange>,
+    pub paired_movs: bool,
 }
 
 impl Guard<'_> {
@@ -811,17 +813,22 @@ fn prepare_access(
     } else {
         a.add_sub(ZR, TEMP, VIEW, false, true, true);
     }
-    let recheck = a.label();
-    let matched = a.label();
-    a.b_cond(Cond::Ne, recheck);
-    a.bind(matched);
-    a.tail(super::cold::Path::Recheck {
-        entry: recheck,
-        matched,
-        miss: reasons[2],
-        linear: (bytes > 1).then_some(linear),
-        write,
-    });
+    if guard.paired_movs {
+        // A one-sided refill can hide an A/D update on the other page.
+        a.b_cond(Cond::Ne, reasons[2]);
+    } else {
+        let recheck = a.label();
+        let matched = a.label();
+        a.b_cond(Cond::Ne, recheck);
+        a.bind(matched);
+        a.tail(super::cold::Path::Recheck {
+            entry: recheck,
+            matched,
+            miss: reasons[2],
+            linear: (bytes > 1).then_some(linear),
+            write,
+        });
+    }
     #[cfg(feature = "jit-profile")]
     {
         // Diagnose guard failures only in a separate profiling executable.

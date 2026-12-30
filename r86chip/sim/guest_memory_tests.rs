@@ -49,6 +49,77 @@ fn service_vector(c: &mut Core, m: &mut Memory) {
 }
 
 #[test]
+fn xprobe_collision_keeps_the_full_tag_in_both_table_sizes() {
+    for mut c in [Core::one_bank(0x100), Core::new(0x100)] {
+        let mut m = Memory::new(0x2000);
+        configure(&mut c, &mut m, 4, 0, 0x10000, 0x18000, 0);
+        configure(&mut c, &mut m, 5, 0, 7, 1, 0);
+        configure(&mut c, &mut m, 6, 3, 0, u32::MAX, 3);
+        mapping(&mut c, &mut m, 0x4000, 0x10001);
+        mapping(&mut c, &mut m, 0x204000, 0x12001);
+        let probe = r(0x53, 5, 7, 3, 0, 3);
+        c.x[3] = 0x4008;
+        execute(&mut c, &mut m, probe);
+        assert_eq!(c.x[7], if c.one_bank { u32::MAX } else { 0x10008 });
+        c.x[3] = 0x204008;
+        execute(&mut c, &mut m, probe);
+        assert_eq!(c.x[7], 0x12008);
+        execute(&mut c, &mut m, r(0x2b, 2, 0, 3, 0, 0));
+        execute(&mut c, &mut m, probe);
+        assert_eq!(c.x[7], u32::MAX);
+    }
+}
+
+#[test]
+fn xprobe_uses_current_segment_and_page_without_a_data_access() {
+    let mut m = Memory::new(0x2000);
+    let mut c = Core::one_bank(0x100);
+    // Deliberately outside simulated RAM. Even a successful W probe
+    // must not read or write memory or enter the configured service.
+    configure(&mut c, &mut m, 4, 0, 0x10000, 0x18000, 0);
+    service_vector(&mut c, &mut m);
+    c.flags = 0x80;
+    c.pending_flags = 0x55;
+    for control in [0, 0x37, 0x39] {
+        configure(&mut c, &mut m, 5, 0, control, 1, 0);
+        configure(&mut c, &mut m, 6, 3, 0x4000, 0xffe, 3);
+        mapping(&mut c, &mut m, 0x4000, 0x10001);
+        c.x[3] = 0xffb;
+        c.x[4] = 3;
+        execute(&mut c, &mut m, r(0x53, 5, 7, 3, 4, 16 | 6));
+        assert_eq!(c.x[7], 0x10ffb);
+        execute(&mut c, &mut m, r(0x53, 6, 7, 3, 0, 16 | 3));
+        assert_eq!(c.x[7], u32::MAX);
+        mapping(&mut c, &mut m, 0x4000, 0x10003);
+        execute(&mut c, &mut m, r(0x53, 6, 4, 3, 4, 16 | 6));
+        assert_eq!(c.x[4], 0x10ffb);
+        c.x[3] = 0xffc;
+        execute(&mut c, &mut m, r(0x53, 5, 7, 3, 0, 16 | 3));
+        assert_eq!(c.x[7], u32::MAX);
+        configure(&mut c, &mut m, 6, 3, 0x4000, u32::MAX, 1);
+        c.x[3] = 0xfff;
+        execute(&mut c, &mut m, r(0x53, 5, 7, 3, 0, 8 | 3));
+        assert_eq!(c.x[7], u32::MAX);
+        execute(&mut c, &mut m, r(0x53, 6, 7, 3, 0, 3));
+        assert_eq!(c.x[7], u32::MAX);
+        execute(&mut c, &mut m, r(0x53, 5, 3, 3, 0, 3));
+        assert_eq!(c.x[3], 0x10fff);
+    }
+    assert_eq!((c.flags, c.pending_flags), (0x80, 0x55));
+    assert!(!c.guest_service_active);
+    for (k, rs2) in [(24, 0), (7, 0), (3, 4), (6, 4)] {
+        c.x[4] = 0x103;
+        let word = r(0x53, 5, 7, 3, rs2, k);
+        put(&mut m, c.pc, &[word]);
+        assert_eq!(
+            c.step(&mut m).unwrap().unwrap().cause,
+            Cause::IllegalInstruction
+        );
+        c.pc += 4;
+    }
+}
+
+#[test]
 fn xjt_tags_the_full_eip_and_cpl_and_invalidates_inactive_rows() {
     fn fill(c: &mut Core, m: &mut Memory, eip: u32, target: u32) {
         c.x[3] = eip;
@@ -82,6 +153,44 @@ fn xjt_tags_the_full_eip_and_cpl_and_invalidates_inactive_rows() {
     execute(&mut c, &mut m, r(0x6b, 3, 0, 0, 0, 0));
     configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
     probe(&mut c, &mut m, 0x401401, None);
+}
+
+#[test]
+fn xjt_page_revokes_all_cpls_and_returns_without_reviving_old_generations() {
+    let (mut c, mut m) = setup();
+    for (control, eip) in [(0x37, 0x401140), (0x37, 0x402148), (7, 0x421144)] {
+        configure(&mut c, &mut m, 5, 0, control, 17, 0);
+        c.x[3] = eip;
+        c.x[4] = 0x9000;
+        execute(&mut c, &mut m, r(0x6b, 1, 0, 3, 4, 0));
+    }
+    configure(&mut c, &mut m, 6, 2, 0, u32::MAX, 3);
+    mapping(&mut c, &mut m, 0x4000, 0x10007);
+    c.x[3] = 0x4004;
+    execute(&mut c, &mut m, r(0x77, 7, 2, 3, 4, 0));
+    assert!(!c.return_stack.is_empty());
+    let page = r(0x6b, 2, 0, 5, 1, 0);
+    c.x[5] = 0x1000;
+    execute(&mut c, &mut m, page);
+    assert!(c.return_stack.is_empty());
+    let probe = |c: &mut Core, m: &mut Memory, eip, hit| {
+        let next = c.pc + 4;
+        c.x[3] = eip;
+        execute(c, m, r(0x6b, 0, 0, 3, 0, 0));
+        assert_eq!(c.pc, if hit { 0x9000 } else { next });
+        c.pc = next;
+    };
+    probe(&mut c, &mut m, 0x421144, false);
+    configure(&mut c, &mut m, 5, 0, 0x37, 17, 0);
+    probe(&mut c, &mut m, 0x401140, false);
+    probe(&mut c, &mut m, 0x402148, true);
+    for _ in 1..255 {
+        execute(&mut c, &mut m, page);
+    }
+    probe(&mut c, &mut m, 0x402148, true);
+    execute(&mut c, &mut m, page);
+    probe(&mut c, &mut m, 0x402148, false);
+    probe(&mut c, &mut m, 0x401140, false);
 }
 
 #[test]

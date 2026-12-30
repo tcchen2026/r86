@@ -84,9 +84,14 @@ unsafe impl GlobalAlloc for Heap {
             layout.size(),
         )
     }
+    // Keep dlmalloc's header reads outside the caller's allocation.
+    // With LLVM inlining a zeroed Vec's drop, the linked RV32 code
+    // folded the size check into a panic without reading the header.
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.with(|h| unsafe { h.free(ptr, layout.size(), layout.align()) });
     }
+    #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         self.record(
             self.with(|h| unsafe { h.realloc(ptr, layout.size(), layout.align(), size) }),

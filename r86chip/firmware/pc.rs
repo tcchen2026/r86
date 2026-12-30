@@ -17,7 +17,15 @@ pub const WRITE: u32 = READ + 4;
 pub const FLUSH: u32 = READ + 8;
 pub const DATA: u32 = READ + 12;
 
-pub fn boot(machine: &mut Machine, disk: Disk) {
+// Nano write-only scanout registers. COLOR is 0xIIBBGGRR. MODE is the
+// first VRAM burst, height and bursts per row in bits 30:16, 15:6 and 5:0.
+// One burst is 32 indexed pixels. Zero blanks the picture.
+#[cfg(feature = "tang-nano20k")]
+pub const DVI_COLOR: u32 = READ + 16;
+#[cfg(feature = "tang-nano20k")]
+pub const DVI_MODE: u32 = READ + 20;
+
+pub fn boot(machine: &mut Machine, disk: Disk, ticks: u32, no_cdrom: bool) {
     machine.set_boot_order(BootOrder::DiskFirst);
     machine
         .load_bios_rom(include_bytes!("../../firmware/seabios/bios.bin"))
@@ -28,14 +36,22 @@ pub fn boot(machine: &mut Machine, disk: Disk) {
             include_bytes!("../../firmware/seabios/vgabios-stdvga.bin"),
         )
         .unwrap();
-    machine.attach_secondary_cdrom(Default::default());
+    if !no_cdrom {
+        machine.attach_secondary_cdrom(Default::default());
+    }
     machine.attach_disk(disk);
     machine.reset_bios();
-    // Same deterministic clock as the Windows capacity capture.
     #[cfg(feature = "clock-rate")]
-    machine
-        .set_deterministic_clock_rate(core::num::NonZeroU32::new(6).unwrap(), 800_000_000)
-        .unwrap();
+    {
+        use core::num::NonZeroU32;
+        let (rate, from) = match NonZeroU32::new(ticks) {
+            Some(rate) => (rate, 0),
+            None => (NonZeroU32::new(6).unwrap(), 800_000_000),
+        };
+        machine.set_deterministic_clock_rate(rate, from).unwrap();
+    }
+    #[cfg(not(feature = "clock-rate"))]
+    assert_eq!(ticks, 0, "clock-rate required");
 }
 
 pub fn slice(machine: &mut Machine, limit: u64) {

@@ -91,14 +91,15 @@ through guest paging, even while translated x86 code runs.
 entry and allocator constants. The PC firmware uses one contiguous
 allocation. The firmware and native code at the bottom are inaccessible
 through guest mappings. The linker rejects an image reaching the loader.
-All offsets below are in native physical bytes, ends exclusive.
+The table covers the two-bank PC. All offsets are native physical bytes
+with exclusive ends.
 
 | Start | End | Owner |
 |---|---|---|
 | `0x00001000` | `0x00180000` | RV32 firmware, including both BIOS images |
 | `0x00180000` | `0x00190000` | Config, replay, PS/2 script, output and counters |
-| `0x00190000` | `0x00600000` | Bounded heap, devices, [translation cache](CODE_CACHE.md) and watches |
-| `0x00600000` | `0x00700000` | Downward stack, filled with a diagnostic pattern in simulation |
+| `0x00190000` | `0x00640000` | Bounded heap, devices, [translation cache](CODE_CACHE.md) and watches |
+| `0x00640000` | `0x00700000` | Downward stack, filled with a diagnostic pattern in simulation |
 | `0x00700000` | `0x00800000` | VGA storage, direct data grants only |
 | `0x00800000` | End of RAM | Guest RAM, including PC holes and shadow memory |
 
@@ -107,6 +108,13 @@ The PC harness bounds the full memory image with `--ram-mib N`, default
 bytes touched. The final RGBA comparison reuses the heap after dropping
 the JIT. Frozen disk overlays live on the storage side of the
 [native word port](../firmware/pc.rs) at `0x80000000`.
+
+The [Nano PC](../board/nano20/README.md) keeps the same firmware and
+config addresses. Its heap ends at `0x002a0000`. The 384 KiB stack
+ends at `0x00300000`, followed by 1 MiB of VGA storage and guest RAM
+at `0x00400000`. The default image is 8 MiB. Only after the final
+CPU and memory observation does the renderer consume the machine and
+reuse guest RAM for the RGBA frame. Execution cannot resume from it.
 
 The direct-kernel fixture retains a separate 512 MiB simulation image
 for TinyCore, long boundary traces and the C study firmware. Its guest

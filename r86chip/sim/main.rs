@@ -17,7 +17,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None | Some("--help") => {
             println!(
                 "r86chip-sim machine FIRMWARE.elf IMAGE_DIRECTORY RV_STEPS WALL_SECONDS [--profile] [--dump-guest] [--tlb-stats] [--cache-stats]\n\
-                 r86chip-sim native RAM_IMAGE.bin\n\
+                 r86chip-sim native RAM_IMAGE.bin [--one-bank]\n\
                  Executes RV32IM + Zifencei + Zba + Xr86 firmware and generated code.\n\
                  Functional ISA simulation; instruction counts are not hardware cycles.\n\
                  Use r86chip/experiments/tinycore.py --engine iss to prepare boot inputs."

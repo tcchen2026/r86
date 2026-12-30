@@ -157,7 +157,7 @@ pub struct Translation {
     pub wrote_accessed: bool,
     pub wrote_dirty: bool,
     pub global: bool,
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     pub(crate) recheck: [u32; 2],
 }
 
@@ -180,7 +180,7 @@ impl Translation {
             wrote_accessed,
             wrote_dirty,
             global: false,
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             recheck: [0; 2],
         }
     }
@@ -356,7 +356,7 @@ pub fn translate_detailed<B: Bus>(
 pub(crate) struct Mapping {
     pub phys: PhysAddr,
     pub global: bool,
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     recheck: [u32; 2],
 }
 
@@ -371,7 +371,7 @@ pub(crate) fn translate_access<B: Bus>(
     Ok(Mapping {
         phys: walk.phys,
         global: walk.global,
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         recheck: walk.recheck,
     })
 }
@@ -535,13 +535,13 @@ pub(crate) fn try_resident_data_translation<B: Bus>(
     linear: LinearAddr,
     write: bool,
 ) -> Option<BackingToken> {
-    let (_, grant) = probe_resident_data(cpu, bus, linear, write)?;
+    let (_, grant, _) = probe_resident_data(cpu, bus, linear, write)?;
     grant
 }
 
-/// Return the checked physical address and an optional page grant. Without
-/// a grant the chip can still qualify one scalar store at this address.
-/// A failed walk returns neither. Only the ordinary walker sets A/D bits,
+/// Return the checked physical address, optional page grant and global bit.
+/// Without a grant the chip can still qualify one scalar store and retain
+/// a read translation. Only the ordinary walker sets A/D bits,
 /// handles PAE or large pages and delivers faults. No device access or
 /// guest-visible write occurs here. Native GPRs and flags may be resident.
 #[cfg(all(
@@ -558,7 +558,7 @@ pub(crate) fn probe_resident_data<B: Bus>(
     bus: &mut B,
     linear: LinearAddr,
     write: bool,
-) -> Option<(PhysAddr, Option<BackingToken>)> {
+) -> Option<(PhysAddr, Option<BackingToken>, bool)> {
     let page = if cpu.cr0 & CR0_PG != 0 {
         Some(resident_page(cpu, bus, linear, write)?)
     } else {
@@ -579,7 +579,7 @@ pub(crate) fn probe_resident_data<B: Bus>(
         } else {
             bus.jit_uncached_data_source(phys, write)
         };
-        return Some((phys, grant));
+        return Some((phys, grant, global));
     };
     // A write probe already checked permissions and D. On the chip a
     // paged read must leave the first write to qualify independently,
@@ -594,18 +594,17 @@ pub(crate) fn probe_resident_data<B: Bus>(
     if writable {
         fill_cached_write_translation(cpu, bus, linear, token, priv_.is_user());
     } else if write {
-        return Some((phys, None));
+        return Some((phys, None, global));
     } else {
         cpu.fill_cached_read_translation(linear, token, priv_.is_user());
     }
+    cpu.mark_cached_translation_global(linear, global);
+    #[cfg(jit_rechecks)]
     if let Some(page) = page {
-        cpu.mark_cached_translation_global(linear, global);
-        if !cfg!(chip_jit) {
-            cpu.record_translation_recheck(linear, page.leaf, [page.pde, page.pte]);
-            cpu.translation_cache.walk_root = page.root.0 - u64::from(linear.0 >> 22) * 4;
-        }
+        cpu.record_translation_recheck(linear, page.leaf, [page.pde, page.pte]);
+        cpu.translation_cache.walk_root = page.root.0 - u64::from(linear.0 >> 22) * 4;
     }
-    Some((phys, Some(token)))
+    Some((phys, Some(token), global))
 }
 
 #[cfg(all(
@@ -622,7 +621,9 @@ pub(crate) fn probe_resident_data<B: Bus>(
 // the page-table words and backing tokens to revalidate their translations.
 #[cfg_attr(all(arm32_pm16, not(test)), allow(dead_code))]
 struct ResidentPage {
+    #[cfg(jit_rechecks)]
     root: BackingToken,
+    #[cfg(jit_rechecks)]
     leaf: BackingToken,
     pde: u32,
     pte: u32,
@@ -700,9 +701,8 @@ pub(crate) fn try_resident_fetch_translation<B: Bus>(
         .as_ref()
         .is_some_and(|p| cpu.cr4 & CR4_PGE != 0 && p.pte & (1 << 8) != 0);
     cpu.fill_fetch_cache_with_backing(linear, phys, backing, global);
-    if !cfg!(chip_jit)
-        && let Some(page) = page
-    {
+    #[cfg(jit_rechecks)]
+    if let Some(page) = page {
         cpu.record_fetch_recheck(linear, page.leaf, [page.pde, page.pte]);
         cpu.translation_cache.walk_root = page.root.0 - u64::from(linear.0 >> 22) * 4;
     }
@@ -752,7 +752,9 @@ fn resident_page<B: Bus>(
     }
     let phys = PhysAddr(u64::from((pte & PAGE_MASK) | (linear.0 & !PAGE_MASK)));
     Some(ResidentPage {
+        #[cfg(jit_rechecks)]
         root,
+        #[cfg(jit_rechecks)]
         leaf,
         pde,
         pte,
@@ -790,7 +792,7 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
             let backing = bus.cached_backing_token(translation.phys);
             // Only a successful 4 KiB non-PAE walk can publish a
             // recheck pair. An absent pair has a zero leaf.
-            #[cfg(feature = "jit")]
+            #[cfg(jit_rechecks)]
             let already_writable = translation.recheck[1] & PTE_DIRTY != 0
                 && permits_write(
                     cpu.cr0,
@@ -798,7 +800,7 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
                     translation.recheck[0] & translation.recheck[1],
                 )
                 && bus.cached_write_translation_allowed(translation.phys);
-            #[cfg(not(feature = "jit"))]
+            #[cfg(not(jit_rechecks))]
             let already_writable = false;
             if already_writable {
                 // The successful read already observed A/D and permissions for
@@ -811,16 +813,15 @@ pub(crate) fn fill_linear_translation_cache<B: Bus>(
             finish_cached_translation(cpu, bus, linear, &translation);
         }
         AccessKind::Write => {
+            let backing = bus.cached_backing_token(translation.phys);
             if bus.cached_write_translation_allowed(translation.phys) {
-                fill_cached_write_translation(
-                    cpu,
-                    bus,
-                    linear,
-                    bus.cached_backing_token(translation.phys),
-                    priv_.is_user(),
-                );
-                finish_cached_translation(cpu, bus, linear, &translation);
+                fill_cached_write_translation(cpu, bus, linear, backing, priv_.is_user());
+            } else {
+                // A code watch withholds the write grant. The ordinary
+                // RAM read still displaces the previous occupant.
+                cpu.fill_cached_read_translation(linear, backing, priv_.is_user());
             }
+            finish_cached_translation(cpu, bus, linear, &translation);
         }
         AccessKind::Execute => {}
     }
@@ -873,18 +874,18 @@ fn finish_cached_translation<B: Bus>(
     translation: &Mapping,
 ) {
     cpu.mark_cached_translation_global(linear, translation.global);
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     if translation.recheck[0] != 0 {
         let pte_addr = (translation.recheck[0] & PAGE_MASK) + ((linear.0 >> 12) & 1023) * 4;
         if let Some(token) = bus.jit_page_table_source(PhysAddr(u64::from(pte_addr))) {
             cpu.record_translation_recheck(linear, token, translation.recheck);
         }
     }
-    #[cfg(not(feature = "jit"))]
+    #[cfg(not(jit_rechecks))]
     let _ = bus;
 }
 
-#[cfg(feature = "jit")]
+#[cfg(jit_rechecks)]
 pub(crate) fn finish_fetch_translation<B: Bus>(
     cpu: &mut Cpu,
     bus: &B,
@@ -945,7 +946,7 @@ fn finish_uncached_phys_write<B: Bus>(cpu: &mut Cpu, bus: &mut B, write: mem::Ph
     }
 }
 
-fn write_probed_cached_ram_u8<B: Bus>(
+pub(super) fn write_probed_cached_ram_u8<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     backing: BackingToken,
@@ -965,7 +966,7 @@ fn write_probed_cached_ram_u8<B: Bus>(
     Ok(())
 }
 
-fn write_probed_cached_ram_u16<B: Bus>(
+pub(super) fn write_probed_cached_ram_u16<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     backing: BackingToken,
@@ -985,7 +986,7 @@ fn write_probed_cached_ram_u16<B: Bus>(
     Ok(())
 }
 
-fn write_probed_cached_ram_u32<B: Bus>(
+pub(super) fn write_probed_cached_ram_u32<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     backing: BackingToken,
@@ -1019,7 +1020,10 @@ pub(crate) fn try_cached_copy<B: Bus>(
     let Some(dst) = current_write_backing(cpu, bus, dst, 1) else {
         return false;
     };
-    bus.copy_backing_tokens(src, dst, len, width)
+    // The paged overlap path in try_movs_fast_chunk revisits both PTEs
+    // before copying. Skipping it can change the guest-visible A/D bits.
+    let overlap_width = (cfg!(feature = "esp32p4") && cpu.cr0 & CR0_PG == 0).then_some(width);
+    bus.copy_backing_tokens(src, dst, len, overlap_width)
 }
 
 pub(crate) fn try_cached_repeat<B: Bus>(
@@ -1213,7 +1217,7 @@ pub fn read_linear_u8_at_priv<B: Bus>(
 }
 
 // Device miss handling must not add saved registers to ordinary cache hits.
-#[cfg_attr(feature = "neststation", cold)]
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
 #[inline(never)]
 fn read_linear_u8_miss<B: Bus>(
     cpu: &mut Cpu,
@@ -1275,7 +1279,7 @@ pub fn read_linear_u16_at_priv<B: Bus>(
     read_linear_u16_slow(cpu, bus, linear, access, priv_, same_page)
 }
 
-#[cfg_attr(feature = "neststation", cold)]
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
 #[inline(never)]
 fn read_linear_u16_slow<B: Bus>(
     cpu: &mut Cpu,
@@ -1422,7 +1426,7 @@ pub(crate) fn read_system_descriptor<B: Bus>(
     Ok((low, read_linear_u32_at_priv(cpu, bus, next, access, priv_)?))
 }
 
-#[cfg_attr(feature = "neststation", cold)]
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
 #[inline(never)]
 fn read_linear_u32_slow<B: Bus>(
     cpu: &mut Cpu,
@@ -1518,6 +1522,31 @@ pub fn write_linear_u8_at_priv<B: Bus>(
     write_linear_u8_miss(cpu, bus, linear, value, priv_)
 }
 
+/// The one-shot store token may point at a write-only PAM shadow. Qualify
+/// the read independently and publish only a full ordinary RAM page.
+#[cfg(feature = "jit")]
+fn prepare_watched_write<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    linear: LinearAddr,
+    priv_: AccessPriv,
+    translation: &Mapping,
+    len: usize,
+) -> Option<BackingToken> {
+    let phys = translation.phys;
+    let store = bus.prepare_watched_write(phys, len)?;
+    if bus.linear_translation_cache_enabled()
+        && cpu
+            .cached_read_translation(linear, priv_.is_user())
+            .is_none()
+        && translation_cache_target_is_ram(bus, phys)
+    {
+        cpu.fill_cached_read_translation(linear, bus.cached_backing_token(phys), priv_.is_user());
+        finish_cached_translation(cpu, bus, linear, translation);
+    }
+    Some(store)
+}
+
 #[cold]
 #[inline(never)]
 fn write_linear_u8_miss<B: Bus>(
@@ -1530,7 +1559,7 @@ fn write_linear_u8_miss<B: Bus>(
     let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
     let phys = translation.phys;
     #[cfg(feature = "jit")]
-    if let Some(backing) = bus.prepare_watched_write(phys, 1) {
+    if let Some(backing) = prepare_watched_write(cpu, bus, linear, priv_, &translation, 1) {
         return write_probed_cached_ram_u8(cpu, bus, backing, value);
     }
     bus.probe_phys_write_u8(phys)?;
@@ -1631,7 +1660,7 @@ fn write_linear_u16_slow<B: Bus>(
         let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
         #[cfg(feature = "jit")]
-        if let Some(backing) = bus.prepare_watched_write(phys, 2) {
+        if let Some(backing) = prepare_watched_write(cpu, bus, linear, priv_, &translation, 2) {
             return write_probed_cached_ram_u16(cpu, bus, backing, value);
         }
         if contiguous_ram_commit(bus, phys, 2) {
@@ -1763,7 +1792,7 @@ fn write_linear_u32_slow<B: Bus>(
         let translation = translate_access(cpu, bus, linear, AccessKind::Write, priv_)?;
         let phys = translation.phys;
         #[cfg(feature = "jit")]
-        if let Some(backing) = bus.prepare_watched_write(phys, 4) {
+        if let Some(backing) = prepare_watched_write(cpu, bus, linear, priv_, &translation, 4) {
             return write_probed_cached_ram_u32(cpu, bus, backing, value);
         }
         if contiguous_ram_commit(bus, phys, 4) {
@@ -1887,12 +1916,10 @@ fn walk_non_pae<B: Bus>(
         wrote_dirty,
     )
     .with_global(cpu.cr4 & CR4_PGE != 0 && pte & (1 << 8) != 0);
-    #[cfg(feature = "jit")]
+    #[cfg(jit_rechecks)]
     let translation = {
         let mut translation = translation;
-        // The chip refills from the shared TLB or a fresh resident walk.
-        // It has no consumer of retained PTE witnesses.
-        if !cfg!(chip_jit) && cpu.translation_cache.walk_root == 0 {
+        if cpu.translation_cache.walk_root == 0 {
             if let Some(root_entry) = bus.jit_page_table_source(pde_addr) {
                 cpu.translation_cache.walk_root =
                     root_entry.0.wrapping_sub(u64::from(dir_index) * 4);

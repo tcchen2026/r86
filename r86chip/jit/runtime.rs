@@ -2,7 +2,7 @@
 //! page walks with A/D writes, devices and unsupported instructions. Refills use
 //! its side-effect-free RAM proofs; they do not export resident registers.
 //!
-//! A block is reusable at the same EIP, CS base, CS limit and executable byte.
+//! Reuse requires the same EIP, CS base, CS limit, backing and page version.
 //! Jumps and the guest return stack lease those proofs for one context. A CR3
 //! change or watched write revokes that lease. An isolated CPL switch drops
 //! the return stack and selects jump entries for the new CPL. Only arena
@@ -41,13 +41,11 @@ const SEGMENTS: [SegmentReg; 6] = [
 pub struct Stats {
     pub native_steps: u64,
     pub native_user_steps: u64,
-    pub interpreted_steps: u64,
     pub invocations: u64,
     pub compiled_blocks: u64,
     pub unsupported_entries: u64,
     pub invalidations: u64,
     pub cache_clears: u64,
-    pub revalidations: u64,
     /// Runtime exits: miss, service, tick, interpret, INVLPG, RDTSC. Services count attempts,
     /// including refills that resume the same word without a guest boundary.
     pub leaves: [u64; 6],
@@ -64,13 +62,11 @@ impl Default for Stats {
         Self {
             native_steps: 0,
             native_user_steps: 0,
-            interpreted_steps: 0,
             invocations: 0,
             compiled_blocks: 0,
             unsupported_entries: 0,
             invalidations: 0,
             cache_clears: 0,
-            revalidations: 0,
             leaves: [0; 6],
             services: [0; 5],
             unsupported: [0; 256],
@@ -90,45 +86,31 @@ struct Mapping {
 pub struct Engine {
     cache: Cache,
     heat: Box<[(u32, u8)]>,
-    /// All entries published to XJT since its last flush. Direct edges stay
-    /// on the same page. An overestimate can only cause an extra flush.
-    code_pages: Option<(u32, u32)>,
     code_epoch: u64,
     mapping: Option<Mapping>,
     alignment_check: bool,
     pub stats: Stats,
 }
 
-impl Default for Engine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 impl Engine {
-    pub fn new() -> Self {
+    pub fn new(guest_bytes: usize) -> Self {
         Self {
-            cache: Cache::new(),
+            cache: Cache::new(guest_bytes),
             heat: vec![(0, 0); HEAT].into_boxed_slice(),
-            code_pages: None,
             code_epoch: 0,
             mapping: None,
             alignment_check: false,
             stats: Stats::default(),
         }
     }
-    fn revoke_jumps(&mut self) {
-        native::flush_jumps();
-        self.code_pages = None;
-    }
     /// A cold RTL replay retains code RAM and its watches. The reset core
     /// has no jump, segment or translation proofs, so republish on entry.
     #[cfg(feature = "mcu")]
     pub(crate) fn cold_resume(&mut self) {
         self.mapping = None;
-        self.code_pages = None;
     }
-    pub(crate) fn clear(&mut self, bus: &HostBus) {
-        self.revoke_jumps();
+    pub(crate) fn clear(&mut self, cpu: &mut Cpu, bus: &HostBus) {
+        native::flush_jumps(cpu);
         native::flush_data();
         self.cache.clear();
         self.mapping = None;
@@ -137,36 +119,20 @@ impl Engine {
         self.stats.cache_clears += 1;
     }
 
-    fn publish(&mut self, cs: u32, eip: u32, pc: u32) {
-        let page = cs.wrapping_add(eip) & !4095;
-        self.code_pages = Some(
-            self.code_pages
-                .map_or((page, page), |(lo, hi)| (lo.min(page), hi.max(page))),
-        );
-        native::fill_jump(eip, pc);
-    }
-
     /// Return true if a continuation might have lost its fetch proof.
-    fn invalidate(&mut self, base: u32, mask: u32) -> bool {
+    fn invalidate(cpu: &mut Cpu, base: u32, mask: u32) -> bool {
         if mask == 0xffff_f000 {
             native::invalidate_data(base);
         } else {
             native::flush_data();
         }
-        if self
-            .code_pages
-            .is_some_and(|(lo, hi)| base <= hi && (base | !mask) >= lo)
-        {
-            self.revoke_jumps();
-            return true;
-        }
-        false
+        native::invalidate_jumps(cpu, base, mask)
     }
 
     fn sync(&mut self, cpu: &mut Cpu, bus: &HostBus) {
         if self.code_epoch != bus.jit_code_epoch() {
             self.stats.invalidations += 1;
-            self.revoke_jumps();
+            native::flush_jumps(cpu);
             self.code_epoch = bus.jit_code_epoch();
         }
         let control =
@@ -190,7 +156,7 @@ impl Engine {
                     && (old.control ^ control) & 15 == 0
             });
             if !cpl_only {
-                self.revoke_jumps();
+                native::flush_jumps(cpu);
             }
             if let Some(old) = self.mapping {
                 // XGCTX sees only the low word of the mapping epoch.
@@ -201,6 +167,11 @@ impl Engine {
                 let (start, end) = bus.chip_data_bounds();
                 native::region(start, end);
                 native::literals();
+                // Only the native-load interpreter borrows XGSVEC. The
+                // cursor interpreter leaves it with this engine until
+                // reset, when cold_resume drops the mapping.
+                #[cfg(chip_decode)]
+                native::vector(native::service as *const () as u32);
             }
             native::context(control, next.epoch as u32);
             self.mapping = Some(next);
@@ -208,7 +179,7 @@ impl Engine {
         }
         // A CPL change can retain data rows for the previous privilege.
         if let Some((base, mask)) = invalidated {
-            self.invalidate(base, mask);
+            Self::invalidate(cpu, base, mask);
         }
         if self.alignment_check != ac {
             self.alignment_check = ac;
@@ -251,6 +222,7 @@ impl Engine {
         seg!(5);
     }
 
+    #[inline(always)]
     fn lookup(&mut self, cpu: &mut Cpu, bus: &mut HostBus, eip: u32) -> Lookup {
         let segment = cpu.seg(SegmentReg::Cs);
         let cs = segment.base;
@@ -273,15 +245,10 @@ impl Engine {
             // SAFETY: the stable CodePages allocation outlives all records.
             // Machine clears the index before replacing the owner.
             if unsafe { *record.version_ptr } != record.version {
-                let offset = bus.jit_ram_offset(backing);
-                let bytes = bus.jit_code_bytes(offset, record.source_len as usize);
-                if !self.cache.prepare_reuse(slot, bytes) {
-                    return Lookup::Cold(false);
-                }
-                let (_, version, cell) = bus.jit_code_stamp(cpu, backing);
-                bus.chip_cover_code(offset, record.source_len as usize);
-                self.cache.index.revalidate(slot, version, cell);
-                self.stats.revalidations += 1;
+                // A changed callee can stale an unchanged caller's direct link.
+                // Never re-enter any old block from the retired page version.
+                self.cache.index.remove(slot);
+                return Lookup::Cold(false);
             }
             if record.address == 0 {
                 self.unsupported_backing(backing.0 as u32);
@@ -378,7 +345,7 @@ impl Engine {
                 }
                 // No native PC survives reuse. Drop old write watches too,
                 // then protect the root again before publishing any links.
-                self.revoke_jumps();
+                native::flush_jumps(cpu);
                 self.cache.clear();
                 bus.jit_release_code_pages();
                 self.code_epoch = bus.jit_code_epoch();
@@ -393,10 +360,7 @@ impl Engine {
                 backing: byte,
                 version,
                 version_ptr: cell,
-                address: 0,
-                instructions: 0,
-                source: core::ptr::null(),
-                source_len: 0,
+                ..Record::EMPTY
             };
             let Some(block) = block else {
                 self.stats.unsupported_entries += 1;
@@ -416,11 +380,7 @@ impl Engine {
                 End::Limit => 3,
             }] += 1;
             bus.chip_cover_code(start, block.source_bytes);
-            let pc = self.cache.install(
-                record,
-                &block,
-                bus.jit_code_bytes(start, block.source_bytes),
-            );
+            let pc = self.cache.install(record, &block);
             if built == 1 {
                 root = Lookup::Native(pc, block.instructions);
             }
@@ -475,9 +435,16 @@ impl Engine {
         let linear = LinearAddr(cpu.seg(seg).base.wrapping_add(offset));
         let fetch = word & 127 == 0x5b && word & (1 << 29) != 0;
         let cached = if fetch {
-            cpu.fetch_cache_lookup(linear)
-                .or_else(|| mmu::try_resident_fetch_translation(cpu, bus, linear))
-                .map(|hit| hit.backing)
+            // A split instruction can evict a different execute page.
+            // Keep the hardware invalidation. Retain the conservative
+            // page mask because the current chain can still push a
+            // return or take a local link after this refill.
+            let pages = cpu.chip_jump_pages;
+            let hit = cpu
+                .fetch_cache_lookup(linear)
+                .or_else(|| mmu::try_resident_fetch_translation(cpu, bus, linear));
+            cpu.chip_jump_pages = pages;
+            hit.map(|hit| hit.backing)
         } else if write {
             cpu.cached_current_write_translation(linear)
         } else {
@@ -495,7 +462,7 @@ impl Engine {
                 {
                     return None;
                 }
-                let (phys, grant) = mmu::probe_resident_data(cpu, bus, linear, write)?;
+                let (phys, grant, global) = mmu::probe_resident_data(cpu, bus, linear, write)?;
                 let Some(token) = grant else {
                     // Reason 4 establishes segment bounds and a single linear
                     // page. Only a plain store can finish inside the bus.
@@ -509,7 +476,7 @@ impl Engine {
                     }
                     let bytes = native::store_value(word).to_le_bytes();
                     return bus
-                        .chip_store(cpu, linear, phys, &bytes[..1 << (f & 3)])
+                        .chip_store(cpu, linear, phys, global, &bytes[..1 << (f & 3)])
                         .then_some(retry + 4);
                 };
                 token
@@ -531,7 +498,11 @@ impl Engine {
         if fetch {
             native::fill_fetch(linear.0, page);
         } else {
-            native::fill_data(linear.0, page | if write { 3 } else { 1 });
+            // A read refill may recover a live write grant for this
+            // exact backing. Never infer write permission from a read
+            // walk, a dirty PTE or a single-line write proof.
+            let writable = write || cpu.cached_current_write_translation(linear) == Some(token);
+            native::fill_data(linear.0, page | if writable { 3 } else { 1 });
         }
         Some(retry)
     }
@@ -560,7 +531,7 @@ impl Engine {
         let src = LinearAddr(native::read::<14>());
         cpu.flat_segment_access(SEGMENTS[source as usize], false)
             && (src.0 & 4095) + bytes <= 4096
-            && mmu::try_cached_copy(cpu, bus, src, dst, bytes)
+            && mmu::try_cached_copy(cpu, bus, src, dst, bytes, width)
     }
 
     fn unsupported(&mut self, cpu: &mut Cpu, eip: u32) {
@@ -594,8 +565,9 @@ impl Engine {
         mut pc: u32,
         budget: u32,
         start: u64,
-    ) -> (u64, bool) {
+    ) -> (u64, bool, Option<bool>) {
         let mut attention = false;
+        let mut cold = None;
         let flags = cpu.effective_eflags();
         // Let the interpreter observe nonquiet IF changes. A byte I/O
         // service that breaks this proof ends the invocation immediately.
@@ -606,6 +578,7 @@ impl Engine {
         };
         native::import(&cpu.regs, flags, mask);
         native::ticks(budget);
+        #[cfg(feature = "r86chip-native")]
         let old_vector = native::vector(native::service as *const () as u32);
         let (eip, completed) = loop {
             if self.cache.dirty {
@@ -624,17 +597,23 @@ impl Engine {
                         // names a patch directly; no entry or link-list search.
                         let source = unsafe { *(exit.pc as *const u32) };
                         let generation = self.cache.epoch;
-                        if let Lookup::Native(next, count) = self.lookup(cpu, bus, exit.eip) {
-                            self.publish(cs, exit.eip, next);
-                            let distance = source & 4095;
-                            if generation == self.cache.epoch
-                                && distance != 0
-                                && cs.wrapping_add(exit.eip) & !4095 == source & !4095
-                            {
-                                self.cache.link(exit.pc - distance, next, count);
+                        match self.lookup(cpu, bus, exit.eip) {
+                            Lookup::Native(next, count) => {
+                                native::fill_jump(cpu, exit.eip, next);
+                                let distance = source & 4095;
+                                if generation == self.cache.epoch
+                                    && distance != 0
+                                    && cs.wrapping_add(exit.eip) & !4095 == source & !4095
+                                {
+                                    self.cache.link(exit.pc - distance, next, count);
+                                }
+                                pc = next;
+                                continue;
                             }
-                            pc = next;
-                            continue;
+                            // The miss already counted this visit. Use the same
+                            // cold batch as a dispatch from the interpreter.
+                            Lookup::Cold(first) => cold = Some(first),
+                            Lookup::Interpret => (),
                         }
                     }
                     break (exit.eip, done);
@@ -711,13 +690,10 @@ impl Engine {
                     if exit.reason == compile::IN {
                         native::set_eax((eax & !255) | u32::from(value));
                     }
-                    // Never replay an I/O. A pending IRQ or an earlier device
-                    // deadline must end the current reservation.
-                    attention = !bus.batch_interrupts_quiet()
-                        || bus.instruction_attention_due(step)
-                        || bus
-                            .batch_attention_limit(step.wrapping_add(1), u64::from(exit.remaining))
-                            .is_some_and(|(n, _)| n < u64::from(exit.remaining));
+                    // The reservation already ends at the next event.
+                    // HostBus raises attention when I/O moves it earlier.
+                    attention =
+                        bus.instruction_attention_due(step) || !bus.batch_interrupts_quiet();
                     if attention || done == budget {
                         break (unsafe { *meta.add(1) }, done);
                     }
@@ -751,7 +727,7 @@ impl Engine {
                         let (base, mask) = cpu
                             .take_jit_invalidated_range()
                             .expect("missing INVLPG range");
-                        resume &= !self.invalidate(base, mask);
+                        resume &= !Self::invalidate(cpu, base, mask);
                     }
                     if !resume {
                         break (unsafe { *meta.add(1) }, done);
@@ -773,17 +749,18 @@ impl Engine {
                 other => panic!("unexpected chip leave {other:#x} at {:#x}", exit.pc),
             }
         };
+        #[cfg(feature = "r86chip-native")]
         native::vector(old_vector);
         let flags = native::export(&mut cpu.regs);
         cpu.eip = eip;
         cpu.jit_commit_flags(flags);
         cpu.advance_tsc(u64::from(completed));
-        cpu.chip_counts.completed += u64::from(completed);
+        cpu.chip_counts.attempts = cpu.chip_counts.attempts.wrapping_add(u64::from(completed));
         self.stats.native_steps += u64::from(completed);
         if cpu.cpl() == 3 {
             self.stats.native_user_steps += u64::from(completed);
         }
-        (u64::from(completed), attention)
+        (u64::from(completed), attention, cold)
     }
 
     #[inline(never)]
@@ -794,7 +771,7 @@ impl Engine {
         start: u64,
         budget: u64,
     ) -> BatchResult {
-        bus.sync_ioram(cpu);
+        Interpreter::begin_chip_batch(cpu, bus);
         let mut ran = 0;
         while ran < budget {
             let mut step = start.wrapping_add(ran);
@@ -802,18 +779,21 @@ impl Engine {
             let eligible = cpu.jit_code_eligible() && !cpu.interrupt_shadow();
             let mut cold = None;
             if eligible {
-                self.sync(cpu, bus);
                 match self.lookup(cpu, bus, cpu.eip) {
                     Lookup::Native(pc, length) => {
                         let (limit, attention) = bus
                             .batch_attention_limit(step, remaining)
                             .unwrap_or((1, false));
                         if u64::from(length) <= limit {
-                            self.publish(cpu.seg(SegmentReg::Cs).base, cpu.eip, pc);
+                            // Lookup uses the live software mapping and code
+                            // version. Only publish accumulated changes when
+                            // entering bank 1, before installing its first jump.
+                            self.sync(cpu, bus);
+                            native::fill_jump(cpu, cpu.eip, pc);
                             bus.begin_instruction(step, cpu.tsc());
                             cpu.begin_instruction();
                             cpu.segment_override = None;
-                            let (count, io_attention) = self.execute(
+                            let (count, io_attention, handoff) = self.execute(
                                 cpu,
                                 bus,
                                 pc,
@@ -834,6 +814,7 @@ impl Engine {
                             if ran == budget {
                                 break;
                             }
+                            cold = handoff;
                         } else {
                             cold = Some(false);
                         }
@@ -844,6 +825,7 @@ impl Engine {
             }
             // A short budget cannot pay for a whole block. Stop at the
             // next transfer, including on the repeated visits of a cold loop.
+            let remaining = budget - ran;
             let batch = match cold {
                 Some(true) => Interpreter::run_batch(cpu, bus, step, remaining.min(FIRST_BATCH)),
                 Some(false) => {
@@ -853,7 +835,6 @@ impl Engine {
                 None => Interpreter::run_ineligible(cpu, bus, step, remaining),
             };
             ran += batch.ran;
-            self.stats.interpreted_steps += batch.ran;
             if !matches!(batch.stop, BatchStop::Budget) {
                 return BatchResult {
                     ran,

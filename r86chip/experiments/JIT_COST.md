@@ -2,10 +2,11 @@
 
 Run the [native checks](../README.md#checks) and
 [Windows workloads](B1_JIT.md) on identical binaries before interpreting
-clocks. Report both logic and memory. The current data is simulation
-and a timing probe. See the [paired Windows results](#paired-32-mib-results)
-and [framebuffer measurements](#framebuffer-visibility). Board throughput
-and ASIC timing remain unknown.
+clocks. Report both logic and memory. This page records simulation
+and a three-pin timing probe. See the [paired Windows results](#paired-32-mib-results)
+and [framebuffer measurements](#framebuffer-visibility). Use the
+[Console measurements](../board/tang138/README.md) for physical board results.
+ASIC timing remains unknown.
 
 ## Fit on GW5AST-138C
 
@@ -65,8 +66,7 @@ core, caches, prediction, all guest tables and the native ports.
 | Train JAL through the commit port | 86 | 11,819 | 3,309 | 325 | 80.24 |
 | Train JAL through the commit port | 87 | 11,839 | 3,309 | 325 | 79.73 |
 
-The larger of the last two results uses 78.93% of the [core budget](../README.md),
-leaving 3,161 routed sites. The 325 BSRAMs leave 15 on this device.
+The last two probes use up to 11,839 routed sites and 325 of 340 BSRAMs.
 Mapped primitives alone omit packing and the timing fixture. The probe
 registers the inputs and observes the outputs. It excludes external RAM
 calibration, storage, display, I/O bridges and board startup. All builds

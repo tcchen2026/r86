@@ -57,6 +57,70 @@ fn calculate(c: &mut Core, m: &mut Memory, modrm: u32, start: u32) -> (u32, u32)
 }
 
 #[test]
+fn cursor_ea16_wraps_reads_both_displacements_and_selects_ss_only_for_bp() {
+    let mut m = Memory::new(0x20000);
+    let mut c = Core::one_bank(0x1000);
+    c.x[9] = 0x8000;
+    issue(&mut c, &mut m, word(2, 0, 9, 0));
+    regs(&mut m, &[1, 2, 3, 0x12fffe, 5, 0xffff8002, 5, 9]);
+    c.x[1] = 0x100;
+    c.x[2] = 0x8103;
+    c.x[3] = 2;
+    issue(&mut c, &mut m, 0x53 | 3 << 12 | 1 << 15 | 2 << 20);
+    issue(&mut c, &mut m, 0x53 | 4 << 12 | 3 << 15);
+    m.write(0x8203, &[0xf0, 0x1f]).unwrap();
+    c.x[11] = 0x100;
+    for mode in 0..3 {
+        for rm in 0..8 {
+            c.x[10] = (mode << 6) | 0x38 | rm;
+            let base: u32 = [3, 7, 0x8007, 0x800b, 5, 9, 0x8002, 0xfffe][rm as usize];
+            let (offset, n, ss) = match (mode, rm) {
+                (0, 6) => (0x1ff0, 2, false),
+                (0, _) => (base, 0, matches!(rm, 2 | 3)),
+                (1, _) => (base.wrapping_sub(16), 1, matches!(rm, 2 | 3 | 6)),
+                _ => (base + 0x1ff0, 2, matches!(rm, 2 | 3 | 6)),
+            };
+            issue(&mut c, &mut m, word(0, 10, 10, 11) | 2 << 25);
+            issue(&mut c, &mut m, word(1, 12, 0, 0));
+            assert_eq!((c.x[10], c.x[12]), (offset & 65535, n * 2 + u32::from(ss)));
+        }
+    }
+}
+
+#[test]
+fn cursor_ea32_rereads_sib_and_rejects_incomplete_spans_before_registers() {
+    let mut m = Memory::new(0x20000);
+    let mut c = Core::new(0x1000);
+    regs(&mut m, &[4, 3, 0, 0x100, 0x200, 0x300, 0, 0]);
+    c.x[9] = 0x8000;
+    c.x[1] = 0x100;
+    c.x[2] = 0x8efb;
+    c.x[3] = 5;
+    c.x[10] = 0x84;
+    c.x[11] = 0x100;
+    let ea = word(0, 12, 10, 11) | 3 << 25;
+    issue(&mut c, &mut m, word(2, 0, 9, 0));
+    issue(&mut c, &mut m, 0x53 | 3 << 12 | 1 << 15 | 2 << 20);
+    issue(&mut c, &mut m, 0x53 | 4 << 12 | 3 << 15);
+    for (sib, offset, info) in [(0x8c, 0x208, 11), (0x23, 0xfc, 10)] {
+        m.write(0x8ffb, &[sib, 0xfc, 0xff, 0xff, 0xff]).unwrap();
+        issue(&mut c, &mut m, ea);
+        assert_eq!((c.x[12], c.ea_info), (offset, info));
+    }
+    c.x[9] = 0x20000;
+    issue(&mut c, &mut m, word(2, 0, 9, 0));
+    c.x[11] += 1;
+    c.ea_info = 9;
+    issue(&mut c, &mut m, ea);
+    assert_eq!((c.x[12], c.ea_info), (0xfc, u32::MAX));
+    c.x[11] -= 1;
+    c.ea_info = 5;
+    let fault = step(&mut c, &mut m, ea).unwrap();
+    assert_eq!((fault.cause, fault.value), (Cause::LoadAccess, 0x2000c));
+    assert_eq!((c.x[12], c.ea_info), (0xfc, 5));
+}
+
+#[test]
 fn all_memory_modrm_sib_forms_have_correct_offset_length_and_default_segment() {
     // Distinct values make every register/scale visible, including u32 wrap.
     let values = [

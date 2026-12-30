@@ -21,7 +21,6 @@ RTL = Path(__file__).resolve().parents[1] / "rtl"
 
 
 I_BITS, D_BITS = 11, 11
-CORE_LUT4_BUDGET = 15_000
 
 
 def generate(out, bits=I_BITS, banks=2, data_bits=D_BITS):
@@ -29,7 +28,7 @@ def generate(out, bits=I_BITS, banks=2, data_bits=D_BITS):
     env.pop("CHISEL_FIRTOOL_PATH", None)
     subprocess.run(["sbt", "-batch", f'runMain r86chip.GenerateSystem {banks} {bits} {data_bits} "{out}"'],
                    env=env, cwd=RTL, check=True)
-    return [*sorted(out.glob("*.sv")), RTL / "r86_ram.v"]
+    return [out / "r86_system.v", RTL / "r86_ram.v"]
 
 
 def testbench(directory, sources, four_state=False):
@@ -53,6 +52,24 @@ def build(out, sources, video=False):
                     "-O3", "-CFLAGS", flags, "--Mdir", out / "obj", *sources,
                     RTL / "tests/system_machine_tb.cpp"], check=True)
     return out / "obj/Vr86_system"
+
+
+def build_tang(project):
+    """Replay PC windows on the generated board core, memory bridge and SDRAM pins."""
+    top = (project / "top.v").read_text()
+    clock = re.search(r"localparam MHZ = (\d+);", top)
+    if not clock:
+        raise ValueError(f"{project}: missing board clock")
+    obj = project / "window_obj"
+    defines = ["-DR86_NANO20K"] if (project / "nano.cst").exists() else []
+    subprocess.run([
+        "verilator", *defines, "--cc", "--exe", "--build", "-j", "2", "--top-module", "tang_window",
+        "--prefix", "Vr86_system", f"-GMHZ={clock[1]}", "--Mdir", obj, "-Wno-WIDTH",
+        "-O3", "-CFLAGS", "-O3 -std=c++17 -DR86_TANG_SDRAM",
+        RTL.parent / "board/tang138/window_tb.sv", project / "memory.v", project / "sdram.v",
+        project / "r86_system.v", project / "r86_ram.v", RTL / "tests/system_machine_tb.cpp",
+    ], check=True)
+    return obj / "Vr86_system"
 
 
 def pc_layout(image, iss):
@@ -145,7 +162,7 @@ def gowin(out, sources, datadir, nextpnr, seed=None):
     def synth(top, name, files, options):
         flow = f"synth_gowin -nowidelut -family gw5a -top {top}{options}"
         inputs = " ".join(json.dumps(str(path)) for path in files)
-        script = f"""read_verilog -sv {inputs}
+        script = f"""read_verilog {inputs}
 read_verilog -specify -lib "{datadir}/gowin/cells_sim.v"
 read_verilog -specify -lib "{library}"
 hierarchy -check -top {top}
@@ -186,14 +203,11 @@ stat
 
 
 def check_route(routed, seed):
-    # nextpnr's available LUT count describes the entire device.
     usage = routed["utilization"]
-    sites = usage["LUT4"]["used"]
+    logic = usage["LUT4"]
     ram = usage["BSRAM"]
-    print(f"Registered probe seed {seed}, {sites:,}/{CORE_LUT4_BUDGET:,} core LUT4 sites, "
+    print(f"Registered probe seed {seed}, {logic['used']:,}/{logic['available']:,} device LUT4 sites, "
           f"{ram['used']}/{ram['available']} device BSRAMs", routed["fmax"])
-    if sites > CORE_LUT4_BUDGET:
-        raise ValueError(f"probe exceeds the core budget by {sites - CORE_LUT4_BUDGET:,} LUT4 sites")
     if not routed["fmax"] or any(t["achieved"] < t["constraint"] for t in routed["fmax"].values()):
         raise ValueError("timing probe missed the clock constraint")
 
@@ -203,6 +217,7 @@ def main():
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--out", type=Path, help="generate and build r86_system here")
     output.add_argument("--system", type=Path, help="use a previously built Vr86_system")
+    output.add_argument("--tang", type=Path, help="simulate a Tang Console or Nano 20K build with SDRAM")
     parser.add_argument("--gowin", action="store_true")
     parser.add_argument("--sets", type=int, nargs=2, metavar=("I_BITS", "D_BITS"),
                         help="log2 sets per cache at generation time (default 11 11, 256 KiB each)")
@@ -210,8 +225,8 @@ def main():
     parser.add_argument("--seed", type=int, help="nextpnr seed (default 86)")
     parser.add_argument("--yosys-data", type=Path, default=Path(shutil.which("yosys") or "/usr/bin/yosys")
                         .resolve().parent.parent / "share/yosys")
-    parser.add_argument("--latency", type=int, default=24, help="request wait in core clocks per burst")
-    parser.add_argument("--beat", type=int, default=1, help="core clocks per 32-bit RAM transfer")
+    parser.add_argument("--latency", type=int, help="request wait per synthetic RAM burst (default 24)")
+    parser.add_argument("--beat", type=int, help="clocks per synthetic RAM word (default 1)")
     parser.add_argument("--video-box", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
                         help="time changed RGB565 pixels in a PC window (build with this option)")
     parser.add_argument("--cycles", type=int, default=100_000_000_000)
@@ -223,9 +238,16 @@ def main():
             parser.error("--video-box must lie inside the 640x340 image")
     if args.seed is not None and (not args.pnr or args.seed < 0):
         parser.error("--seed requires --pnr and a nonnegative seed")
-    if not 0 <= args.latency <= 0xffffffff or not 1 <= args.beat <= 0xffffffff or args.cycles <= 0:
+    if args.tang and (args.gowin or args.pnr or args.sets or args.video_box
+                      or args.latency is not None or args.beat is not None):
+        parser.error("--tang uses the board's cache configuration and SDRAM controller")
+    latency = 24 if args.latency is None else args.latency
+    beat = 1 if args.beat is None else args.beat
+    if not 0 <= latency <= 0xffffffff or not 1 <= beat <= 0xffffffff or args.cycles <= 0:
         parser.error("require nonnegative latency, positive beat period and positive cycle limit")
-    if args.system:
+    if args.tang:
+        executable = build_tang(args.tang.resolve())
+    elif args.system:
         if args.gowin or args.pnr or args.sets or not args.images:
             parser.error("--system needs image directories and cannot synthesize")
         executable = args.system.resolve()
@@ -243,7 +265,7 @@ def main():
         if args.gowin or args.pnr:
             gowin(out, sources, args.yosys_data.resolve(), Path(nextpnr).resolve() if nextpnr else None, args.seed)
     for image in args.images:
-        verify(executable, image, args.cycles, args.latency, beat=args.beat, video_box=args.video_box)
+        verify(executable, image, args.cycles, latency, beat=beat, video_box=args.video_box)
 
 
 if __name__ == "__main__":

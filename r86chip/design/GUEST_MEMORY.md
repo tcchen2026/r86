@@ -29,7 +29,12 @@ The data table and [jump table](CODE_CACHE.md) can retain entries
 tagged with the original CPL. A data fill or
 INVLPG replaces or revokes the indexed row even when a different CPL is
 active. Consume pending invalidations independently of the CPL change.
-The [interpreter scope](../interp/native.rs) still flushes at entry.
+The [two-bank interpreter](../interp/probe.rs) switches the CPL field
+at a supervisor/user transition without changing the mapping identity.
+Mark every segment dirty for the next translated entry, even if the
+interpreter returns to the original CPL first. Nano flushes data on a
+supervisor/user transition. The optional [native-load scope](../interp/native.rs)
+flushes at entry.
 
 For the PC, the data window starts one MiB before RAM. Only
 [direct_page](../../src/devices/vga.rs) can grant a whole video page.
@@ -56,9 +61,11 @@ all video storage. A device grant cannot authorize a code watch.
 ## Read and write lifetime
 
 Use the shared [MMU](../../src/x86/mmu.rs) grants before trying a
-side-effect-free resident walk. A paged read publishes read permission
-only. Even a dirty PTE may have its accessed bit cleared by the guest
-before a later write. The write must still qualify independently.
+side-effect-free resident walk. The chip walks current page tables on
+a software miss. It omits the saved PDE/PTE copies used by backends
+that revalidate old translations (`jit_rechecks`). A read service publishes read permission
+only in the hardware table. A later write needs the shared write grant
+or its own walk. A guest can clear A even on a dirty PTE.
 
 A read-modify-write requires both rights before the first read. With a
 live read-only grant a newer PTE may name another page. Leave that
@@ -75,9 +82,17 @@ agrees with the write walk, XTFILL.D can preserve page reads and allow
 writes wholly inside the first such range. The software TLB keeps its
 read-only entry. This limited permission cannot extend to VGA or across a
 range boundary. The next data fill, XTINVAL, context change or translation
-flush clears it. Before adding any [code dependency](CODE_CACHE.md), including a
-negative entry or a revalidated block, firmware invalidates the last
-such linear address. This also handles physical aliases.
+flush clears it. Before adding any [code dependency](CODE_CACHE.md), even a
+negative entry, firmware invalidates the last such linear address. This
+also handles physical aliases.
+
+A watched RAM store retains an independently qualified read translation
+with the page's global bit. This displaces a different page in the same
+slot. Dropping the read grant or retaining the old page can change
+whether a later read sets A again. The one-shot store pointer alone
+proves no read access, especially on write-only PAM shadows.
+The [firmware tests](../experiments/jit_checks.py) cover both cases in
+`watched-write-read` and `watched-write-collision`.
 
 See [memory tests](../sim/guest_memory_tests.rs),
 [translation tests](../sim/tlb_tests.rs), [fresh-byte tests](../sim/ea_tests.rs)

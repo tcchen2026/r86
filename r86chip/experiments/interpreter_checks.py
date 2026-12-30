@@ -96,7 +96,8 @@ def wide_fetch_lanes():
     return "\n".join(source + ["dec ecx", "jnz again", "jmp success"]) + "\n"
 
 
-RMW_FAULT = """
+def rmw_fault(instruction, status, result):
+    return interrupt_tables(14, "fault_handler") + PAGING + f"""
     mov dword [0x5800], 0xa001
     mov dword [0xa000], 0x7fffffff
     mov eax, cr0
@@ -105,13 +106,13 @@ RMW_FAULT = """
     push dword 0x47
     popfd
 faulting:
-    add dword [0x600000], byte 1
+    {instruction}
     pushfd
     pop eax
     and eax, 0x8d5
-    cmp eax, 0x894
+    cmp eax, {status}
     jne fail
-    cmp dword [0x600000], 0x80000000
+    cmp dword [0x600000], {result}
     jne fail
     cmp dword [0x10000], 1
     jne fail
@@ -229,6 +230,17 @@ def flags_cases():
                                f"cmp edx, {status | control}", "jne fail"]
         source += ["push dword 0x3cd7", "popfd", f"shl {reg}, 0", "pushfd", "pop edx",
                    "and edx, 0x3cd5", "cmp edx, 0x3cd5", "jne fail"]
+    # CL masking, narrow lanes and counts at or beyond the operand width.
+    for op, count, result, status in (
+        ("shr ah", 8, 0x81ff0081, 0x45),
+        ("sar ax", 31, 0x81ffffff, 0x85),
+        ("shl ax", 16, 0x81ff0000, 0x845),
+        ("shl eax", 31, 0x80000000, 0x884),
+        ("shr eax", 32, 0x81ff8181, 0x8d5),
+    ):
+        source += ["mov eax, 0x81ff8181", f"mov cl, {count}", "push dword 0xcd7", "popfd",
+                   f"{op}, cl", "pushfd", "pop edx", f"cmp eax, {result}", "jne fail",
+                   "and edx, 0xcd5", f"cmp edx, {status | 0x400}", "jne fail"]
     return "\n".join(source) + "\njmp success\n"
 
 
@@ -320,6 +332,35 @@ DATA_REMAP = """
 
 CASES = dict(SHARED_CASES)
 CASES.update({
+    "lock-size-prefix-order": interrupt_tables(6, "lock_fault_handler") + """
+        ; Check both prefix orders and a failed register destination.
+        ; A following unlocked instruction must not inherit LOCK.
+        mov edi, 0x10000
+        mov dword [edi], 0x1234ffff
+        db 0x66, 0xf0, 0x83, 0x07, 0x01   ; lock add word [edi], 1
+        cmp dword [edi], 0x12340000
+        jne fail
+        db 0xf0, 0x66, 0x0f, 0xba, 0x2f, 0x0f   ; lock bts word [edi], 15
+        cmp dword [edi], 0x12348000
+        jne fail
+        mov eax, 0x1234ffff
+        xor ebx, ebx
+    lock_invalid:
+        db 0x66, 0xf0, 0x83, 0xc0, 0x01   ; lock add ax, 1
+    lock_after:
+        inc eax
+        cmp eax, 0x12350000
+        jne fail
+        cmp ebx, 1
+        jne fail
+        jmp success
+    lock_fault_handler:
+        cmp dword [esp], lock_invalid
+        jne fail
+        inc ebx
+        mov dword [esp], lock_after
+        iretd
+    """,
     "tsc-observation-order": interrupt_tables(6, "tsc_fault_handler") + """
         ; Independent expected timestamps, including high-word/full wrap,
         ; WRMSR within a batch, an I/O boundary, a fault and partial REP work.
@@ -527,7 +568,8 @@ CASES.update({
         add esp, 4
         iretd
     """,
-    "rmw-write-fault": interrupt_tables(14, "fault_handler") + PAGING + RMW_FAULT,
+    "rmw-write-fault": rmw_fault("add dword [0x600000], byte 1", 0x894, 0x80000000),
+    "rmw-shift-fault": rmw_fault("shl dword [0x600000], 1", 0x880, 0xfffffffe),
     "immediate-fetch-before-rmw": interrupt_tables(14, "fault_handler") + PAGING + IMMEDIATE_FETCH_FAULT,
     "rep-completion": """
         cld
@@ -538,6 +580,24 @@ CASES.update({
         cmp ecx, 0
         jne fail
         cmp dword [0x28c9c], 0x12345678
+        jne fail
+        ; The last repeat prefix selects the condition even around a
+        ; size override. The next scalar SCAS must not inherit REP.
+        mov edi, 0x20000
+        mov ecx, 3
+        db 0xf2, 0x66, 0xf3, 0xaf   ; repe scasw, match then mismatch
+        cmp ecx, 1
+        jne fail
+        cmp edi, 0x20004
+        jne fail
+        mov ecx, 3
+        db 0x66, 0xf3, 0xf2, 0xaf   ; repne scasw, first word matches
+        cmp ecx, 2
+        jne fail
+        scasb
+        cmp ecx, 2
+        jne fail
+        cmp edi, 0x20007
         jne fail
         jmp success
     """,
@@ -795,7 +855,14 @@ def main():
             else:
                 assert report["tlb_lookups"] == 0, report
                 assert report["xld_ops"] == report["xld_hits"] == 0, report
-                assert report["xea_ops"] == report["xea_hits"] == 0, report
+                # The flags build also uses XWEA through the instruction
+                # window. Only the software decoder must avoid it entirely.
+                if primitives == 0:
+                    assert report["xea_ops"] == report["xea_hits"] == 0, report
+                elif name == "ea-fresh-sib-pop-esp":
+                    assert report["xea_hits"] >= 64, report
+            if name == "lock-size-prefix-order":
+                assert report["x86_fault_attempts"] == 1, report
             if name == "guest-load-segment-change":
                 assert report["x86_fault_attempts"] == 1, report
                 if primitives == 1:
@@ -812,7 +879,8 @@ def main():
             if name == "task-trap-completion":
                 assert report["x86_fault_attempts"] == 0, report
                 assert report["x86_steps"] == report["x86_completed"], report
-            if name in ("precise-page-fault", "cross-page-fetch", "rmw-write-fault", "cr0-wp-change", "cpl-supervisor-proof"):
+            if name in ("precise-page-fault", "cross-page-fetch", "rmw-write-fault", "rmw-shift-fault",
+                        "cr0-wp-change", "cpl-supervisor-proof"):
                 assert report["x86_fault_attempts"] == 1, report
             if name == "immediate-fetch-before-rmw":
                 assert report["x86_fault_attempts"] == 2, report

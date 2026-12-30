@@ -486,6 +486,15 @@ impl Machine {
         ))
     }
 
+    /// End execution before reusing guest RAM for the monitor's RGBA frame.
+    /// VGA has independent backing and reads no guest RAM during rendering.
+    #[cfg(all(chip_jit, feature = "tang-nano20k", not(feature = "host")))]
+    pub fn into_chip_frame(self, len: usize) -> &'static mut [u8] {
+        let frame = &mut self.bus.ram[..len];
+        self.bus.vga.render_rgba(frame).unwrap();
+        frame
+    }
+
     fn boot_reload_is_external(&self) -> bool {
         #[cfg(not(feature = "host"))]
         if matches!(self.boot_image, Some(BootImage::Preloaded)) {
@@ -1383,6 +1392,10 @@ impl Machine {
 
     #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
     pub fn set_chip_jit_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        #[cfg(feature = "tang-nano20k")]
+        if enabled {
+            return Err("the Nano 20K core has one register bank".into());
+        }
         #[cfg(feature = "r86chip-native")]
         if enabled {
             return Err(
@@ -1400,7 +1413,7 @@ impl Machine {
             );
         }
         self.clear_jit_code()?;
-        self.chip_jit = enabled.then(crate::chipjit::runtime::Engine::new);
+        self.chip_jit = enabled.then(|| crate::chipjit::runtime::Engine::new(self.ram().len()));
         Ok(())
     }
 
@@ -1478,7 +1491,7 @@ impl Machine {
         }
         #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
         if let Some(jit) = &mut self.chip_jit {
-            jit.clear(&mut self.bus);
+            jit.clear(&mut self.cpu, &self.bus);
         }
         #[cfg(any(a64_jit, rv32_jit, all(feature = "jit", target_arch = "arm")))]
         if let Some(jit) = &mut self.jit {
@@ -1803,7 +1816,9 @@ fn run_steps_no_trace_no_perf<const YIELD_SERIAL: bool>(
             Interpreter::run_batch(cpu, bus, *step, budget - ran)
         };
         #[cfg(all(feature = "r86chip", target_arch = "riscv32"))]
-        let batch = if let Some(jit) = chip_jit.as_deref_mut() {
+        let batch = if !cfg!(feature = "tang-nano20k")
+            && let Some(jit) = chip_jit.as_deref_mut()
+        {
             jit.run_batch(cpu, bus, *step, budget - ran)
         } else {
             Interpreter::run_batch(cpu, bus, *step, budget - ran)
@@ -2950,7 +2965,7 @@ impl HostBus {
             }
             // firmware_with_ram fixes both legacy windows. A crossing or
             // BAR overlay must still split instead of becoming a RAM grant.
-            if cfg!(feature = "neststation") && self.firmware_mode {
+            if cfg!(any(feature = "neststation", chip_jit)) && self.firmware_mode {
                 if addr.0 >= 0x000a_0000 && end <= 0x000c_0000 {
                     return PhysRegionKind::Mmio;
                 }
@@ -3367,6 +3382,7 @@ impl HostBus {
     }
 
     #[cfg(feature = "jit")]
+    #[inline]
     pub(crate) fn jit_rechecks_enabled(&self) -> bool {
         // PCI framebuffer decode may overlay ordinary RAM. Decline comparison
         // witnesses while any such overlay is possible; the shared walker owns
@@ -3479,6 +3495,7 @@ impl HostBus {
         cpu: &mut Cpu,
         linear: LinearAddr,
         phys: PhysAddr,
+        global: bool,
         bytes: &[u8],
     ) -> bool {
         let Some(token) = self.jit_page_table_source(phys) else {
@@ -3498,10 +3515,16 @@ impl HostBus {
         self.ram[start..end].copy_from_slice(bytes);
         // disjoint checked every touched 64-byte line. Never replace a
         // live read translation with a different PTE seen by the write.
-        if cpu.cached_current_read_translation(linear) == Some(token) {
-            self.chip_write_line = Some(linear);
-            crate::chipjit::native::fill_data(linear.0, (token.0 as u32 & !4095) | 9);
+        match cpu.cached_current_read_translation(linear) {
+            Some(read) if read != token => return true,
+            Some(_) => {}
+            None => {
+                cpu.fill_cached_read_translation(linear, token, cpu.cpl() == 3);
+                cpu.mark_cached_translation_global(linear, global);
+            }
         }
+        self.chip_write_line = Some(linear);
+        crate::chipjit::native::fill_data(linear.0, (token.0 as u32 & !4095) | 9);
         true
     }
 
@@ -3568,6 +3591,63 @@ impl HostBus {
         #[cfg(not(feature = "jit"))]
         let _ = written;
         true
+    }
+
+    /// # Safety
+    /// Both ranges are plain, live, nonoverlapping storage for all len bytes.
+    #[cfg_attr(chip_decode, inline(never))]
+    #[cfg_attr(not(chip_decode), inline(always))]
+    unsafe fn copy_disjoint(src: *const u8, dst: *mut u8, len: usize) {
+        #[cfg(chip_decode)]
+        let (src, dst, len) = {
+            // The chip can read unaligned words. Keep the stores aligned
+            // and copy a cache line at a time even when the alignments differ.
+            let mut at = 0;
+            if len >= 32 {
+                while (dst as usize + at) & 3 != 0 {
+                    unsafe { *dst.add(at) = *src.add(at) };
+                    at += 1;
+                }
+                while len - at >= 32 {
+                    unsafe { core::ptr::copy_nonoverlapping(src.add(at), dst.add(at), 32) };
+                    at += 32;
+                }
+            }
+            unsafe { (src.add(at), dst.add(at), len - at) }
+        };
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+
+    // Both callers have already granted a whole number of guest units.
+    // A fixed-size element keeps REP STOS out of the per-unit memcpy path.
+    fn fill_units(out: &mut [u8], width: u8, value: u32) {
+        // One RV32 word pattern covers all three widths. Use the original
+        // element width for the tail and for unaligned destinations.
+        #[cfg(chip_decode)]
+        let out = if out.len() >= 32 && out.as_ptr().cast::<u32>().is_aligned() {
+            let word = match width {
+                1 => u32::from(value as u8) * 0x0101_0101,
+                2 => u32::from(value as u16) * 0x0001_0001,
+                4 => value,
+                _ => unreachable!(),
+            };
+            let (lines, tail) = out.as_chunks_mut::<32>();
+            for line in lines {
+                line.as_chunks_mut::<4>().0.fill(word.to_le_bytes());
+            }
+            tail
+        } else {
+            out
+        };
+        match width {
+            1 => out.fill(value as u8),
+            2 => out
+                .as_chunks_mut::<2>()
+                .0
+                .fill((value as u16).to_le_bytes()),
+            4 => out.as_chunks_mut::<4>().0.fill(value.to_le_bytes()),
+            _ => unreachable!(),
+        }
     }
 
     fn repeat_write_len(width: u8, units: u32) -> Option<u32> {
@@ -4313,15 +4393,27 @@ impl Bus for HostBus {
         Some(self.cached_backing_token(addr))
     }
 
-    #[cfg(feature = "jit")]
-    fn jit_page_table_source(&self, addr: PhysAddr) -> Option<BackingToken> {
-        let page = PhysAddr(addr.0 & !4095);
-        if !self.jit_rechecks_enabled() || self.fast_ram_index_for_len(page, 4096).is_none() {
+    #[cfg(any(chip_decode, all(test, feature = "r86chip")))]
+    fn fetch_rom_token(&self, addr: PhysAddr) -> Option<BackingToken> {
+        let page = self.cpu_phys_range(PhysAddr(addr.0 & !4095), 4096)?;
+        if self.classify_phys_kind(page, 4096) != PhysRegionKind::Rom {
             return None;
         }
-        // This is the same fixed ordinary-RAM range proof used by bulk RAM
-        // commits. Firmware holes are excluded, and the check above excludes
-        // a relocated PCI framebuffer overlay before issuing the token.
+        // The ROM allocation stays fixed. A20, PCI and PAM remaps
+        // revoke the cursor before the next instruction fetch.
+        let ptr = self.pci.firmware.read_range(&self.ram, page.0, 4096)?;
+        Some(BackingToken(ptr as u64 + (addr.0 & 4095)))
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn jit_page_table_source(&self, addr: PhysAddr) -> Option<BackingToken> {
+        // The recheck gate excludes any PCI overlay of RAM for the
+        // whole walk. Only the fixed map needs a per-page check.
+        let page = addr.0 & !4095;
+        if !self.jit_rechecks_enabled() || !self.static_ram(page, page.checked_add(4096)?) {
+            return None;
+        }
         Some(self.cached_backing_token(addr))
     }
 
@@ -4343,11 +4435,20 @@ impl Bus for HostBus {
         }
         // A firmware stack can share a page with translated BIOS code.
         // The page-bounded store uses only the current PAM write direction.
-        if self.fast_ram_index_for_len(addr, len).is_none()
-            && (!self.pci.firmware.shadow_writes(addr.0, len)
-                || self.vga.contains_memory(addr.0, len as u32))
-        {
-            return None;
+        if self.fast_ram_index_for_len(addr, len).is_none() {
+            if !self.pci.firmware.shadow_writes(addr.0, len)
+                || self.vga.contains_memory(addr.0, len as u32)
+            {
+                return None;
+            }
+            // Firmware often reuses a translated page as its real-mode stack.
+            // Retire the page once so the ordinary PAM path can grant writes.
+            // A later code promotion revokes all writable aliases again.
+            #[cfg(chip_jit)]
+            if self.pci.firmware.shadow_reads(addr.0, len) {
+                self.jit_code_pages.as_mut()?.write(start & !4095, 4096);
+                return None;
+            }
         }
         let token = self.cached_backing_token(addr);
         let pages = self.jit_code_pages.as_mut().unwrap();
@@ -4699,14 +4800,7 @@ impl Bus for HostBus {
             self.notify_direct_write(ptr, len as usize);
             // The RAM proof or device grant owns these plain host bytes.
             let out = unsafe { core::slice::from_raw_parts_mut(ptr, len as usize) };
-            if width == 1 {
-                out.fill(value as u8);
-            } else {
-                let bytes = value.to_le_bytes();
-                for unit in out.chunks_exact_mut(width as usize) {
-                    unit.copy_from_slice(&bytes[..width as usize]);
-                }
-            }
+            Self::fill_units(out, width, value);
             return Ok(());
         }
         if self.vga.memory_fill(addr.0, width, value, units) {
@@ -4763,7 +4857,7 @@ impl Bus for HostBus {
             if let Some(from) = from {
                 // Capability qualification rejected aliases and overlap.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(from, to, len as usize);
+                    Self::copy_disjoint(from, to, len as usize);
                 }
             } else {
                 let out = unsafe { core::slice::from_raw_parts_mut(to, len as usize) };
@@ -4812,8 +4906,18 @@ impl Bus for HostBus {
         let Some(dst) = self.cpu_phys_range(dst, len) else {
             return false;
         };
-        matches!(width, 1 | 2 | 4)
-            && self.fast_ram_index_for_len(dst, len as usize).is_some()
+        let ram = self.fast_ram_index_for_len(dst, len as usize).is_some();
+        // Movable PCI I/O windows take precedence over fw_cfg in io_read_u8.
+        if port == 0x511 {
+            return width == 1
+                && self.pci.usb_port(port, width).is_none()
+                && self.pci.net_port(port).is_none()
+                && !self.ide_bus_master_contains(port, 1)
+                && (ram
+                    || (self.pci.firmware.shadow_writes(dst.0, len as usize)
+                        && self.classify_phys_kind(dst, len) == PhysRegionKind::Rom));
+        }
+        ram && matches!(width, 1 | 2 | 4)
             && self.pci.ide_port_enabled(port)
             && self.ide.read_to_slice_supported(port, len as usize)
     }
@@ -4833,6 +4937,10 @@ impl Bus for HostBus {
         let end = dst_index + len as usize;
         #[cfg(feature = "jit")]
         self.jit_backing_write(dst_index, len as usize);
+        if port == 0x511 {
+            self.fw_cfg.read_bytes(&mut self.ram[dst_index..end]);
+            return Ok(true);
+        }
         let handled = self.ide.read_to_slice(port, &mut self.ram[dst_index..end]);
         self.sync_ide_irqs();
         Ok(handled)
@@ -4930,13 +5038,16 @@ impl Bus for HostBus {
         src: BackingToken,
         dst: BackingToken,
         len: u32,
-        width: u8,
+        overlap_width: Option<u8>,
     ) -> bool {
         if Self::phys_ranges_overlap(PhysAddr(src.0), PhysAddr(dst.0), len) {
+            let Some(width) = overlap_width else {
+                return false;
+            };
             // Forward REP MOVS can read data written by an earlier element.
             // A destination less than one element ahead would overwrite
             // unread bytes of that element. Leave it to the scalar loop.
-            if !cfg!(feature = "esp32p4") || dst.0.wrapping_sub(src.0) < u64::from(width) {
+            if dst.0.wrapping_sub(src.0) < u64::from(width) {
                 return false;
             }
             // SAFETY: both tokens cover the current page-bounded run. The
@@ -4950,7 +5061,7 @@ impl Bus for HostBus {
         }
         // A writable cache grant excludes code watches and tracked tables.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.0 as *const u8, dst.0 as *mut u8, len as usize);
+            Self::copy_disjoint(src.0 as *const u8, dst.0 as *mut u8, len as usize);
         }
         true
     }
@@ -4958,14 +5069,7 @@ impl Bus for HostBus {
     fn fill_backing_token(&mut self, dst: BackingToken, width: u8, value: u32, units: u32) -> bool {
         let len = u32::from(width) * units;
         let out = unsafe { core::slice::from_raw_parts_mut(dst.0 as *mut u8, len as usize) };
-        if width == 1 {
-            out.fill(value as u8);
-        } else {
-            let bytes = value.to_le_bytes();
-            for unit in out.chunks_exact_mut(width as usize) {
-                unit.copy_from_slice(&bytes[..width as usize]);
-            }
-        }
+        Self::fill_units(out, width, value);
         true
     }
 
@@ -10364,6 +10468,52 @@ mod host_bus_tests {
 
     #[cfg(feature = "jit")]
     #[test]
+    fn jit_watched_store_displaces_a_colliding_translation() {
+        for rep in [false, true] {
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x1000, 0);
+            cpu.cr0 |= CR0_PG;
+            cpu.cr3 = 0x4000;
+            let mut bus = HostBus::new(0x10000);
+            write_ram_u32(&mut bus, 0x4000, 0x5003);
+            write_ram_u32(&mut bus, 0x4008, 0x6003);
+            write_ram_u32(&mut bus, 0x5004, 0x1003);
+            write_ram_u32(&mut bus, 0x6004, 0x9003);
+            let mut pages = crate::x86::jit::validity::CodePages::new(bus.ram.len());
+            pages.watch(1);
+            bus.jit_code_pages = Some(pages);
+            let other = LinearAddr(0x801000);
+            mmu::read_linear_u32(&mut cpu, &mut bus, other, AccessKind::Read).unwrap();
+            write_ram_u32(&mut bus, 0x6004, 0x9003);
+            cpu.set_reg(Reg32::Edi, 0x1e00);
+            cpu.set_reg(Reg32::Eax, 42);
+            cpu.set_reg(Reg32::Ecx, if rep { 8 } else { 1 });
+            bus.ram[0x1000..0x1002].copy_from_slice(&[0xf3, 0xab]);
+            assert_eq!(
+                Interpreter::step(&mut cpu, &mut bus),
+                Ok(StepOutcome::Running)
+            );
+            assert_eq!(bus.read_backing_u32(0x1e00), 42);
+            assert!(
+                cpu.cached_write_translation(LinearAddr(0x1e00), false)
+                    .is_none()
+            );
+            // An ordinary RAM store also leaves a read translation. A
+            // code watch must only withhold the writable part of the grant.
+            write_ram_u32(&mut bus, 0x5004, 0x1043);
+            assert_eq!(
+                mmu::read_linear_u32(&mut cpu, &mut bus, LinearAddr(0x1e00), AccessKind::Read)
+                    .unwrap(),
+                42
+            );
+            assert_eq!(bus.read_backing_u32(0x5004), 0x1043, "rep={rep}");
+            mmu::read_linear_u32(&mut cpu, &mut bus, other, AccessKind::Read).unwrap();
+            assert_eq!(bus.read_backing_u32(0x6004), 0x9023, "rep={rep}");
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
     fn jit_read_fill_grants_write_only_after_dirty_permission_and_code_checks() {
         use crate::x86::mmu::AccessPriv;
         for user in [false, true] {
@@ -10437,6 +10587,24 @@ mod host_bus_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_walk_rejects_framebuffer_overlays_and_wrapping_pages() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        bus.set_a20(true);
+        bus.jit_code_pages = Some(crate::x86::jit::validity::CodePages::new(bus.ram.len()));
+        let address = PhysAddr(0x7004);
+        assert!(bus.jit_page_table_source(PhysAddr(u64::MAX)).is_none());
+        assert!(bus.jit_page_table_source(address).is_some());
+        bus.io_write_u32(0xcf8, 0x8000_1010).unwrap();
+        bus.io_write_u32(0xcfc, 0).unwrap();
+        bus.io_write_u32(0xcf8, 0x8000_1004).unwrap();
+        bus.io_write_u32(0xcfc, 2).unwrap();
+        assert!(bus.jit_page_table_source(address).is_none());
+        bus.io_write_u32(0xcfc, 0).unwrap();
+        assert!(bus.jit_page_table_source(address).is_some());
     }
 
     #[cfg(feature = "jit")]
@@ -10545,8 +10713,8 @@ mod host_bus_tests {
                             _ if expected => Some(PhysAddr(0xc004)),
                             _ => None,
                         };
-                        assert_eq!(probe.map(|(phys, _)| phys), checked);
-                        let token = probe.and_then(|(_, grant)| grant);
+                        assert_eq!(probe.map(|(phys, _, _)| phys), checked);
+                        let token = probe.and_then(|(_, grant, _)| grant);
                         assert_eq!(
                             token.is_some(),
                             expected,
@@ -10840,6 +11008,46 @@ mod host_bus_tests {
                 assert_eq!(actual.cr2, if write { 0x6ffc } else { 0x7000 });
             }
         }
+    }
+
+    #[cfg(any(a64_jit, all(feature = "jit", target_arch = "arm")))]
+    #[test]
+    fn jit_call_rechecks_an_evicted_fetch_page() {
+        // Code at 1000h and 41180h uses the same fetch slot. The call
+        // must revisit the target PTE after the caller clears its A bit.
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x1000, 0);
+        cpu.set_reg(Reg32::Esp, 0x8800);
+        cpu.cr0 |= CR0_PG;
+        cpu.cr3 = 0x4000;
+        let mut bus = HostBus::new(0x10000);
+        bus.attention = false;
+        bus.next_attention_step = u64::MAX;
+        for (addr, value) in [
+            (0x4000, 0x5023),
+            (0x5004, 0x1023),
+            (0x5014, 0x5063),
+            (0x5020, 0x8063),
+            (0x5104, 0x9023),
+        ] {
+            write_ram_u32(&mut bus, addr, value);
+        }
+        bus.ram[0x1000..0x1018].copy_from_slice(&[
+            0x80, 0x25, 4, 0x51, 0, 0, 0xdf, // AND byte [5104h],0dfh
+            0xe8, 0x74, 1, 4, 0, // CALL 41180h
+            0xf6, 5, 4, 0x51, 0, 0, 0x20, // TEST byte [5104h],20h
+            0x74, 2, 0xeb, 0xe9, 0xf4, // JZ failure, JMP 1000h, HLT
+        ]);
+        bus.ram[0x9180..0x9184].copy_from_slice(&[0x43, 0x90, 0x90, 0xc3]);
+        assert_eq!(Interpreter::run_batch(&mut cpu, &mut bus, 0, 9).ran, 9);
+        assert_eq!(bus.read_backing_u32(0x5104), 0x9023);
+        assert_eq!(cpu.eip, 0x1000);
+        let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+        let batch = engine.run_batch(&mut cpu, &mut bus, 9, 9 * 512).unwrap();
+        assert_eq!(bus.read_backing_u32(0x5104), 0x9023);
+        assert_eq!(batch.ran, 9 * 512);
+        assert_eq!(cpu.reg(Reg32::Ebx), 513);
+        assert!(engine.stats.native_steps > 0);
     }
 
     #[cfg(a64_jit)]
@@ -13893,7 +14101,11 @@ mod host_bus_tests {
             assert!(!bus.phys_ram_copy_supported(dst, src, 4096));
             // The next PAM nibble is disabled.
             assert!(!bus.phys_ram_repeat_write_supported(PhysAddr(0xebfff), 2));
+            bus.io_write_u16(0x510, 0).unwrap();
+            assert!(!bus.io_read_to_ram(0x511, 1, PhysAddr(0xebfff), 2).unwrap());
+            assert_eq!(bus.io_read_to_ram(0x511, 1, dst, 4).unwrap(), writable);
             if writable {
+                assert_eq!(&bus.ram[0xe9000..0xe9004], b"QEMU");
                 bus.copy_phys_to_ram(src, dst, 4096, 1).unwrap();
                 assert_eq!(&bus.ram[0xe9000..0xea000], &[0x5a; 4096]);
                 bus.write_phys_ram_repeat(dst, 2, 0x4321, 2).unwrap();
@@ -13942,6 +14154,14 @@ mod host_bus_tests {
                 cpu.reg(Reg32::Eax),
                 if state & 1 != 0 { 0x22 } else { 0x11 }
             );
+            #[cfg(feature = "r86chip")]
+            if state & 1 == 0 {
+                let pc = 0xc8000;
+                assert!(cpu.fetch_cache_lookup(LinearAddr(pc)).is_none());
+                let token = cpu.fetch_cursor_backing_u8(pc + 1).unwrap();
+                assert_eq!(bus.read_backing_token_u8(token), 0x11);
+                assert!(cpu.fetch_cursor_backing_u8(pc + 4096).is_none());
+            }
         }
         cpu.eip = 0xfffc8000;
         assert_eq!(
@@ -14306,6 +14526,50 @@ mod host_bus_tests {
                 assert!(matches!(result, Err(mmu::Fault::Page(_))));
                 assert_eq!(cpu.cr2, 0x7000);
                 assert_eq!(bus.read_phys_u32(PhysAddr(0xe0002ffc)).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rep_movsd_revisits_both_ptes_on_miss_or_overlap() {
+        // Prime the source translation, then age its PTE. A missing
+        // destination token or overlapping backing takes the paired walk.
+        for (dst, backing) in [(0x70, 0xb000), (0x60, 0xa000)] {
+            let mut bus = HostBus::new(0x10000);
+            let mut cpu = Cpu::new();
+            cpu.enter_protected_flat(0x1000, 0);
+            cpu.cr0 |= CR0_PG;
+            cpu.cr3 = 0x4000;
+            write_ram_u32(&mut bus, 0x4000, 0x5003);
+            write_ram_u32(&mut bus, 0x5004, 0x1003);
+            write_ram_u32(&mut bus, 0x5018, 0xa003);
+            write_ram_u32(&mut bus, 0x501c, 0xb063);
+            bus.ram[0x1000..0x1013].copy_from_slice(&[
+                0xbe, 0x10, 0x60, 0, 0, // MOV ESI,6010h
+                0xbf, 0, dst, 0, 0, // MOV EDI,7000h or 6000h
+                0xb9, 16, 0, 0, 0, // MOV ECX,16
+                0xf3, 0xa5, 0xeb, 0xed, // REP MOVSD, JMP 1000h
+            ]);
+            mmu::write_linear_u32(&mut cpu, &mut bus, LinearAddr(0x6010), 42).unwrap();
+            write_ram_u32(&mut bus, 0x5018, 0xa043);
+            bus.attention = false;
+            bus.next_attention_step = u64::MAX;
+            assert_eq!(Interpreter::run_batch(&mut cpu, &mut bus, 0, 5).ran, 5);
+            assert_eq!(bus.read_backing_u32(backing), 42);
+            assert_eq!(bus.read_backing_u32(0x5018), 0xa063, "dst={dst:#x}");
+            #[cfg(a64_jit)]
+            {
+                let mut engine = crate::x86::jit::runtime::Engine::new().unwrap();
+                let mut start = 5;
+                for _ in 0..u64::from(crate::x86::jit::runtime::HOT) + 4 {
+                    write_ram_u32(&mut bus, 0x5018, 0xa043);
+                    cpu.invalidate_translation_page(LinearAddr(0x7000));
+                    let batch = engine.run_batch(&mut cpu, &mut bus, start, 20).unwrap();
+                    assert_eq!(batch.ran, 20);
+                    assert_eq!(bus.read_backing_u32(0x5018), 0xa063, "dst={dst:#x}");
+                    start += batch.ran;
+                }
+                assert!(engine.stats.native_steps > 0);
             }
         }
     }
@@ -16527,6 +16791,68 @@ mod host_bus_tests {
     }
 
     #[test]
+    fn rep_insb_wraps_di_inside_a_based_segment() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x2000, 0);
+        cpu.set_seg_cache(
+            SegmentReg::Es,
+            SegmentCache::new(16, 0x20400, u32::MAX, 0xc093),
+        );
+        bus.ram[0x2000..0x2003].copy_from_slice(&[0x67, 0xf3, 0x6c]);
+        bus.io_write_u16(0x510, 0).unwrap();
+        cpu.set_reg(Reg32::Edx, 0x511);
+        cpu.set_reg(Reg32::Edi, 0x1111_fffe);
+        cpu.set_reg(Reg32::Ecx, 0x2222_0006);
+        bus.ram[0x20400..0x20404].fill(0xff);
+        assert_eq!(
+            Interpreter::step(&mut cpu, &mut bus),
+            Ok(StepOutcome::Running)
+        );
+        assert_eq!(&bus.ram[0x303fe..0x30400], b"QE");
+        assert_eq!(&bus.ram[0x20400..0x20404], b"MU\0\0");
+        assert_eq!(cpu.reg(Reg32::Edi), 0x1111_0004);
+        assert_eq!(cpu.reg(Reg32::Ecx), 0x2222_0000);
+    }
+
+    #[test]
+    fn rep_insb_rechecks_permission_on_restart() {
+        let mut bus = HostBus::new_firmware(2 << 20).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0x2000, 0);
+        cpu.set_seg_cache(SegmentReg::Cs, SegmentCache::new(11, 0, u32::MAX, 0xc0fb));
+        cpu.tr = 0x28;
+        cpu.tr_cache = SegmentCache::new(0x28, 0x6000, 0x3000, 0x8b);
+        bus.ram[0x2000..0x2002].copy_from_slice(&[0xf3, 0x6c]);
+        bus.io_write_u16(0x510, 0).unwrap();
+        let limit = crate::x86::interp::MAX_STRING_REPEAT_UNITS_PER_STEP;
+        bus.ram[0x6066] = 0x80;
+        cpu.set_reg(Reg32::Edx, 0x511);
+        cpu.set_reg(Reg32::Edi, 0x10000);
+        cpu.set_reg(Reg32::Ecx, limit + 3);
+        assert_eq!(
+            Interpreter::step(&mut cpu, &mut bus),
+            Ok(StepOutcome::Running)
+        );
+        assert_eq!(cpu.eip, 0x2000);
+        assert_eq!(cpu.reg(Reg32::Edi), 0x10000 + limit);
+        assert_eq!(cpu.reg(Reg32::Ecx), 3);
+        // Change permissions at a repeat boundary and supply fresh data.
+        bus.ram[0x6080 + (0x511 >> 3)] = 2;
+        bus.io_write_u16(0x510, 0).unwrap();
+        assert_eq!(
+            Interpreter::step(&mut cpu, &mut bus),
+            Err(StepError::GeneralProtection {
+                eip: 0x2000,
+                code: 0
+            })
+        );
+        assert_eq!(bus.io_read_u8(0x511).unwrap(), b'Q');
+        assert_eq!(cpu.reg(Reg32::Edi), 0x10000 + limit);
+        assert_eq!(cpu.reg(Reg32::Ecx), 3);
+    }
+
+    #[test]
     fn vbe_word_ports_do_not_have_byte_or_dword_aliases() {
         let mut bus = HostBus::new_firmware(2 << 20).unwrap();
         bus.io_write_u16(0x1ce, 1).unwrap();
@@ -16553,6 +16879,12 @@ mod host_bus_tests {
         assert_eq!(bus.io_read_u16(0x510).unwrap(), 0xffff);
         assert_eq!(bus.io_read_u32(0x510).unwrap(), u32::MAX);
         assert_eq!(bus.io_read_u16(0x511).unwrap(), 0xffff);
+        assert!(!bus.io_read_to_ram(0x511, 2, PhysAddr(0x4000), 2).unwrap());
+        // A relocated IDE BAR claims port 0x511 ahead of fw_cfg.
+        bus.io_write_u32(0xcf8, 0x8000_0920).unwrap();
+        bus.io_write_u32(0xcfc, 0x511).unwrap();
+        assert!(!bus.io_read_to_ram(0x511, 1, PhysAddr(0x4000), 2).unwrap());
+        bus.io_write_u32(0xcfc, 0xc001).unwrap();
         assert_eq!(bus.io_read_u8(0x511).unwrap(), b'Q');
         bus.io_write_u32(0x510, 1).unwrap();
         assert_eq!(bus.io_read_u8(0x511).unwrap(), b'E');

@@ -127,19 +127,24 @@ impl FwCfgDevice {
     }
 
     pub fn read_data(&mut self) -> u8 {
-        if !self.enabled {
-            return 0;
+        let mut byte = [0];
+        self.read_bytes(&mut byte);
+        byte[0]
+    }
+
+    /// Reading past an entry returns zeros. Missing entries have no cursor.
+    pub fn read_bytes(&mut self, dst: &mut [u8]) {
+        let mut copied = 0;
+        if self.enabled
+            && let Some(index) = self.entry_index(self.selected)
+        {
+            let data = &self.entries[index].data;
+            let start = self.offset.min(data.len());
+            copied = dst.len().min(data.len() - start);
+            dst[..copied].copy_from_slice(&data[start..start + copied]);
+            self.offset = self.offset.saturating_add(dst.len());
         }
-        let Some(index) = self.entry_index(self.selected) else {
-            return 0;
-        };
-        let value = self.entries[index]
-            .data
-            .get(self.offset)
-            .copied()
-            .unwrap_or(0);
-        self.offset = self.offset.saturating_add(1);
-        value
+        dst[copied..].fill(0);
     }
 
     pub fn write_data(&mut self, _value: u8) {}

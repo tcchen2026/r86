@@ -57,10 +57,12 @@ neststation = ["esp32p4", "clock-rate"]
 jit-rv32-check = ["jit-rv32", "machine"]
 # Standalone, non-production FPGA instruction-set experiment.
 r86chip = ["jit"]
-# The PC interpreter uses the arithmetic unit without taking the JIT's TLB.
+# The PC interpreter uses chip arithmetic and bounded instruction decode.
 r86chip-flags = ["r86chip", "machine"]
 # Standalone interpreter measurements also use the guest-memory primitives.
 r86chip-native = ["r86chip-flags"]
+# Eight MiB PC with one register bank and the shared interpreter.
+tang-nano20k = ["r86chip-flags", "mcu", "clock-rate"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }

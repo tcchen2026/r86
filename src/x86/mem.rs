@@ -426,6 +426,13 @@ pub trait Bus {
         .then(|| self.cached_backing_token(addr))
     }
 
+    /// A complete read-only firmware page for the interpreter cursor.
+    /// This token cannot enter a fetch translation or a JIT code watch.
+    #[cfg(any(chip_decode, all(test, feature = "r86chip")))]
+    fn fetch_rom_token(&self, _addr: PhysAddr) -> Option<BackingToken> {
+        None
+    }
+
     /// Optional ordinary RAM source for a JIT walk comparison. The complete
     /// containing page must have stable, side-effect-free backing. The host
     /// adapter also gates native rechecks when its physical decode is unsuitable.
@@ -619,15 +626,15 @@ pub trait Bus {
         false
     }
 
-    /// Copy a page-bounded forward REP MOVS run of `len` bytes, one
-    /// `width`-byte element at a time. Preserve the effect of earlier
-    /// stores on later loads or return false before copying any bytes.
+    /// Copy a page-bounded forward REP MOVS run. For overlapping ranges
+    /// require an element width and preserve load/store order per element.
+    /// Return false before copying any bytes if the run cannot be served.
     fn copy_backing_tokens(
         &mut self,
         _src: BackingToken,
         _dst: BackingToken,
         _len: u32,
-        _width: u8,
+        _overlap_width: Option<u8>,
     ) -> bool {
         false
     }

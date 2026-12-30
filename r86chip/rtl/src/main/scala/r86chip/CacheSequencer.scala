@@ -37,7 +37,7 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
   val word_write_i = Output(Bool())
   val i_word_data = Output(UInt(32.W))
   val word_write_d = Output(Bool())
-  val word_way = Output(UInt(i.wayBits.W))
+  val word_way = Output(UInt(math.max(i.wayBits, d.wayBits).W))
   val word_beat = Output(UInt(3.W))
   val line = Output(UInt(27.W))
   val changed_data = Input(UInt(d.ways.W))
@@ -53,12 +53,13 @@ class CacheSequencerIO(i: CacheShape, d: CacheShape) extends Bundle {
 // Prefer an absent way, then use the replacement bits for this set.
 class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   val io = IO(new CacheSequencerIO(i, d))
-  val sIdle :: sLook0 :: sLook1 :: sChoose :: sBackReq :: sBackData :: sBackRsp :: sFillReq :: sFill :: sFillRow :: sSettle :: sScanStep :: sForward :: Nil = Enum(13)
+  val sIdle :: sLook0 :: sLook1 :: sChoose :: sBackReq :: sBackData :: sBackRsp :: sFillReq :: sFill :: sSettle :: sScanStep :: sForward :: Nil = Enum(12)
   val state = RegInit(sIdle)
   val forI = Reg(Bool())
   val scanning = RegInit(false.B)
   val line = Reg(UInt(27.W))
-  val way = Reg(UInt(i.wayBits.W))
+  val way = Reg(chiselTypeOf(io.word_way))
+  val dWay = way(d.wayBits - 1, 0)
   val bad = Reg(Bool())
   val iHit = Reg(Bool())
   val dHit = Reg(Bool())
@@ -82,9 +83,10 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
   io.failed_line := line
   io.read_addr := Cat(line, 0.U(5.W))
   io.i_row_write := false.B
-  io.i_row_value := Cat(!bad, iTag)
+  val failed = bad || (state === sFill && io.ram.rsp.bits.error)
+  io.i_row_value := Cat(!failed, iTag)
   io.d_row_write := false.B
-  io.d_row_value := Cat(!bad, dTag)
+  io.d_row_value := Cat(!failed, dTag)
   io.word_write_i := false.B
   io.i_word_data := io.ram.rsp.bits.data
   io.word_write_d := false.B
@@ -143,12 +145,19 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       when(scanning) {
         backWay := PriorityEncoder(changed)
         state := Mux(changed.orR, sBackReq, sScanStep)
-      }.elsewhen(forI) {
+      }.elsewhen(Mux(forI, iHit, dHit)) {
+        state := sSettle
+      }.elsewhen(forI && dHit) {
         beat := 0.U
-        state := Mux(iHit, sSettle, Mux(dHit, sForward, sFillReq))
+        state := sForward
+      }.elsewhen(!forI && changed(dWay)) {
+        backWay := dWay
+        state := sBackReq
       }.otherwise {
-        backWay := way
-        state := Mux(dHit, sSettle, Mux(changed(way), sBackReq, sFillReq))
+        // Start the read as soon as the tag and victim decisions are ready.
+        io.ram.req.valid := true.B
+        beat := 0.U
+        state := Mux(io.ram.req.ready, sFill, sFillReq)
       }
     }
     // sChoose already presented word zero. Supply the next read address
@@ -158,7 +167,6 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       io.word_write_i := true.B
       io.i_word_data := io.d_words(backWay)
       beat := beat + 1.U
-      when(beat === 7.U) { state := sFillRow }
     }
     is(sBackReq) {
       io.ram.req.valid := true.B
@@ -197,17 +205,7 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
         io.word_write_d := !forI
         bad := bad || io.ram.rsp.bits.error
         beat := beat + 1.U
-        when(beat === 7.U) { state := sFillRow }
       }
-    }
-    is(sFillRow) {
-      // A failed fill leaves the way absent: its words were overwritten.
-      io.i_row_write := forI
-      io.d_row_write := !forI
-      io.changed_write := !forI
-      io.changed_way := way
-      io.failed := bad
-      state := sSettle
     }
     // One clock for the block RAMs to be read at the owner's addresses again.
     is(sSettle) { state := sIdle }
@@ -216,5 +214,16 @@ class CacheSequencer(i: CacheShape, d: CacheShape) extends Module {
       io.synced := dIndex.andR
       state := Mux(dIndex.andR, sSettle, sLook0)
     }
+  }
+
+  // Tags have their own write ports. Commit them with word seven,
+  // including a possible error on that word. A failed way stays absent.
+  when(beat === 7.U && (state === sForward || (state === sFill && io.ram.rsp.valid))) {
+    io.i_row_write := forI
+    io.d_row_write := !forI
+    io.changed_write := !forI
+    io.changed_way := dWay
+    io.failed := failed
+    state := sSettle
   }
 }

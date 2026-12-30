@@ -1,10 +1,13 @@
-// Firmware on core + caches + a slow burst RAM (r86_system). PC windows
+// Firmware on core + caches + burst RAM or the Console SDRAM path. PC windows
 // carry checked native I/O words. After stopping, dirty cache lines are
 // written back (sync) so the RAM hashes are comparable with the ISS.
-// RAM_LATENCY is the number of clocks before a burst request is accepted;
-// each 32-bit transfer then takes BEAT clocks. The native device waits one clock on
-// every word. No media latency is modelled.
+// In the synthetic model RAM_LATENCY clocks precede acceptance and each
+// 32-bit transfer takes BEAT clocks. The native device waits one clock on
+// every word in either model. No media latency is modelled.
 #include "Vr86_system.h"
+#ifdef R86_TANG_SDRAM
+#include "Vr86_system___024root.h"
+#endif
 #include "verilated.h"
 #include <cstdint>
 #include <fstream>
@@ -69,16 +72,25 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("usage: system_machine_tb DIR LIMIT RAM_LATENCY BEAT [CONFIG HEAP VIDEO GUEST TOTAL [X Y WIDTH HEIGHT]]");
     const std::string dir = argv[1];
     const uint64_t limit = std::stoull(argv[2]);
-    const unsigned latency = std::stoul(argv[3]), beat = std::stoul(argv[4]);
     const bool window = argc >= 10;
     const size_t config = window ? std::stoul(argv[5]) : 0x00800000;
     const size_t heap = window ? std::stoul(argv[6]) : 0x02000000;
     const size_t video = window ? std::stoul(argv[7]) : 0x10000000;
     const size_t guest = window ? std::stoul(argv[8]) : 0x10000000;
     const size_t size = window ? std::stoul(argv[9]) : 512u << 20;
-    if (!beat || size > 512u << 20 || config >= heap || heap > video || video > guest ||
+#ifdef R86_TANG_SDRAM
+    constexpr unsigned latency = 0, beat = 0, reset_clocks = 14000;
+    constexpr auto engine = "verilator-sdram";
+    if (!window) throw std::runtime_error("Tang SDRAM requires a PC window");
+#else
+    const unsigned latency = std::stoul(argv[3]), beat = std::stoul(argv[4]);
+    constexpr unsigned reset_clocks = 4;
+    constexpr auto engine = "verilator-system";
+    if (!beat) throw std::runtime_error("invalid beat period");
+#endif
+    if (size > 512u << 20 || config >= heap || heap > video || video > guest ||
         guest >= size || heap - config < 4096 || size - guest < (1u << 20))
-        throw std::runtime_error("invalid memory layout or beat period");
+        throw std::runtime_error("invalid memory layout");
     const size_t guest_bytes = window ? size - guest : 128u << 20;
     std::vector<uint8_t> ram(size, 0);
     Device device;
@@ -105,18 +117,33 @@ int main(int argc, char** argv) try {
     context.threads(1);
     Vr86_system sys(&context);
     sys.io_dev_ready = !window; sys.io_dev_error = !window; sys.io_dev_rdata = 0;
-    sys.io_ram_req_ready = 0; sys.io_ram_w_ready = 0; sys.io_ram_rsp_valid = 0; sys.io_sync = 0;
+#ifdef R86_TANG_SDRAM
+    auto& sdram = sys.rootp->tang_window__DOT__ram;
+    constexpr auto width = sizeof(sdram[0]);
+    if (size > sizeof(sdram)) throw std::runtime_error("PC window exceeds board SDRAM");
+    for (size_t i = 0; i < size; i += width) {
+        uint32_t v = 0;
+        for (size_t n = 0; n < width; ++n) v |= uint32_t(ram[i + n]) << (n * 8);
+        sdram[i / width] = v;
+    }
+#else
+    sys.io_ram_req_ready = 0; sys.io_ram_w_ready = 0; sys.io_ram_rsp_valid = 0;
+#endif
+    sys.io_sync = 0;
     sys.reset = 1;
-    for (int n = 0; n < 4; ++n) { sys.clock = 0; sys.eval(); sys.clock = 1; sys.eval(); }
+    for (unsigned n = 0; n < reset_clocks; ++n) { sys.clock = 0; sys.eval(); sys.clock = 1; sys.eval(); }
     sys.reset = 0;
     uint64_t cycles = 0, retired = 0, fills = 0, writebacks = 0, run_cycles = 0;
     // Count only work up to the terminal trap. The diagnostic drain is separate.
     uint64_t region[4] = {}, drain = 0, read_words = 0, write_words = 0;
     // Clocks in which each bit of io_events was set; see Core.scala.
     uint64_t events[16] = {};
+#ifndef R86_TANG_SDRAM
     // 0 idle, 1 waiting to accept, 2 read beats, 3 write beats, 4 write response.
     int phase = 0;
-    unsigned wait = 0, beats = 0;
+    unsigned wait = 0;
+#endif
+    unsigned beats = 0;
     uint32_t address = 0;
     bool synced = false;
     while (cycles < limit && !synced) {
@@ -132,12 +159,9 @@ int main(int argc, char** argv) try {
             }
         }
         const bool req_fire = sys.io_ram_req_valid && sys.io_ram_req_ready;
-        const bool w_fire = sys.io_ram_w_valid && sys.io_ram_w_ready;
         if (req_fire) {
             address = sys.io_ram_req_bits_address;
             beats = sys.io_ram_req_bits_beats + 1u;
-            phase = sys.io_ram_req_bits_write ? 3 : 2;
-            wait = beat - 1;
             if (address % 4 || uint64_t(address) + 4 * beats > size)
                 throw std::runtime_error("burst outside installed RAM at " + std::to_string(address));
             if (sys.io_sync) {
@@ -151,18 +175,24 @@ int main(int argc, char** argv) try {
                 ++region[address < heap ? 0 : address < video ? 1 : address < guest ? 2 : 3];
             }
         }
-        if (w_fire) {
+#ifndef R86_TANG_SDRAM
+        const bool request = sys.io_ram_req_valid;
+        if (req_fire) {
+            phase = sys.io_ram_req_bits_write ? 3 : 2;
+            wait = beat - 1;
+        }
+        if (sys.io_ram_w_valid && sys.io_ram_w_ready) {
             for (unsigned n = 0; n < 4; ++n)
                 if (sys.io_ram_w_bits_strobes & (1u << n)) ram[address+n] = uint8_t(sys.io_ram_w_bits_data >> (8*n));
             address += 4;
             wait = beat - 1;
             if (--beats == 0) phase = 4;
         }
+#endif
         if (sys.io_retire_valid) ++retired;
         if (!sys.io_sync)
             for (unsigned n = 0, e = sys.io_events; e; ++n, e >>= 1) events[n] += e & 1;
         if (sys.io_synced) synced = true;
-        const bool request = sys.io_ram_req_valid;
         sys.clock = 1; sys.eval();
         ++cycles;
         if (window) {
@@ -177,6 +207,7 @@ int main(int argc, char** argv) try {
 #endif
             sys.io_sync = 1;
         }
+#ifndef R86_TANG_SDRAM
         sys.io_ram_req_ready = 0; sys.io_ram_w_ready = 0; sys.io_ram_rsp_valid = 0;
         if (phase == 0 && request && !req_fire) { phase = 1; wait = latency; }
         if (phase == 1) {
@@ -197,7 +228,13 @@ int main(int argc, char** argv) try {
             sys.io_ram_rsp_valid = 1; sys.io_ram_rsp_bits_error = 0; sys.io_ram_rsp_bits_last = 1;
             phase = 0;
         }
+#endif
     }
+#ifdef R86_TANG_SDRAM
+    for (size_t i = 0; i < size; i += width)
+        for (size_t n = 0; n < width; ++n)
+            ram[i + n] = uint8_t(sdram[i / width] >> (n * 8));
+#endif
     if (device.available) throw std::runtime_error("unconsumed native I/O after " + std::to_string(device.count) + " words");
     const uint64_t steps = uint64_t(word(ram, config+0x44)) | uint64_t(word(ram, config+0x48)) << 32;
     std::cout << "{";
@@ -208,7 +245,7 @@ int main(int argc, char** argv) try {
                   << hash_bytes(screen.pixels.data(), screen.pixels.size()) << std::dec << "\",";
     }
 #endif
-    std::cout << "\"engine\":\"verilator-system\",\"ram_latency\":" << latency
+    std::cout << "\"engine\":\"" << engine << "\",\"ram_latency\":" << latency
               << ",\"ram_beat\":" << beat << ",\"native_bytes\":" << size << ",\"cycles\":" << run_cycles
               << ",\"read_words\":" << read_words << ",\"write_words\":" << write_words
               << ",\"sync_bursts\":" << drain

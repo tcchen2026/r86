@@ -1,6 +1,6 @@
 //! Frozen PC benchmark for r86-run. The host interpreter independently boots
 //! the same inputs and compares observations. It never supplies CPU state to
-//! the ISS. The only host I/O visible to the RV32 firmware is disk sectors.
+//! the ISS. The native port serves frozen disk sectors and optional Nano video.
 #[path = "../firmware/machine_abi.rs"]
 mod abi;
 #[allow(dead_code)]
@@ -21,7 +21,15 @@ use r86::{
     disk::{Disk, SECTOR_SIZE},
     machine::Machine,
 };
-use std::{fs, path::Path};
+use std::{fs, io::Write, path::Path};
+
+fn pc_core(pc: u32) -> rv32::Core {
+    if NANO {
+        rv32::Core::one_bank(pc)
+    } else {
+        rv32::Core::new(pc)
+    }
+}
 
 fn frozen(path: &str) -> Result<Disk, String> {
     Disk::open(path, false)
@@ -29,10 +37,43 @@ fn frozen(path: &str) -> Result<Disk, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The UART client gets the same cold image as the ISS, then services one
+/// blocking sector request at a time. The frozen overlay lives in r86-run.
+fn board_stdio(ram: &[u8], mut disk: Disk) -> std::io::Result<()> {
+    use std::io::{self, Read};
+
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    output.write_all(if NANO { b"R86N" } else { b"R86C" })?;
+    output.write_all(&(ram.len() as u32).to_le_bytes())?;
+    output.write_all(ram)?;
+    output.flush()?;
+    let mut data = [0; SECTOR_SIZE];
+    let mut op = [0];
+    while input.read(&mut op)? != 0 {
+        let mut address = [0; 4];
+        input.read_exact(&mut address)?;
+        let lba = u64::from(u32::from_le_bytes(address));
+        match op[0] {
+            1 => disk.read(lba, &mut data),
+            2 => {
+                input.read_exact(&mut data)?;
+                disk.write(lba, &data)
+            }
+            3 if lba == 0 => disk.flush(),
+            _ => return Err(io::Error::other("bad board disk request")),
+        }
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        output.write_all(if op[0] == 1 { &data[..] } else { &[0] })?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
 /// The same native word stream drives the live frozen disk and the RTL
 /// check. Only the live machine owns the disk. A window collects transfers
 /// until the uninterrupted run reaches the chosen observation.
-fn disk_port(mut disk: Disk) -> WordPort {
+fn disk_port(mut disk: Disk, mut log: Option<fs::File>) -> WordPort {
     let mut bytes = [0u8; SECTOR_SIZE];
     let mut at = SECTOR_SIZE;
     let mut writing = None;
@@ -40,19 +81,30 @@ fn disk_port(mut disk: Disk) -> WordPort {
         trace: None,
         transfer: Box::new(move |addr, store| {
             if at == SECTOR_SIZE {
-                match (addr, store) {
+                let (op, lba) = match (addr, store) {
                     (pc::READ, Some(lba)) => {
                         disk.read(u64::from(lba), &mut bytes)
                             .map_err(|e| e.to_string())?;
                         writing = None;
+                        (1, lba)
                     }
-                    (pc::WRITE, Some(lba)) => writing = Some(u64::from(lba)),
+                    (pc::WRITE, Some(lba)) => {
+                        writing = Some(u64::from(lba));
+                        (2, lba)
+                    }
                     (pc::FLUSH, Some(0)) => {
-                        return disk.flush().map(|()| 0).map_err(|e| e.to_string());
+                        disk.flush().map_err(|e| e.to_string())?;
+                        (3, 0)
                     }
                     _ => return Err(format!("invalid disk command {addr:#x} {store:?}")),
+                };
+                // Log guest commands only. The UART may read extra sectors.
+                if let Some(log) = &mut log {
+                    writeln!(log, "{op} {lba}").map_err(|e| e.to_string())?;
                 }
-                at = 0;
+                if addr != pc::FLUSH {
+                    at = 0;
+                }
                 return Ok(0);
             }
             if addr != pc::DATA || store.is_some() != writing.is_some() {
@@ -74,6 +126,99 @@ fn disk_port(mut disk: Disk) -> WordPort {
             }
         }),
     }
+}
+
+/// Run the exact board image from reset, without comparison ECALLs.
+/// The ordinary paired run separately checks the shared x86 semantics.
+fn board_iss(
+    mut core: rv32::Core,
+    mut memory: Memory,
+    drive: Disk,
+    out: &Path,
+    limit: u64,
+) -> Result<(), String> {
+    let log = fs::File::create(out.join("disk.log")).map_err(|e| e.to_string())?;
+    memory.device = Some(disk_port(drive, Some(log)));
+    #[cfg(feature = "tang-nano20k")]
+    let display = if memory.read(WORKLOAD_FLAGS as u32, 32) & WORKLOAD_DVI != 0 {
+        let video = std::rc::Rc::new(std::cell::RefCell::new((0u32, [0u32; 256])));
+        let regs = video.clone();
+        let mut disk = memory.device.take().unwrap();
+        memory.device = Some(WordPort {
+            trace: None,
+            transfer: Box::new(move |addr, store| {
+                match (addr, store) {
+                    (pc::DVI_COLOR, Some(v)) => {
+                        regs.borrow_mut().1[(v >> 24) as usize] = v | 0xff00_0000
+                    }
+                    (pc::DVI_MODE, Some(v)) => regs.borrow_mut().0 = v,
+                    _ => return disk.access(addr, store),
+                }
+                Ok(0)
+            }),
+        });
+        Some(video)
+    } else {
+        None
+    };
+    let trap = core.run(&mut memory, u64::MAX)?;
+    let word = |at| memory.read(at as u32, 32);
+    let end = u64::from(word(STEPS_LO)) | (u64::from(word(STEPS_HI)) << 32);
+    if trap.cause != rv32::Cause::Breakpoint || word(STATUS) != 3 || end != limit {
+        let len = (word(OUTPUT_LEN) as usize).min(OUTPUT_BYTES);
+        return Err(format!(
+            "unexpected board stop at step {end}: {trap:?} {}",
+            String::from_utf8_lossy(&memory.ram[OUTPUT..OUTPUT + len])
+        ));
+    }
+    let ptr = word(BOARD_FRAME) as usize;
+    let width = word(BOARD_FRAME + 4);
+    let height = word(BOARD_FRAME + 8);
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| {
+            n != 0
+                && if NANO {
+                    ptr == GUEST && n <= memory.ram.len() - GUEST
+                } else {
+                    ptr >= HEAP && n <= STACK_FLOOR.saturating_sub(ptr)
+                }
+        })
+        .ok_or("invalid board frame")?;
+    let write = |name, data: &[u8]| fs::write(out.join(name), data).map_err(|e| e.to_string());
+    let mut frame = [width.to_le_bytes(), height.to_le_bytes()].concat();
+    frame.extend_from_slice(&memory.ram[ptr..ptr + bytes]);
+    #[cfg(feature = "tang-nano20k")]
+    if let Some(display) = display {
+        let (mode, palette) = &*display.borrow();
+        if *mode != 0 {
+            let base = VIDEO + (mode >> 16) as usize * 32;
+            let end = base + bytes / 4;
+            if ((mode & 63) * 32, mode >> 6 & 1023) != (width, height)
+                || width > 1024
+                || height > 768
+                || end > GUEST
+                || !memory.ram[base..end]
+                    .iter()
+                    .zip(frame[8..].chunks_exact(4))
+                    .all(|(&i, p)| palette[i as usize].to_le_bytes() == p)
+            {
+                return Err("Nano scanout differs from the rendered frame".into());
+            }
+            println!("matched DVI scanout at {base:#x}, {width}x{height}");
+        } else {
+            println!("DVI blank, unsupported video mode");
+        }
+    }
+    write("frame.bin", &frame)?;
+    write("config.bin", &memory.ram[CONFIG..CONFIG + 1024])?;
+    write("retired", format!("{}\n", core.retired_steps).as_bytes())?;
+    println!(
+        "board ISS steps={end} retired={} frame={width}x{height}",
+        core.retired_steps
+    );
+    Ok(())
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -170,7 +315,7 @@ impl Sample {
                 Ok(data)
             }),
         });
-        let mut replay = rv32::Core::new(0x1000);
+        let mut replay = pc_core(0x1000);
         let trap = replay.run(&mut image, 2_000_000_000)?;
         if trap.cause != rv32::Cause::Breakpoint || image.read(STATUS as u32, 32) != 4 {
             return Err(format!("unexpected replay stop after {start}: {trap:?}"));
@@ -256,29 +401,56 @@ fn inputs(schedule: &super::ReplaySchedule, limit: u64) -> Result<Vec<u8>, Strin
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let [elf, flag, hdd, disk, steps, count, out, options @ ..] = args else {
-        return Err("r86chip FIRMWARE.elf --hdd-frozen --hdd DISK --steps N NEW_OUTPUT_DIR [--ram-mib N] [--rtl-at START,...] [--replay FILE]".into());
+        return Err("r86chip FIRMWARE.elf --hdd-frozen --hdd DISK --steps N (NEW_OUTPUT_DIR [--board-iss] | --board-stdio) [--ram-mib N] [--rtl-at START,...] [--replay FILE] [--clock-ticks-per-step N] [--no-cdrom] [--dvi]".into());
     };
     let (mut starts, mut replay, mut mib) = (None, None, None);
-    for pair in options.chunks(2) {
-        match pair {
-            [option, value] if option == "--ram-mib" && mib.is_none() => {
+    let (mut ticks, mut no_cdrom) = (0, false);
+    let mut board_reference = false;
+    let mut dvi = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        if option == "--board-iss" && !board_reference && out != "--board-stdio" {
+            board_reference = true;
+            continue;
+        }
+        if option == "--no-cdrom" && !no_cdrom {
+            no_cdrom = true;
+            continue;
+        }
+        if option == "--dvi" && !dvi {
+            dvi = true;
+            continue;
+        }
+        let value = options
+            .next()
+            .ok_or_else(|| format!("missing value for {option}"))?;
+        match option.as_str() {
+            "--ram-mib" if mib.is_none() => {
                 mib = Some(value.parse::<usize>().map_err(|_| "invalid --ram-mib")?);
             }
-            [option, value] if option == "--rtl-at" && starts.is_none() => starts = Some(value),
-            [option, value] if option == "--replay" && replay.is_none() => {
-                replay = Some(value.as_str())
+            "--rtl-at" if starts.is_none() => starts = Some(value),
+            "--replay" if replay.is_none() => replay = Some(value.as_str()),
+            "--clock-ticks-per-step" if cfg!(feature = "clock-rate") && ticks == 0 => {
+                ticks = value
+                    .parse::<std::num::NonZeroU32>()
+                    .map_err(|_| "invalid --clock-ticks-per-step")?
+                    .get();
             }
-            _ => return Err(format!("bad PC option {pair:?}")),
+            _ => return Err(format!("bad PC option {option}")),
         }
     }
     if flag != "--hdd-frozen" || hdd != "--hdd" || steps != "--steps" {
         return Err("chip PC requires --hdd-frozen --hdd DISK --steps N".into());
     }
     let native_bytes = mib
-        .unwrap_or(32)
+        .unwrap_or(if NANO { 8 } else { 32 })
         .checked_mul(1 << 20)
         .filter(|&bytes| bytes > GUEST && bytes <= GUEST + MAX_GUEST_BYTES)
-        .ok_or("--ram-mib must provide 9..136 MiB total PC RAM")?;
+        .ok_or(if NANO {
+            "--ram-mib must provide 5..8 MiB total Nano RAM"
+        } else {
+            "--ram-mib must provide 9..136 MiB total PC RAM"
+        })?;
     let guest_bytes = native_bytes - GUEST;
     let limit = count
         .parse::<u64>()
@@ -300,25 +472,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
             windows.insert(step);
         }
     }
-    let mut pending: Option<Sample> = None;
-    let out = Path::new(out);
-    fs::create_dir(out).map_err(|e| format!("create output directory: {e}"))?;
+    let board = board_reference || out == "--board-stdio";
+    if dvi && !(NANO && board) {
+        return Err("--dvi requires Nano --board-iss or --board-stdio".into());
+    }
+    if board && (!windows.is_empty() || native_bytes > 32 << 20) {
+        return Err("Tang board requires at most 32 MiB and no --rtl-at".into());
+    }
     let drive = frozen(disk)?;
     let sectors = u32::try_from(drive.sectors()).map_err(|_| "disk exceeds native LBA range")?;
-    let mut reference = Machine::new_firmware(guest_bytes, FirmwareDisplay::Vga)?;
-    pc::boot(&mut reference, frozen(disk)?);
     let mut memory = Memory::new(native_bytes);
     memory.ram[STACK_FLOOR..STACK_TOP].fill(0xa5);
-    let mut core = rv32::Core::new(rv32::load_elf(
+    let mut core = pc_core(rv32::load_elf(
         &fs::read(elf).map_err(|e| e.to_string())?,
         &mut memory,
     )?);
-    let flags = WORKLOAD_PC | WORKLOAD_JIT | WORKLOAD_JIT_HISTOGRAM | WORKLOAD_BOUNDARIES;
+    let flags = WORKLOAD_PC
+        | if dvi { WORKLOAD_DVI } else { 0 }
+        | if NANO { 0 } else { WORKLOAD_JIT }
+        | if no_cdrom { WORKLOAD_NO_CDROM } else { 0 }
+        | if board {
+            WORKLOAD_BOARD
+        } else {
+            WORKLOAD_JIT_HISTOGRAM | WORKLOAD_BOUNDARIES
+        };
     for (i, n) in [
         MAGIC,
         1,
         sectors,
-        0,
+        ticks,
         guest_bytes as u32,
         limit as u32,
         (limit >> 32) as u32,
@@ -331,7 +513,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     memory.write(INPUT as u32, &(input.len() as u32).to_le_bytes())?;
     memory.write((INPUT + 4) as u32, &input)?;
-    memory.device = Some(disk_port(drive));
+    if board {
+        if core.pc != 0x1000 {
+            return Err("board reset vector must be 0x1000".into());
+        }
+        if !board_reference {
+            return board_stdio(&memory.ram, drive).map_err(|e| e.to_string());
+        }
+    }
+    let mut pending: Option<Sample> = None;
+    let out = Path::new(out);
+    fs::create_dir(out).map_err(|e| format!("create output directory: {e}"))?;
+    if board_reference {
+        return board_iss(core, memory, drive, out, limit);
+    }
+    let mut reference = Machine::new_firmware(guest_bytes, FirmwareDisplay::Vga)?;
+    pc::boot(&mut reference, frozen(disk)?, ticks, no_cdrom);
+    memory.device = Some(disk_port(drive, None));
     if windows.remove(&0) {
         pending = Some(Sample::begin(&mut memory, &core, &reference, 0, limit)?);
     }

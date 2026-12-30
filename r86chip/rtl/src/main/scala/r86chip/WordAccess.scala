@@ -13,8 +13,6 @@ class WordAccessIO(d: CacheShape) extends Bundle {
   val rdata = Output(UInt(32.W))
   val error = Output(Bool())
   val active = Output(Bool())
-  // A store in W must finish before the first read can use the cache.
-  val hold = Input(Bool())
   // Data cache read port, taken while `steer`.
   val steer = Output(Bool())
   val d_addr = Output(UInt(32.W))
@@ -41,45 +39,44 @@ class WordAccessIO(d: CacheShape) extends Bundle {
 // for here; nothing is replayed.
 class WordAccess(d: CacheShape) extends Module {
   val io = IO(new WordAccessIO(d))
-  val sIdle :: sPresent :: sCheck :: sWait :: sDevice :: Nil = Enum(5)
+  val sIdle :: sCheck :: sWait :: sDevice :: sReturn :: Nil = Enum(5)
   val state = RegInit(sIdle)
   val device = io.addr(31)
   io.active := io.valid
-  val now = state === sIdle && io.valid && !device && !io.hold
-  io.steer := state === sPresent || now
+  // X holds the address to completion. Start reading on the request
+  // edge. A pending store or refill excludes the result until sWait
+  // can present the same address on an uncontested port.
+  io.steer := (state === sIdle && io.valid) || state === sWait
   io.d_addr := Cat(io.addr(31, 2), 0.U(2.W))
   io.d_take := false.B
   io.d_fill := false.B
   io.s_valid := false.B
   io.s_way := io.d_way
   io.dev_valid := state === sDevice
-  io.done := false.B
-  io.rdata := Mux(device, io.dev_rdata, io.d_word)
-  io.error := Mux(device, io.dev_error, io.d_error)
+  // Register the selected word before split alignment or address decoding.
+  io.done := state === sReturn
+  io.rdata := RegNext(Mux(device, io.dev_rdata, io.d_word))
+  io.error := RegNext(Mux(device, io.dev_error, io.d_error))
   switch(state) {
-    // Split transfers and XEA32 both have a registered address in X.
-    is(sIdle) { when(io.valid) { state := Mux(device, sDevice, Mux(now, sCheck, sPresent)) } }
-    is(sPresent) { state := sCheck }
+    is(sIdle) { when(io.valid) { state := Mux(device, sDevice, Mux(io.busy, sWait, sCheck)) } }
     is(sCheck) {
       when(io.d_error) {
         io.d_take := true.B
-        io.done := true.B
-        state := sIdle
+        state := sReturn
       }.elsewhen(io.d_hit) {
         io.d_take := true.B
         io.s_valid := io.wstrb =/= 0.U
-        io.done := true.B
-        state := sIdle
+        state := sReturn
       }.otherwise {
         io.d_fill := true.B
         state := sWait
       }
     }
-    is(sWait) { when(!io.busy) { state := sPresent } }
+    is(sWait) { when(!io.busy) { state := sCheck } }
+    is(sReturn) { state := sIdle }
     is(sDevice) {
       when(io.dev_ready) {
-        io.done := true.B
-        state := sIdle
+        state := sReturn
       }
     }
   }

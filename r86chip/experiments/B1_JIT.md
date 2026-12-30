@@ -5,7 +5,35 @@ and [resident translator](../design/TRANSLATOR.md). The host runs an
 independent copy with the same boot inputs. Guest instructions, page
 walks, faults, BIOS calls and VGA rendering execute inside the firmware.
 Use the [ISS](../sim/rv32.rs) for instruction semantics and
-[the RTL guide](../design/RTL.md) for implementation details.
+[the RTL guide](../design/RTL.md) for implementation details. The
+[Tang Console guide](../board/tang138/README.md) specifies the physical
+Micro95 workload, disk protocol and timing scope.
+
+## Firmware build
+
+Run from the repository root with fresh output directories. Enable Zba, Zbb, Zbs,
+native unaligned RAM accesses and relaxation of in-range calls to JAL.
+Rust 1.95 warns that `+relax` and `+unaligned-scalar-mem` are unstable.
+The [entry code](../firmware/machine_entry.S) keeps relaxation disabled
+while initializing gp. Both boards use a higher LLVM inlining threshold.
+The [allocator](../firmware/machine_heap.rs) keeps the metadata checks
+on free and reallocation in separate functions. When changing compiler
+options, include an unsupported ATAPI MODE SENSE page in the checks.
+The Windows 2000 workload exercises this path after 460 million steps.
+
+```sh
+export CARGO_TARGET_DIR=tmp/target-intern
+cargo build --offline --locked --release --no-default-features \
+  --features host,mcu,clock-rate,r86chip --bin r86-run
+TUNE="-Cllvm-args=-enable-ext-tsp-block-placement=true -Cllvm-args=-enable-post-misched=true -Cllvm-args=-ext-tsp-block-placement-max-blocks=20000 -Cllvm-args=-inline-threshold=500"
+CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS="-C target-feature=+zba,+zbb,+zbs,+relax,+unaligned-scalar-mem $TUNE" \
+CARGO_PROFILE_RELEASE_DEBUG=2 cargo rustc --offline --locked --release --no-default-features \
+  --features machine,r86chip-flags,clock-rate,mcu --bin r86chip-machine \
+  --target riscv32im-unknown-none-elf -- -C link-arg=-Tr86chip/firmware/machine.ld \
+  -C link-arg=--relax -C relocation-model=static
+RUN=$CARGO_TARGET_DIR/release/r86-run
+FW=$CARGO_TARGET_DIR/riscv32im-unknown-none-elf/release/r86chip-machine
+```
 
 ## Reproduce
 
@@ -18,25 +46,9 @@ Use an idle read-only seed with no writable opener. The Win2000 seed is
 3eb4e7a3eeb13dd21a304ec9f6a90c6c647fc2b7a11164d48ea463a5dd197921
 ```
 
-Run from the repository root with fresh output directories. Enable Zba,
-native unaligned RAM accesses and relaxation of in-range calls to JAL.
-Rust 1.95 warns that `+relax` and `+unaligned-scalar-mem` are unstable.
-The [entry code](../firmware/machine_entry.S) keeps relaxation disabled
-while initializing gp.
-
 ```sh
-export CARGO_TARGET_DIR=tmp/target-intern
 D=$PWD/tmp/r86chip/pc
 mkdir -p "$D"
-cargo build --locked --release --no-default-features \
-  --features host,mcu,clock-rate,r86chip --bin r86-run
-CARGO_TARGET_RISCV32IM_UNKNOWN_NONE_ELF_RUSTFLAGS="-C target-feature=+zba,+relax,+unaligned-scalar-mem" \
-CARGO_PROFILE_RELEASE_DEBUG=2 cargo rustc --locked --release --no-default-features \
-  --features machine,r86chip-flags,clock-rate,mcu --bin r86chip-machine \
-  --target riscv32im-unknown-none-elf -- -C link-arg=-Tr86chip/firmware/machine.ld \
-  -C link-arg=--relax -C relocation-model=static
-FW=$CARGO_TARGET_DIR/riscv32im-unknown-none-elf/release/r86chip-machine
-RUN=$CARGO_TARGET_DIR/release/r86-run
 W=r86chip/experiments/workloads
 "$RUN" r86chip "$FW" --hdd-frozen --hdd tmp/usb/win2000-clean.vhd \
   --steps 6270196608 "$D/win2000" --ram-mib 32 --replay "$W/win2000-small.keys" \

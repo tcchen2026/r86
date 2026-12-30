@@ -85,7 +85,7 @@ fn histogram(machine: &Machine) {
     }
     assert!(get(WORKLOAD_FLAGS) & WORKLOAD_BOUNDARIES != 0);
     put(BOUNDARIES, JIT_HIST_MAGIC);
-    put(BOUNDARIES + 4, 3);
+    put(BOUNDARIES + 4, 4);
     put(BOUNDARIES + 8, JIT_HIST_BYTES as u32);
     #[cfg(feature = "r86chip")]
     if let Some(stats) = machine.chip_jit_stats() {
@@ -97,7 +97,6 @@ fn histogram(machine: &Machine) {
             .chain(&stats.unsupported)
             .chain(&stats.unsupported_f7)
             .chain(&stats.unsupported_0f)
-            .chain([&stats.revalidations])
             .enumerate()
         {
             put64(BOUNDARIES + 16 + i * 8, *value);
@@ -177,6 +176,15 @@ fn preloaded(limit: u64) -> ! {
         0
     };
     put(CHIP_EXTENSIONS, extensions);
+    #[cfg(chip_decode)]
+    // SAFETY: this hart exclusively owns the page-aligned preloaded RAM.
+    unsafe {
+        r86::chipinterp::probe::configure(
+            machine.cpu(),
+            GUEST as u32,
+            (GUEST + GUEST_BYTES) as u32,
+        );
+    }
     #[cfg(feature = "r86chip-native")]
     unsafe {
         r86::chipinterp::native::configure_ram(GUEST as u32, (GUEST + GUEST_BYTES) as u32);
@@ -201,7 +209,7 @@ fn preloaded(limit: u64) -> ! {
         #[cfg(feature = "r86chip")]
         {
             let counts = &machine.cpu().chip_counts;
-            put64(X86_COMPLETED, counts.completed);
+            put64(X86_COMPLETED, counts.completed());
             put64(X86_FAULT_ATTEMPTS, counts.fault_attempts);
             put64(X86_REPEAT_CHUNKS, counts.repeat_chunks);
             put64(X86_HALTED_POLLS, counts.halted_polls);

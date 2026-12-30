@@ -116,6 +116,33 @@ fn xflags_publish_together_with_one_result_and_preserve_control_bits() {
 }
 
 #[test]
+fn xcond_register_uses_explicit_flags_and_preserves_both_status_sets() {
+    let mut m = Memory::new(4096);
+    put(
+        &mut m,
+        0,
+        &[
+            control(4, 0, 1),   // committed CF
+            alu(0, 0, 0, 0, 0), // staged ZF and PF
+            alu(17, 17, 31, 7, 1),
+            alu(31, 18, 31, 7, 1),
+            control(5, 2, 0),
+            control(6, 0, 0),
+            control(5, 3, 0),
+            0x00100073,
+        ],
+    );
+    let mut c = Core::one_bank(0);
+    c.x[1] = 1;
+    c.x[17] = 0x880;
+    c.x[18] = 0x80;
+    c.x[31] = 0xffff_ff7c; // JL
+    assert_eq!(c.run(&mut m, 10).unwrap().cause, Cause::Breakpoint);
+    assert_eq!((c.x[17], c.x[31]), (0, 1));
+    assert_eq!((c.x[2], c.x[3]), (1, 0x44));
+}
+
+#[test]
 fn xflags_fault_after_alu_preserves_committed_state() {
     let mut m = Memory::new(4096);
     put(
@@ -167,6 +194,7 @@ fn xflags_reserved_forms_do_not_change_results_or_pending_status() {
         control(5, 3, 1) | 1 << 20,
         control(6, 3, 1) | 1 << 25,
         control(7, 3, 16),
+        alu(3, 1, 2, 7, 2),
     ] {
         let mut m = Memory::new(4096);
         put(

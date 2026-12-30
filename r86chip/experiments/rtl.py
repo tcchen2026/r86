@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare r86_system retirements with a separate sequential RV oracle.
 
-Qualify two-bank fixtures on the Rust ISS first. One-bank builds reject private
-bank instructions. The caches hide individual bus accesses. Compare the RAM
+Qualify each fixture on the Rust ISS with the same bank count. The caches
+hide individual bus accesses. Compare the RAM
 image after sync and all retired words, register writes and terminal traps.
 """
 import argparse
@@ -89,6 +89,7 @@ def reference(image, banks, fault_pc=-1):
     bank, pc, runtime_return, guest_return, reason = 0, 0x1000, 0, 0, 0
     events = []
     flags = pending_flags = 0
+    data_rows = 512 if banks == 1 else 1024
     guest_maps = {}
     guest_fetch_maps = {}
     write_line = None
@@ -98,6 +99,8 @@ def reference(image, banks, fault_pc=-1):
     service_vector, service_active = 0, False
     service_record = [0] * 4
     ea_registers, ea_info = None, MASK
+    first = bias = length = default16 = 0
+    saved_windows = {}
 
     def permits(mapping, address, width, required):
         if mapping is None or mapping[0] != address // 4096:
@@ -135,6 +138,71 @@ def reference(image, banks, fault_pc=-1):
 
             if op == 0x37:
                 value = word & 0xfffff000
+            elif op == 0x53 and f3 in (5, 6):
+                size, which = divmod(f7, 8)
+                if bank or size > 2 or which == 7 or (which != 6 and r2):
+                    illegal()
+                seg = reg(r2) if which == 6 else which
+                if seg >= 6:
+                    illegal()
+                offset = reg(r1)
+                base, limit, rights = guest_segments[seg]
+                address = (base + offset) & MASK
+                entry = guest_maps.get(address // 4096 % data_rows)
+                width = 1 << size
+                last = offset + width - 1
+                inside = offset > limit and last <= MASK if rights & 8 else last <= limit
+                required = f3 - 4
+                value = MASK
+                if (guest_context is not None and inside and rights & required
+                        and address % 4096 + width <= 4096
+                        and permits(entry, address, width, required)):
+                    value = entry[1] + address % 4096
+            elif op == 0x53 and f3 == 7:
+                if bank or r2 or f7 > 1:
+                    illegal()
+                remaining = length - ((reg(r1) - first) & MASK)
+                addr = (reg(r1) + bias) & MASK
+                value = MASK
+                if remaining > 0 and 0 < addr < 0x80000000:
+                    end = min(addr + remaining, (addr | 31) + 1, addr + (3 if f7 else 1))
+                    if end > len(mem):
+                        raise Fault(5, addr)
+                    value = mem[addr]
+                    if f7:
+                        stream = mem[addr:end]
+                        sizes = 0
+                        for count, byte in enumerate(stream, 1):
+                            if count == len(stream) or byte not in (0x66, 0x67):
+                                value = byte | (sizes ^ (3 * default16)) << 8 | count << 16
+                                break
+                            sizes |= 1 << (byte & 1)
+            elif op == 0x53:
+                if bank or (f7 and (f7 != 1 or f3 not in (0, 4))):
+                    illegal()
+                if f3 == 3 and not rd:
+                    first, bias, length = reg(r1), reg(r2), 0
+                elif f3 == 4 and not rd and reg(r1) <= 4096:
+                    length = reg(r1)
+                    default16 = reg(r2) & 1
+                    if not length:
+                        saved_windows.clear()
+                    elif f7:
+                        saved_windows[first >> 12 & 15] = first, bias, length, default16
+                elif f3 == 0 and f7 == 1 and not r2:
+                    address = reg(r1)
+                    row = saved_windows.get(address >> 12 & 15)
+                    value = 0
+                    if row and ((address - row[0]) & MASK) < row[2]:
+                        native = (address + row[1]) & MASK
+                        if 0 < native < 0x80000000:
+                            first, bias, length, default16 = row
+                            value = native
+                elif f3 <= 2 and not r2:
+                    offset = (reg(r1) - first) & MASK
+                    value = reg(r1) + bias if offset + (1 << f3) <= length else 0
+                else:
+                    illegal()
             elif op == 0x17:
                 value = pc + (word & 0xfffff000)
             elif op == 0x6f:
@@ -163,6 +231,31 @@ def reference(image, banks, fault_pc=-1):
                     if f3 not in (2, 4, 6):
                         illegal()
                     value = a * (1 << (f3 // 2)) + b
+                elif op == 0x13 and f3 == 1 and f7 == 0x30:
+                    unary = {0: 32 - a.bit_length(), 1: (a & -a).bit_length() - 1 if a else 32,
+                             2: a.bit_count(), 4: signed(a & 255, 8), 5: signed(a & 65535, 16)}
+                    if r2 not in unary:
+                        illegal()
+                    value = unary[r2]
+                elif op == 0x13 and f3 == 5 and ii in (0x287, 0x698):
+                    octets = a.to_bytes(4, 'little')
+                    value = (int.from_bytes(octets, 'big') if ii == 0x698 else
+                             int.from_bytes(bytes(255 if x else 0 for x in octets), 'little'))
+                elif f7 == 0x30 and (f3 == 5 or (op == 0x33 and f3 == 1)):
+                    count = (b if f3 == 5 else -b) & 31
+                    value = (a >> count) | (a << (32 - count))
+                elif op == 0x33 and f7 == 4 and f3 == 4 and r2 == 0:
+                    value = a & 65535
+                elif op == 0x33 and f7 == 5 and f3 >= 4:
+                    order = (lambda x: x) if f3 & 1 else signed
+                    value = (max if f3 & 2 else min)(a, b, key=order)
+                elif op == 0x33 and f7 == 32 and f3 in (4, 6, 7):
+                    value = {4: a ^ ~b, 6: a | ~b, 7: a & ~b}[f3]
+                elif f3 == 1 and f7 in (0x14, 0x24, 0x34):
+                    mask = 1 << (b & 31)
+                    value = {0x14: a | mask, 0x24: a & ~mask, 0x34: a ^ mask}[f7]
+                elif f3 == 5 and f7 == 0x24:
+                    value = (a >> (b & 31)) & 1
                 else:
                     if op == 0x33 and f7 != 0 and not (f7 == 32 and f3 in (0, 5)):
                         illegal()
@@ -178,13 +271,14 @@ def reference(image, banks, fault_pc=-1):
                     }[f3]
             elif op in (0x03, 0x23):
                 store = op == 0x23
-                if f3 not in ((0, 1, 2) if store else (0, 1, 2, 4, 5)):
+                parked = f3 == 6 and banks == 2 and not bank
+                if not parked and f3 not in ((0, 1, 2) if store else (0, 1, 2, 4, 5)):
                     illegal()
                 width = 1 << (f3 & 3)
                 addr = (reg(r1) + (si if store else ii)) & MASK
                 if addr + width > (1 << 31) and addr % width:
                     raise Fault(6 if store else 4, addr)
-                data = reg(r2) if store else 0
+                data = reg(r2, 1 if parked else bank) if store else 0
                 strobes = ((1 << width)-1) << (addr & 3) if store else 0
                 shifted = data << ((addr & 3)*8)
                 beats = [(addr & ~3, strobes & 15, shifted & MASK)]
@@ -200,6 +294,8 @@ def reference(image, banks, fault_pc=-1):
                     mem[addr:addr+width] = (data & ((1 << (width*8))-1)).to_bytes(width, "little")
                     events.extend(("S", *beat) for beat in beats)
                 else:
+                    if parked:
+                        dst_bank = 1
                     value = int.from_bytes(mem[addr:addr+width], "little")
                     if f3 < 4:
                         value = signed(value, width*8)
@@ -254,7 +350,8 @@ def reference(image, banks, fault_pc=-1):
                         flags = pending_flags
                     value = original & ~(mask << shift) | result << shift
                 else:
-                    if word >> 20 or (f3 == 4 and rd) or (f3 == 7 and r1 > 15):
+                    dynamic = f3 == 7 and f7 == 1
+                    if not dynamic and (word >> 20 or (f3 == 4 and rd) or (f3 == 7 and r1 > 15)):
                         illegal()
                     if f3 == 4:
                         flags = pending_flags = reg(r1) & 0x8d5
@@ -263,9 +360,10 @@ def reference(image, banks, fault_pc=-1):
                     elif f3 == 6:
                         flags, value = pending_flags, reg(r1)
                     else:
-                        cf, pf, zf, sf, of = (bool(flags & (1 << n)) for n in (0, 2, 6, 7, 11))
-                        value = int((of, cf, zf, cf or zf, sf, pf, sf != of, zf or sf != of)[r1 >> 1]
-                                    != bool(r1 & 1))
+                        status, cc = (reg(r1), reg(r2) & 15) if dynamic else (flags, r1)
+                        cf, pf, zf, sf, of = (bool(status & (1 << n)) for n in (0, 2, 6, 7, 11))
+                        value = int((of, cf, zf, cf or zf, sf, pf, sf != of, zf or sf != of)[cc >> 1]
+                                    != bool(cc & 1))
             elif op == 0x2b:
                 if f3 == 0:
                     mode = word >> 20
@@ -275,7 +373,7 @@ def reference(image, banks, fault_pc=-1):
                     page, offset = divmod(address, 4096)
                     required = (1, 2, 4, 3)[mode // 4]
                     entry = (guest_fetch_maps if mode // 4 == 2 else guest_maps).get(
-                        page % (4 if mode // 4 == 2 else 1024))
+                        page % (4 if mode // 4 == 2 else data_rows))
                     value = MASK
                     width = 1 << (mode % 4)
                     if permits(entry, address, width, required) and offset % width == 0:
@@ -290,7 +388,7 @@ def reference(image, banks, fault_pc=-1):
                     if not f7:
                         write_line = None
                     table = guest_fetch_maps if f7 else guest_maps
-                    index = address // 4096 % (4 if f7 else 1024)
+                    index = address // 4096 % (4 if f7 else data_rows)
                     table.pop(index, None)
                     if guest_base <= page * 4096 < guest_limit:
                         table[index] = (address // 4096, page * 4096, offset & 7,
@@ -300,7 +398,7 @@ def reference(image, banks, fault_pc=-1):
                 elif f3 == 2:
                     if rd or word >> 20:
                         illegal()
-                    guest_maps.pop(reg(r1) // 4096 % 1024, None)
+                    guest_maps.pop(reg(r1) // 4096 % data_rows, None)
                     guest_fetch_maps.pop(reg(r1) // 4096 % 4, None)
                     write_line = None
                 elif f3 == 3:
@@ -371,7 +469,7 @@ def reference(image, banks, fault_pc=-1):
                 base, limit, rights = guest_segments[seg]
                 linear = (base + offset) & MASK
                 page, page_offset = divmod(linear, 4096)
-                mapping = (guest_fetch_maps if fetch else guest_maps).get(page % (4 if fetch else 1024))
+                mapping = (guest_fetch_maps if fetch else guest_maps).get(page % (4 if fetch else data_rows))
                 if guest_context is None or guest_context[0] & 9 != 1:
                     service_reason = 1
                 elif (rights & required != required or
@@ -411,7 +509,7 @@ def reference(image, banks, fault_pc=-1):
             elif op == 0x7b:
                 if f3 == 0:
                     raw, start = reg(r1), reg(r2)
-                    if f7 or raw > 255 or raw >> 6 == 3:
+                    if (f7 and (bank or f7 not in (2, 3))) or raw > 255 or raw >> 6 == 3:
                         illegal()
 
                     def ea_read(addr, width):
@@ -427,31 +525,43 @@ def reference(image, banks, fault_pc=-1):
                         return int.from_bytes(mem[addr:addr+width], "little")
 
                     def ea_code(offset, width):
+                        if f7:
+                            addr = (start + bias) & MASK
+                            pos = (offset - start) & MASK
+                            if (not 0 < addr < 0x80000000 or addr % 4096 + pos + width > 4096
+                                    or ((start - first) & MASK) + pos + width > length):
+                                return None
+                            return ea_read(addr + pos, width)
                         base, limit, rights = guest_segments[1]
-                        linear, first = (base + offset) & MASK, (base + start) & MASK
+                        linear, initial = (base + offset) & MASK, (base + start) & MASK
                         page, within = divmod(linear, 4096)
                         mapping = guest_fetch_maps.get(page % 4)
                         if (not rights & 4 or offset < start or offset + width - 1 > limit
-                                or linear // 4096 != first // 4096 or within + width > 4096
+                                or linear // 4096 != initial // 4096 or within + width > 4096
                                 or mapping is None or mapping[0] != page or not mapping[2] & 4):
                             return None
                         return ea_read(mapping[1] + within, width)
 
                     def calculate_ea():
-                        if ea_registers is None or guest_context is None or guest_context[0] & 9 != 1:
+                        if ea_registers is None or (not f7 and (guest_context is None or guest_context[0] & 9 != 1)):
                             return None
                         mode, rm = raw >> 6, raw & 7
                         used, base, index, scale = 0, rm, None, 0
-                        if rm == 4:
+                        if f7 == 2:
+                            base = (3, 3, 5, 5, 6, 7, 5 if mode else None, 3)[rm]
+                            if rm < 4:
+                                index = 6 + rm % 2
+                        elif rm == 4:
                             sib = ea_code(start, 1)
                             if sib is None:
                                 return None
                             used, base, scale = 1, sib & 7, sib >> 6
                             if sib >> 3 & 7 != 4:
                                 index = sib >> 3 & 7
-                        if mode == 0 and base == 5:
+                        if f7 != 2 and mode == 0 and base == 5:
                             base = None
-                        width = 1 if mode == 1 else 4 if mode == 2 or base is None else 0
+                        whole = 2 if f7 == 2 else 4
+                        width = 1 if mode == 1 else whole if mode == 2 or base is None else 0
                         offset = 0
                         if width:
                             offset = ea_code((start + used) & MASK, width)
@@ -464,7 +574,7 @@ def reference(image, banks, fault_pc=-1):
                             offset += ea_read(ea_registers + base*4, 4)
                         if index is not None:
                             offset += ea_read(ea_registers + index*4, 4) << scale
-                        return offset & MASK, used*2 | int(base in (4, 5))
+                        return offset & (0xffff if f7 == 2 else MASK), used*2 | int(base in (4, 5))
 
                     calculated = calculate_ea()
                     if calculated is None:
@@ -500,7 +610,7 @@ def reference(image, banks, fault_pc=-1):
                     if f7 == 0:
                         value = reg(r1, 1)
                     elif f7 == 1 and r1 < 3:
-                        value = (reason, guest_return, 0x42320006)[r1]
+                        value = (reason, guest_return, 0x42320007)[r1]
                     else:
                         illegal()
                 elif f3 == 7 and bank == 0 and r2 == 0 and f7 == 0:
@@ -524,10 +634,11 @@ def reference(image, banks, fault_pc=-1):
     raise RuntimeError("reference timeout")
 
 
-def compare_iss(image_path, events, memory):
+def compare_iss(image_path, events, memory, banks=2):
     ram_path = image_path.with_suffix(".bin")
     # Native runner consumes the initial flat image, not the final memory.
-    observed = json.loads(run([SIMULATOR, "native", ram_path]))
+    options = ["--one-bank"] if banks == 1 else []
+    observed = json.loads(run([SIMULATOR, "native", ram_path, *options]))
     registers = [[None] * 32 for _ in range(2)]
     registers[0][0] = registers[1][0] = 0
     for event in events:
@@ -588,6 +699,83 @@ class Program:
         return bytes(self.mem)
 
 
+def window_cases():
+    p = Program()
+    p.li(1, 0xfffffffc)
+    p.li(2, 0x18004)
+    p.li(3, 4)
+    p.li(4, 0x21436587)
+    p.li(5, 0x18000)
+    p.emit(it(0x53, 8, 0, 1, 0), it(0x53, 0, 3, 1, 2),
+           it(0x53, 0, 4, 3, 0), it(0x53, 8, 2, 1, 0),
+           br(0, 8, 5, 8), 0,
+           st(2, 8, 4, 0), it(0x53, 9, 0, 1, 0), it(3, 9, 4, 9, 0),
+           st(0, 5, 3, 0), it(0x53, 10, 0, 1, 0), it(3, 10, 4, 10, 0),
+           br(0, 3, 10, 8), 0)
+    for size in (1, 2, 3, 4, 4096, 0):
+        p.li(7, size)
+        p.emit(it(0x53, 0, 4, 7, 0))
+        for pos in (0, -1, 1, 3, size - 1, size):
+            p.li(6, (pos - 4) & MASK)
+            p.emit(*(it(0x53, 12 + width, width, 6, 0) for width in range(3)))
+    p.li(7, 4097)
+    p.emit(it(0x53, 0, 4, 7, 0))
+    result = [("fetch_window", p.finish(), -1, False)]
+    p = Program()
+    for reg, val in enumerate((0x2000, 0x8000, 3, 0x3000, 0x2003, 0x2001,
+                               0x12000, 0xa000, 0x906766, 0x80000000), 1):
+        p.li(reg, val)
+    save = it(0x53, 0, 4, 3, 32 + 3)
+    p.emit(it(0x53, 11, 0, 1, 32), it(0x53, 0, 3, 1, 2), save,
+           it(0x53, 0, 3, 4, 2), it(0x53, 0, 4, 3, 0),
+           it(0x53, 12, 0, 5, 32), it(0x53, 13, 0, 4, 0),
+           st(2, 8, 9, 0), it(0x53, 6, 0, 6, 32), it(0x53, 14, 7, 1, 32),
+           it(0x53, 0, 3, 7, 2), save, it(0x53, 15, 0, 1, 32),
+           it(0x53, 16, 0, 7, 32), it(0x53, 0, 4, 0, 0),
+           it(0x53, 17, 0, 7, 32), it(0x53, 0, 3, 1, 10), save,
+           it(0x53, 18, 0, 1, 32), it(0x53, 0, 3, 0, 0), save,
+           it(0x53, 19, 0, 0, 32))
+    result.append(("fetch_window_recall", p.finish(), -1, False))
+    p = Program()
+    p.li(1, 0xfffffffe)
+    p.li(2, 0x18002)
+    p.li(3, 8)
+    p.li(4, 0x90676666)
+    p.li(5, 0x18000)
+    p.emit(it(0x53, 8, 7, 1, 32), st(2, 5, 4, 0), st(2, 5, 4, 4),
+           it(0x53, 0, 3, 1, 2), it(0x53, 0, 4, 3, 0), it(0x53, 8, 7, 1, 32))
+    for size, code16 in ((8, 0), (8, 1), (2, 1), (1, 0), (0, 1)):
+        p.li(7, size)
+        p.li(8, code16)
+        p.emit(it(0x53, 0, 4, 7, 8))
+        for pos in range(-1, 9):
+            p.li(6, (pos - 2) & MASK)
+            p.emit(it(0x53, 9, 7, 6, 32), it(0x13, 10, 0, 9, 1),
+                   it(0x53, 11, 7, 6, 0), rt(12, 4, 11, 9))
+    p.emit(it(0x53, 0, 4, 3, 0), st(0, 5, 3, 0), it(0x53, 1, 7, 1, 32))
+    result.append(("fetch_window_bytes", p.finish(), -1, False))
+    p = Program()
+    p.li(1, 0x18000)
+    p.li(2, 64)
+    p.li(3, 0x67666667)
+    p.li(4, 0x90908b66)
+    p.emit(it(0x53, 0, 3, 0, 1), it(0x53, 0, 4, 2, 0))
+    for start in (0, 4, 24, 28):
+        p.li(5, start + 3)
+        p.li(6, start + 2)
+        p.emit(st(2, 1, 3, start), st(2, 1, 4, start + 4),
+               it(0x53, 10, 7, 5, 32), it(0x53, 11, 7, 6, 32),
+               st(0, 1, 3, start + 5), it(0x53, 12, 7, 5, 32))
+    result.append(("fetch_window_lines", p.finish(), -1, False))
+    for address in (0, 0x80000000, SIZE + 2):
+        p = Program()
+        p.li(1, address)
+        p.li(2, 1)
+        p.emit(it(0x53, 0, 3, 0, 1), it(0x53, 0, 4, 2, 0), it(0x53, 3, 7, 0, 32))
+        result.append((f"fetch_window_at_{address:x}", p.finish(), -1, False))
+    return result
+
+
 def tlb_cases():
     """Real native probe/service code, qualified before RTL against the Rust ISS.
 
@@ -616,6 +804,36 @@ def tlb_cases():
                     p.li(1, 0xfffff000 + off)
                     p.emit(it(0x2b, 1, 0, 1, intent * 4 + size))
     result.append(("xtlb_permissions", p.finish(), -1, False))
+
+    p = Program()
+    region(p)
+    for ctl in (0, 0x37, 0x39):
+        p.li(1, ctl)
+        p.emit(it(0x2b, 0, 5, 1, 0))
+        # A known SS and a register-selected segment. Test both sides of
+        # an inclusive limit, a page edge and a partial write permission.
+        for rights, limit in ((3, 0xffe), (1, MASK), (11, 8)):
+            p.li(1, 0x4000); p.li(2, limit)
+            p.emit(it(0x2b, 2, 6, 1, (rights << 5) | 2))
+            fill_view(p, 0x4000, 0x10009)
+            for width in range(3):
+                for offset in (8, 9, 63, 64, 0xffb, 0xffc, 0xfff):
+                    p.li(3, offset); p.li(4, 2)
+                    p.emit(it(0x53, 7, 5, 3, ((width*8+2) << 5)),
+                           it(0x53, 4, 6, 3, ((width*8+6) << 5) | 4),
+                           rt(8, 4, 4, 7))
+    # The one-bank table aliases these two pages. Both check full tags.
+    fill_view(p, 0x4000, 0x10003)
+    fill_view(p, 0x204000, 0x12003)
+    for offset in (9, 0x200009):
+        p.li(3, offset)
+        p.emit(it(0x53, 7, 5, 3, 2 << 5))
+    result.append(("xprobe", p.finish(), -1, False))
+    for segment in (6, 0x103):
+        p = Program()
+        p.li(3, 0); p.li(4, segment)
+        p.emit(it(0x53, 4, 5, 3, (6 << 5) | 4))
+        result.append((f"xprobe_bad_segment_{segment}", p.finish(), -1, False))
 
     p = Program()
     fill(p, 0x4000, 0x10007) # reset has an empty window
@@ -1087,11 +1305,11 @@ def ea_cases():
         expected[p.pc] = value & MASK
         p.emit(word)
 
-    def calculate(p, expected, raw, start, value, info, destination=12):
+    def calculate(p, expected, raw, start, value, info, destination=12, form=0):
         p.li(10, raw); p.li(11, start); p.li(12, 0xdeadbeef)
         if info == MASK:  # rejection preserves whichever rd was selected
             value = {0: 0, 10: raw, 11: start, 12: 0xdeadbeef}[destination]
-        expect(p, expected, custom(0x7b, 0, destination, 10, 11),
+        expect(p, expected, custom(0x7b, 0, destination, 10, 11, form),
                value if destination else 0)
         expect(p, expected, custom(0x7b, 1, 13), info)
 
@@ -1113,6 +1331,55 @@ def ea_cases():
         if reads is not None:
             assert [e[1] for e in trace if e[0] == "D"] == reads, (name, trace)
         result.append((name, image, -1, bank_only))
+
+    # No CS or page-table proof. Use only the published byte range.
+    p, expected = Program(), {}
+    struct.pack_into("<8I", p.mem, 0x8000, *values)
+    p.li(9, 0x8000); p.emit(custom(0x7b, 2, a=9))
+    p.li(1, 0xfffffff0); p.li(2, 0x10010); p.li(3, 4096)
+    p.emit(custom(0x53, 3, a=1, b=2), custom(0x53, 4, a=3))
+    for mode in range(3):
+        for rm in range(8):
+            bx, bp, si, di = (values[i] for i in (3, 5, 6, 7))
+            base = (bx+si, bx+di, bp+si, bp+di, si, di, bp if mode else 0, bx)[rm]
+            width = 1 if mode == 1 else 2 if mode == 2 or (mode == 0 and rm == 6) else 0
+            for lane in range(4):
+                pos = 32*(mode*8+rm) + 8*lane + lane
+                struct.pack_into("<H", p.mem, 0x10000+pos, 0xa589)
+                disp = (0, -119, 0xa589)[width]
+                ss = rm in (2, 3) or (rm == 6 and mode != 0)
+                calculate(p, expected, 64*mode+rm, (pos-16) & MASK,
+                          (base+disp) & 0xffff, width*2 + ss, form=2)
+    finish("xwea_word", p, expected)
+
+    p, expected = setup(), {}
+    p.li(1, 0x3000); p.li(2, 0xd000); p.li(3, 5)
+    p.emit(custom(0x53, 3, a=1, b=2), custom(0x53, 4, a=3))
+    p.mem[0x10000:0x10005] = bytes((0x65, 0xfc, 0xff, 0xff, 0xff))
+    calculate(p, expected, 4, 0x3000, -4, 10, form=3)
+    p.li(6, 0x10000); p.li(7, 0x42); p.emit(st(0, 6, 7, 1))
+    calculate(p, expected, 6, 0x3001, 0xff42, 4, destination=11, form=2)
+    p.li(3, 4); p.emit(custom(0x53, 4, a=3))
+    calculate(p, expected, 4, 0x3000, 0, MASK, form=3)
+    calculate(p, expected, 6, 0x3003, 0, MASK, form=2)
+    calculate(p, expected, 0x46, 0x2fff, 0, MASK, form=2)
+    p.emit(custom(0x53, 4))
+    calculate(p, expected, 2, MASK, (values[5]+values[6]) & 0xffff, 1, form=2)
+    finish("xwea_current", p, expected)
+
+    p, expected = setup(), {}
+    p.li(1, 0x10fff); p.li(2, 8)
+    p.emit(custom(0x53, 3, b=1), custom(0x53, 4, a=2))
+    calculate(p, expected, 6, 0, 0, MASK, form=2)
+    calculate(p, expected, 0x84, 0, 0, MASK, form=3)
+    finish("xwea_page", p, expected, reads=[0x10ffc])
+
+    p, expected = setup(), {}
+    p.li(31, 0x4000); p.emit(custom(0x7b, 4, a=31))
+    p.finish(); p.pc = 0x4000
+    word = custom(0x7b, 0, 12, 0, 0, 2)
+    p.emit(word)
+    finish("xwea_bank", p, expected, bank_only=True, trap=(2, word), reads=[])
 
     matrix = [(mode, rm, sib, lane)
               for mode in range(3) for rm in range(8)
@@ -1331,6 +1598,7 @@ def jit_isa_cases():
 def cases():
     rng = random.Random(0x8632)
     result = []
+    result.extend(window_cases())
     result.extend(tlb_cases())
     result.extend(guest_memory_cases())
     result.extend(ea_cases())
@@ -1361,8 +1629,10 @@ def cases():
     for combination in range(64):
         flags = sum(((combination >> n) & 1) << bit for n, bit in enumerate((0, 2, 4, 6, 7, 11)))
         p.li(1, flags); p.emit(it(0x0b, 0, 4, 1, 0))
+        p.li(17, ~flags)
         for cc in range(16):
-            p.emit(it(0x0b, 2, 7, cc, 0))
+            p.emit(it(0x0b, 2, 7, cc, 0), it(0x13, 31, 0, 0, 0x70 + cc),
+                   it(0x0b, 31, 7, 17, (1 << 5) | 31))
     result.append(("xflags_conditions", p.finish(), -1, False))
     p = Program()
     p.li(1, 0x203); p.emit(it(0x0b, 0, 4, 1, 0))
@@ -1387,6 +1657,77 @@ def cases():
             p.emit(it(0x13, rd, f3, a, imm))
     p.emit(0x12345297)  # AUIPC
     result.append(("alu", p.finish(), -1, False))
+
+    p = Program()
+    p.li(1, 0x18000)
+    for a, b in ((0, 0), (0xffff0080, 32), (0x80008103, 63), (0xffffffff, 0x80000009)):
+        p.li(2, a)
+        p.li(3, b)
+        p.emit(st(2, 1, 2, 1))
+        for f, imm in ((1, 0x600), (1, 0x601), (1, 0x602), (1, 0x604), (1, 0x605),
+                       (5, 0x287), (5, 0x698), (5, 0x600 | (b & 31))):
+            p.emit(it(0x03, 4, 2, 1, 1), it(0x13, 4, f, 4, imm), rt(6, 4, 4, 2))
+        p.emit(rt(5, 4, 2, 0, 4), rt(6, 0, 5, 3))
+        for k, f in ((32, 4), (32, 6), (32, 7), (5, 4), (5, 5), (5, 6), (5, 7),
+                     (0x30, 1), (0x30, 5), (0x14, 1), (0x24, 1), (0x34, 1), (0x24, 5)):
+            p.emit(it(0x13, 4, 0, 3, 0), rt(4, f, 2, 4, k), rt(5, 0, 4, 3))
+            if k in (0x14, 0x24, 0x34):
+                p.emit(it(0x13, 6, f, 2, k << 5 | (b & 31)), rt(7, 4, 4, 6))
+    result.append(("bit_ops", p.finish(), -1, False))
+
+    # Feed either input of the next operation from a cached or split
+    # load. Follow the result through a shift, a late lane write and
+    # a store. Consecutive writes deliberately name the same register.
+    p = Program()
+    p.li(1, 0x18000)
+    p.li(2, 0x8001001f)
+    p.emit(st(2, 1, 2, 0), st(2, 1, 2, 4))
+    for off in (0, 1):
+        for f3 in range(8):
+            for a, b in ((2, 3), (3, 2), (3, 3)):
+                for f7 in ((0, 32) if f3 in (0, 5) else (0,)):
+                    p.emit(it(0x03, 3, 2, 1, off), rt(3, f3, a, b, f7),
+                           rt(4, 5, 3, 2, 32), rt(4, 1, 3, 4),
+                           it(0x0b, 4, 3, 4, 2), rt(5, 0, 4, 3),
+                           st(2, 1, 5, 8), it(0x03, 6, 2, 1, 8))
+    result.append(("alu_chain", p.finish(), -1, False))
+
+    # A lane result and a younger load can reach the same consumer.
+    # Intervening divides must leave a waiting source intact on either
+    # port, including while the consumer itself is held.
+    p = Program()
+    p.li(1, 0x18000)
+    p.li(2, 0xa13c44eb)
+    p.li(3, 7)
+    p.emit(st(2, 1, 2, 0), it(0x03, 0, 2, 1, 0))
+    for gap in range(4):
+        for a, b in ((4, 5), (5, 4), (4, 4)):
+            p.emit(it(0x0b, 4, 3, 2, 3), it(0x03, 5, 2, 1, 0), rt(6, 0, a, b))
+            p.emit(it(0x0b, 4, 2, 6, 3), rt(7, 5, 2, 3, 1))
+            for i in range(gap):
+                p.emit(it(0x13, 8, 0, 2, i))
+            p.emit(rt(9, 4, a, b), st(2, 1, 9, 4))
+    result.append(("late_operands", p.finish(), -1, False))
+
+    # A jump table load feeds JALR directly or across an independent
+    # store. The link can overwrite the target register only after use.
+    p = Program()
+    p.li(1, 0x18000)
+    for gap in range(3):
+        for rd in (0, 5, 6):
+            target = p.pc + 4 * (6 + gap)
+            p.li(2, target | 1)
+            p.emit(st(2, 1, 2, 0), it(0x03, 5, 2, 1, 0))
+            for i in range(gap):
+                p.emit(st(2, 1, 2, 4 + i * 4))
+            p.emit(it(0x67, rd, 0, 5, 0), 0xffffffff)
+            assert p.pc == target
+    result.append(("load_jalr", p.finish(), -1, False))
+    p = Program()
+    p.li(1, 0x18000)
+    p.li(2, 0x1003)
+    p.emit(st(2, 1, 2, 0), it(0x03, 5, 2, 1, 0), it(0x67, 5, 0, 5, 0))
+    result.append(("load_jalr_align", p.finish(), -1, False))
 
     p = Program()
     edges = (0, 1, 2, 0x7fffffff, 0x80000000, 0x80000001, 0xfffffffe, MASK)
@@ -1422,6 +1763,15 @@ def cases():
         p.emit(st(2, 1, 2, off), it(0x03, 3, 2, 1, off),
                it(0x03, 4, 1, 1, off), it(0x03, 5, 5, 1, off),
                st(1, 1, 4, off), it(0x03, 6, 2, 1, off-1))
+    # A store can still be in X or on the write port when a following
+    # load needs a lane of its second word. Include the last line beat.
+    for off in (4, 16, 28, 32):
+        p.li(2, 0xa5b68000 + off)
+        p.emit(st(2, 1, 2, off - 4), st(2, 1, 2, off),
+               it(0x03, 3, 2, 1, off - 3), it(0x03, 4, 2, 1, off - 2),
+               st(0, 1, 3, off), it(0x03, 5, 2, 1, off - 1),
+               st(0, 1, 4, off), it(0x13, 6, 0, 0, 1),
+               it(0x03, 7, 1, 1, off - 1), it(0x03, 8, 5, 1, off - 1))
     result.append(("ram_unaligned", p.finish(), -1, False))
     for name, base, word in (
         ("ram_lw_end", SIZE, it(0x03, 0, 2, 1, -1)),
@@ -1471,6 +1821,31 @@ def cases():
     p.emit(it(0x7b, 0, 5, 0, 7), 0xffffffff)
     result.append(("banking", bytes(p.mem), -1, True))
 
+    p = Program()
+    p.li(9, 0x18000)
+    p.li(10, 0xdeadbeef)
+    p.emit(st(2, 9, 10, -4), it(3, 9, 6, 9, -4), st(6, 9, 9, 4),
+           it(3, 10, 6, 9, 4), it(0x7b, 13, 6, 10, 0),
+           st(6, 9, 10, -1), it(3, 11, 6, 9, -1), st(6, 9, 11, 16),
+           it(3, 0, 6, 9, 4), st(6, 9, 0, 4), it(3, 14, 2, 9, 4))
+    p.li(1, 0x4000)
+    p.emit(it(0x7b, 0, 4, 1, 0), it(0x7b, 15, 6, 12, 0))
+    p.finish()
+    p.pc = 0x4000
+    p.emit(rt(12, 0, 9, 11), it(0x7b, 0, 5, 0, 1))
+    result.append(("bank_memory", bytes(p.mem), -1, True))
+    for op, word in (("load", it(3, 0, 6, 1, -1)), ("store", st(6, 1, 0, -1))):
+        p = Program()
+        p.li(1, SIZE)
+        p.emit(word)
+        result.append((f"bank_memory_fault_{op}", p.finish(), -1, False))
+        p = Program()
+        p.li(1, 0x4000)
+        p.emit(it(0x7b, 0, 4, 1, 0))
+        p.pc = 0x4000
+        p.emit(word)
+        result.append((f"bank_memory_illegal_{op}", p.finish(), -1, True))
+
     # Store is delayed while the frontend may fetch the old target word. FENCE.I
     # must discard that word and refetch the newly written instruction.
     p = Program()
@@ -1486,7 +1861,8 @@ def cases():
                it(0x7b, 0, 5, 0, 0), it(0x7b, 1, 6, 3, 32), xjcc(16, 0),
                it(0x0b, 1, 4, 1, 0), it(0x0b, 2, 5, 1, 1),
                it(0x0b, 2, 7, 16, 0), 0x8200000b, 0x2000100b,
-               0x4200000b, 0x0e10000b]
+               0x4200000b, 0x0e10000b, rt(2, 4, 1, 1, 4), it(0x13, 2, 1, 1, 0x603),
+               it(0x13, 2, 5, 1, 0x6b8), rt(2, 5, 1, 1, 0x14)]
     endings = [(f"illegal_{n}", word) for n, word in enumerate(invalid)]
     endings += [("load_fault", it(0x03, 0, 2, 1, 0)),
                 ("store_fault", st(2, 1, 1, 0)), ("jal_align", jal(2, 2)),
@@ -1600,8 +1976,6 @@ def main():
         path = OUT / f"{name}.hex"
         path.write_text("".join(f"{b:02x}\n" for b in image))
         path.with_suffix(".bin").write_bytes(image)
-        compare_iss(path, *reference(image, 2))
-    print(f"ISS passed {len(programs)} native fixtures", flush=True)
 
     rows = []
     for banks in ([args.banks] if args.banks else (1, 2)):
@@ -1613,6 +1987,7 @@ def main():
             schedules.append(("iverilog", ["vvp", out / "system.vvp"], 7))
         for name, image, _, _ in programs:
             expected, final_memory = reference(image, banks)
+            compare_iss(OUT / f"{name}.hex", expected, final_memory, banks)
             for engine, command, latency in schedules:
                 log = run([*command, f"+IMAGE={OUT / name}.hex", "+SEED=34354", f"+LATENCY={latency}",
                            f"+GAPS={int(latency > 0)}", f"+RAM_BYTES={len(image)}"])

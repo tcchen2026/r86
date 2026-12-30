@@ -40,11 +40,20 @@ interrupt delivery and page-table A/D writes stay in shared software.
 
 ## Precise execution without region rollback
 
+The [native boundary](../jit/native.rs) transfers the eight GPRs
+between the explicit register array and the parked bank with
+[XBLW and XBSW](../sim/rv32.rs). Install the service vector with the
+mapping after a cold start. The optional `r86chip-native` interpreter
+owns a separate vector, so that build saves and restores it at each entry.
+
 A guest-memory miss redirects to a bank-1 service stub. XLEAVE returns
 to bank 0. XGRET ends service before firmware reads its saved record or
 makes another guest access. Use the [shared proofs](GUEST_MEMORY.md)
 to retry, complete a qualified scalar store once or return the whole
 instruction to the interpreter. Unexpected native traps are errors.
+A data read can republish write access only when the live software
+write translation names exactly the same backing token. A limited
+write to a watched page cannot authorize writes to the full page.
 
 MOV and POP into ES, DS, FS or GS can use the interpreter's
 [`try_load_cached_segment`](../../src/x86/interp.rs). It accepts a null
@@ -59,9 +68,12 @@ REP MOVS and STOS skip memory entirely at zero count. Otherwise
 segments, eligible alignment, one page per range, and the shared
 `try_cached_copy` or `try_cached_repeat` proof. A missing MOVS grant
 on either side leaves both walks to the interpreter. One-sided refill
-would miss a source A-bit update after Windows ages a page. Physical
-overlap, backwards traversal, multiple pages and long operations also
-use the interpreter's original chunk and restart rules.
+would miss a source A-bit update after the guest ages a page. With
+overlapping physical ranges, even two cached grants must fall through.
+The interpreter walks both pages before detecting the overlap and
+can set A again. See `rep-overlap-walk` in the [firmware tests](../experiments/jit_checks.py).
+Backwards traversal, multiple pages and long operations also use the
+interpreter's original chunk and restart rules.
 
 Repeated CMPSB and SCASB/W/D with 32-bit addresses compare in guest
 order, in either direction. Keep the pointers and count in scratch.

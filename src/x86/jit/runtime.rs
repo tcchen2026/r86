@@ -1170,6 +1170,11 @@ impl Engine {
         else {
             return Ok(Lookup::Interpret);
         };
+        // A resident refill can displace another page after sync_mapping.
+        // Retire its links before entering the new chain.
+        if let Some((base, mask)) = cpu.take_jit_invalidated_range() {
+            self.invalidate_links(base, mask);
+        }
         let backing = bus.jit_ram_offset(hit.backing);
         // Preserve the full EIP origin and segment qualifications in one word.
         // Lookup hashes and compares two u64s instead of three scalar fields;

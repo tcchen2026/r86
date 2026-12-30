@@ -77,11 +77,80 @@ fn slice(machine: &mut Machine, mut limit: u64, inputs: &mut &[u8]) {
     pc::slice(machine, limit);
 }
 
+fn configure_interpreter(_machine: &Machine) {
+    #[cfg(chip_decode)]
+    // SAFETY: this bare-metal PC owns the one hart and its guest backing
+    // throughout execution. A cold replay starts with no hardware proofs.
+    unsafe {
+        r86::chipinterp::probe::configure(
+            _machine.cpu(),
+            GUEST as u32,
+            GUEST as u32 + get(CONFIG + 16),
+        );
+    }
+    #[cfg(feature = "r86chip-native")]
+    // SAFETY: machine_main grants this page-aligned backing to this PC
+    // until the final observation. A cold replay resets the hardware window.
+    unsafe {
+        r86::chipinterp::native::configure_ram(GUEST as u32, GUEST as u32 + get(CONFIG + 16));
+    }
+}
+
+// Scan the existing VRAM. Only the format and effective VGA palette
+// cross the native port. A partial final row cannot be fetched by DMA.
+#[cfg(feature = "tang-nano20k")]
+fn display(machine: &Machine, palette: &mut [[u8; 4]; 256]) {
+    use r86::devices::vga::RowDecoder;
+    fn write(port: u32, value: u32) {
+        // SAFETY: the Nano monitor accepts aligned native word stores here.
+        unsafe { (port as *mut u32).write_volatile(value) };
+    }
+    let vga = machine.vga();
+    let mode = vga.mode_info();
+    let mut descriptor = 0;
+    if mode.bpp == 8
+        && (1..=1024).contains(&mode.width)
+        && mode.width % 32 == 0
+        && (1..=768).contains(&mode.height)
+        && mode.stride == u32::from(mode.width)
+    {
+        let rows = vga.graphics_rows().unwrap();
+        let (bytes, pitch, _) = rows.span(0..mode.height);
+        let offset = (bytes.as_ptr() as usize).wrapping_sub(VIDEO);
+        if offset < GUEST - VIDEO && offset % 32 == 0 && bytes.len() == pitch * mode.height as usize
+        {
+            let RowDecoder::Indexed(colors) = &rows.decoder else {
+                unreachable!()
+            };
+            for (i, (&color, old)) in colors.iter().zip(palette).enumerate() {
+                if color != *old {
+                    *old = color;
+                    let [r, g, b, _] = color;
+                    write(pc::DVI_COLOR, u32::from_le_bytes([r, g, b, i as u8]));
+                }
+            }
+            descriptor =
+                ((offset as u32 / 32) << 16) | (u32::from(mode.height) << 6) | (pitch as u32 / 32);
+        }
+    }
+    write(pc::DVI_MODE, descriptor);
+}
+
 pub fn run(pages: &'static mut [u8], limit: u64) -> ! {
     let mut machine = Machine::new_chip_pc(pages).unwrap();
     let disk = Disk::platform(0, u64::from(get(CONFIG + 8)), true).unwrap();
-    pc::boot(&mut machine, disk);
-    machine.set_chip_jit_enabled(true).unwrap();
+    let flags = get(WORKLOAD_FLAGS);
+    pc::boot(
+        &mut machine,
+        disk,
+        get(PC_TICKS_PER_STEP),
+        flags & WORKLOAD_NO_CDROM != 0,
+    );
+    assert_eq!(flags & WORKLOAD_JIT != 0, !NANO);
+    configure_interpreter(&machine);
+    if !NANO {
+        machine.set_chip_jit_enabled(true).unwrap();
+    }
     let len = get(INPUT) as usize;
     assert!(len <= OUTPUT - INPUT - 4);
     // SAFETY: the loader owns this immutable range, disjoint from firmware
@@ -91,22 +160,38 @@ pub fn run(pages: &'static mut [u8], limit: u64) -> ! {
         // A reset window starts at the ELF entry point.
         replay(&mut machine, limit, inputs)
     }
+    let board = flags & WORKLOAD_BOARD != 0;
+    #[cfg(feature = "tang-nano20k")]
+    let (mut palette, mut next_display) = ([[0u8; 4]; 256], 0);
     while machine.step_count() < limit {
         slice(&mut machine, limit, &mut inputs);
         let step = machine.step_count();
-        let mut state = boundary(step, machine.cpu());
+        #[cfg(feature = "tang-nano20k")]
+        if flags & WORKLOAD_DVI != 0 && (step >= next_display || step == limit) {
+            display(&machine, &mut palette);
+            next_display = step.saturating_add(32768);
+        }
+        if board && step < limit {
+            continue;
+        }
         if step % pc::WINDOW == 0 || step == limit {
-            let stats = machine.chip_jit_stats().unwrap();
-            put64(JIT_NATIVE, stats.native_steps);
-            put64(JIT_USER, stats.native_user_steps);
-            put64(JIT_INVOKES, stats.invocations);
-            put64(JIT_BLOCKS, stats.compiled_blocks);
-            put64(JIT_INVALIDATIONS, stats.invalidations);
-            put64(JIT_CLEARS, stats.cache_clears);
+            if let Some(stats) = machine.chip_jit_stats() {
+                put64(JIT_NATIVE, stats.native_steps);
+                put64(JIT_USER, stats.native_user_steps);
+                put64(JIT_INVOKES, stats.invocations);
+                put64(JIT_BLOCKS, stats.compiled_blocks);
+                put64(JIT_INVALIDATIONS, stats.invalidations);
+                put64(JIT_CLEARS, stats.cache_clears);
+            }
             put(HEAP_PEAK, reusable_heap::high_water() as u32);
-            put64(X86_COMPLETED, machine.cpu().chip_counts.completed);
+            put64(X86_COMPLETED, machine.cpu().chip_counts.completed());
             histogram(&machine);
         }
+        if board {
+            record_end(&machine);
+            break;
+        }
+        let mut state = boundary(step, machine.cpu());
         call(
             pc::COMPARE,
             0,
@@ -114,19 +199,43 @@ pub fn run(pages: &'static mut [u8], limit: u64) -> ! {
             size_of_val(&state),
         );
         if get(REPLAY) != 0 {
-            machine.chip_cold_resume();
+            configure_interpreter(&machine);
+            if !NANO {
+                machine.chip_cold_resume();
+            }
             replay(&mut machine, limit, inputs)
         }
     }
     let mode = machine.vga().mode_info();
     let len = mode.width as usize * mode.height as usize * 4;
-    // The final reference frame reuses the translation arena after execution.
-    machine.set_chip_jit_enabled(false).unwrap();
-    let mut bytes = alloc::vec![0; len];
-    machine.vga().render_rgba(&mut bytes).unwrap();
+    // Both paths have completed the last CPU and RAM observation.
+    #[cfg(feature = "tang-nano20k")]
+    let bytes = machine.into_chip_frame(len);
+    #[cfg(not(feature = "tang-nano20k"))]
+    let mut bytes = {
+        machine.set_chip_jit_enabled(false).unwrap();
+        let mut frame = alloc::vec![0; len];
+        machine.vga().render_rgba(&mut frame).unwrap();
+        frame
+    };
     put(HEAP_PEAK, reusable_heap::high_water() as u32);
-    call(pc::FRAME, u32::from(mode.width), bytes.as_mut_ptr(), len);
+    if board {
+        // The frame stays live until EBREAK. The monitor reads it after sync.
+        put(BOARD_FRAME, bytes.as_ptr() as u32);
+        put(BOARD_FRAME + 4, u32::from(mode.width));
+        put(BOARD_FRAME + 8, u32::from(mode.height));
+    } else {
+        call(pc::FRAME, u32::from(mode.width), bytes.as_mut_ptr(), len);
+    }
     finish(3)
+}
+
+fn record_end(machine: &Machine) {
+    let end = machine.step_count();
+    put64(STEPS_LO, end);
+    for (i, value) in boundary(end, machine.cpu()).into_iter().enumerate() {
+        put(REPLAY_END + i * 4, value);
+    }
 }
 
 fn replay(machine: &mut Machine, limit: u64, mut inputs: &[u8]) -> ! {
@@ -136,12 +245,10 @@ fn replay(machine: &mut Machine, limit: u64, mut inputs: &[u8]) -> ! {
     while machine.step_count() < target {
         slice(machine, limit, &mut inputs);
     }
-    let end = machine.step_count();
-    put64(STEPS_LO, end);
-    put64(X86_COMPLETED, machine.cpu().chip_counts.completed);
-    put64(JIT_NATIVE, machine.chip_jit_stats().unwrap().native_steps);
-    for (i, value) in boundary(end, machine.cpu()).into_iter().enumerate() {
-        put(REPLAY_END + i * 4, value);
+    record_end(machine);
+    put64(X86_COMPLETED, machine.cpu().chip_counts.completed());
+    if let Some(stats) = machine.chip_jit_stats() {
+        put64(JIT_NATIVE, stats.native_steps);
     }
     finish(4)
 }

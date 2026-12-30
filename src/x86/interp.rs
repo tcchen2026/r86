@@ -389,13 +389,9 @@ impl MemAddr {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rm32 {
+    // The three ModR/M bits select the register. Byte operations map
+    // codes 4..7 to AH..BH in read_reg8 and write_reg8.
     Reg(Reg32),
-    Mem(MemAddr),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Rm8 {
-    Reg(u8),
     Mem(MemAddr),
 }
 
@@ -634,8 +630,8 @@ impl Interpreter {
             0 => movs,
             1 => stos,
             2 => lods,
-            3 | 4 => scas,
-            5 | 6 => cmps,
+            3 | 4 => compare_string::<B, true>,
+            5 | 6 => compare_string::<B, false>,
             _ => panic!("invalid native REP operation"),
         };
         let result = execute(
@@ -674,6 +670,18 @@ impl Interpreter {
         BatchResult { ran: 1, stop }
     }
 
+    // The chip owns the hardware cursor for the entire outer batch, including
+    // cold and single-step handoffs. Refills, invalidations and decoder writes
+    // update it in place. A cold replay re-enters here with a reset core.
+    #[cfg(chip_jit)]
+    #[inline(always)]
+    pub(crate) fn begin_chip_batch<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+        bus.sync_ioram(cpu);
+        #[cfg(chip_decode)]
+        crate::chipinterp::publish_regs(cpu);
+        cpu.fetch_cursor.publish(cpu.code_default16());
+    }
+
     #[inline(always)]
     pub fn run_batch<B: Bus>(
         cpu: &mut Cpu,
@@ -683,6 +691,8 @@ impl Interpreter {
     ) -> BatchResult {
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         let _chip_cache = crate::chipinterp::native::CacheScope::enter(cpu);
+        #[cfg(chip_jit)]
+        Self::begin_chip_batch(cpu, bus);
         Self::run_counted_batch::<B, false, false>(
             cpu,
             bus,
@@ -798,11 +808,8 @@ impl Interpreter {
         result
     }
 
-    /// Completion diagnostics are observed when execution returns to a caller.
-    /// Charge a successful batch in bulk instead of updating a 64-bit counter
-    /// after each guest instruction on RV32. Faults, REP yields and halted polls
-    /// record themselves at their actual event; none inflate the denominator.
-    /// This does not change guest TSC, event deadlines or instruction stepping.
+    /// Record attempts once per batch. Counts::completed subtracts faults,
+    /// partial REP chunks and halted polls at observation time.
     #[inline(always)]
     fn run_counted_batch<B: Bus, const SINGLE: bool, const CONTROL: bool>(
         cpu: &mut Cpu,
@@ -815,23 +822,16 @@ impl Interpreter {
         #[cfg(chip_jit)] resume_on_segment: bool,
         #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
-        bus.sync_ioram(cpu);
-        #[cfg(feature = "r86chip")]
-        let before = cpu.chip_counts.incomplete();
-        // One copy of the large decoder on the chip. Other hosts retain
-        // their specialized loops with no run-time control test.
-        #[cfg(chip_jit)]
-        let execute = Self::run_batch_inner::<B, SINGLE, false>;
         #[cfg(not(chip_jit))]
-        let execute = Self::run_batch_inner::<B, SINGLE, CONTROL>;
+        bus.sync_ioram(cpu);
+        // Keep the JIT control-boundary check out of ordinary batches.
+        // The one-bank firmware only instantiates the continuous loop.
         let mut chunk = |step, count| {
-            execute(
+            Self::run_batch_inner::<B, SINGLE, CONTROL>(
                 cpu,
                 bus,
                 step,
                 count,
-                #[cfg(chip_jit)]
-                CONTROL,
                 #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
                 until_control.as_deref_mut(),
                 #[cfg(chip_jit)]
@@ -847,12 +847,7 @@ impl Interpreter {
         };
         #[cfg(feature = "r86chip")]
         {
-            let incomplete = cpu.chip_counts.incomplete().wrapping_sub(before);
-            debug_assert!(incomplete <= result.ran);
-            cpu.chip_counts.completed = cpu
-                .chip_counts
-                .completed
-                .wrapping_add(result.ran - incomplete);
+            cpu.chip_counts.attempts = cpu.chip_counts.attempts.wrapping_add(result.ran);
         }
         result
     }
@@ -891,14 +886,12 @@ impl Interpreter {
         bus: &mut B,
         start_step: u64,
         budget: u32,
-        #[cfg(chip_jit)] stop_at_control: bool,
         #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))] mut until_control: Option<
             &mut crate::x86::jit::wasm::runtime::ColdEntries,
         >,
         #[cfg(chip_jit)] resume_on_segment: bool,
         #[cfg(a64_jit)] mut segment_target: Option<&mut SegmentTarget<'_, B>>,
     ) -> BatchResult {
-        #[cfg(not(chip_jit))]
         let stop_at_control = CONTROL;
         #[cfg(a64_jit)]
         let resume_on_segment = segment_target.is_some();
@@ -943,15 +936,19 @@ impl Interpreter {
         // backedge belongs among the instruction dispatcher's live values.
         let chunk_len = loop_budget as u32;
         let mut chunk_left = chunk_len;
-        // NestStation can use the loop countdown instead of a 64-bit
-        // increment per instruction. Only ordinary batches have a single
-        // exit below. Bus timestamps precede the current attempt.
-        let defer_tsc = cfg!(feature = "neststation")
-            && !cfg!(any(feature = "r86chip", feature = "wasm-jit", a64_jit))
-            && !stop_at_control;
+        // Keep elapsed attempts in the existing loop countdown. The bus
+        // gets the pre-instruction time. Flush before any TSC observer and
+        // on all exits, including a handoff back to the chip translator.
+        let defer_tsc = cfg!(chip_jit)
+            || cfg!(all(
+                test,
+                feature = "r86chip",
+                not(any(a64_jit, target_arch = "wasm32"))
+            ))
+            || (cfg!(feature = "neststation")
+                && !cfg!(any(feature = "r86chip", feature = "wasm-jit", a64_jit))
+                && !stop_at_control);
         let mut counted_at = chunk_len;
-        #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
-        cpu.begin_tsc_batch(chunk_len);
         let mut instruction_eip;
         let reason = 'batch: loop {
             let instruction_step = start_step.wrapping_add(u64::from(chunk_len - chunk_left));
@@ -974,7 +971,7 @@ impl Interpreter {
                     match $operation {
                         Ok(value) => value,
                         Err(error) => {
-                            #[cfg(feature = "neststation")]
+                            #[cfg(any(feature = "neststation", chip_jit))]
                             core::hint::cold_path();
                             stop!(BatchStepStop::from(error))
                         }
@@ -1004,6 +1001,7 @@ impl Interpreter {
                         if resume {
                             loop_budget = instruction_step.wrapping_sub(start_step) + 1;
                             attention_at_limit = false;
+                            chunk_left -= 1;
                             break 'batch None;
                         }
                     }
@@ -1014,9 +1012,6 @@ impl Interpreter {
                 bus.begin_instruction(instruction_step, cpu.tsc().wrapping_add(due));
             } else {
                 bus.begin_instruction(instruction_step, cpu.tsc());
-                #[cfg(all(feature = "r86chip", any(target_arch = "riscv32", test)))]
-                cpu.set_tsc_remaining(chunk_left - 1);
-                #[cfg(not(all(feature = "r86chip", any(target_arch = "riscv32", test))))]
                 cpu.advance_tsc(1);
             }
             cpu.segment_override = None;
@@ -1025,13 +1020,38 @@ impl Interpreter {
             let start_eip = instruction_eip;
             bus.instruction_address(cpu.seg(SegmentReg::Cs).base.wrapping_add(start_eip));
             let mut prefix = Prefix::None;
-            // A repeated override still refers to the CS default. Track
-            // presence, not parity, including when 66h is an SSE prefix.
-            const OPERAND: u8 = 1;
-            const ADDRESS: u8 = 2;
-            const LOCK: u8 = 4;
-            let mut overrides = 0u8;
-            let mut opcode = step_try!(fetch_u8(cpu, bus));
+            // XWOP leaves bits 10 and 11 free. Only the cold loop needs
+            // a separate REP value for its boundary test after every opcode.
+            let pack_rep = cfg!(chip_decode) && !CONTROL;
+            const REP: u32 = 1 << 10;
+            const REPNE: u32 = 2 << 10;
+            // XWOP supplies effective size bits. The software decoder
+            // tracks prefix presence and applies the CS default below.
+            const OPERAND: u32 = if cfg!(chip_decode) { 1 << 8 } else { 1 };
+            const ADDRESS: u32 = OPERAND << 1;
+            // A successful XWOP always clears bit 31. Keep LOCK there
+            // so RV32 can test the sign only in lockable opcode arms.
+            const LOCK: u32 = if cfg!(chip_decode) { 1 << 31 } else { 4 };
+            #[cfg(chip_decode)]
+            let (mut opcode, mut overrides, mut after_opcode) =
+                if let Some(v) = crate::chipinterp::window::opcode(start_eip) {
+                    // At most two size prefixes and one more byte. A
+                    // trailing prefix still takes the ordinary path below.
+                    (v as u8, v, start_eip.wrapping_add(v >> 16))
+                } else {
+                    let byte = step_try!(fetch_u8_unmapped(cpu, bus, start_eip));
+                    (
+                        byte,
+                        if cpu.code_default16() {
+                            OPERAND | ADDRESS
+                        } else {
+                            0
+                        },
+                        cpu.eip,
+                    )
+                };
+            #[cfg(not(chip_decode))]
+            let (mut opcode, mut overrides) = (step_try!(fetch_u8(cpu, bus)), 0u32);
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             let mut dynamic_control = false;
             let mut cold_boundary = false;
@@ -1039,9 +1059,22 @@ impl Interpreter {
             // Prefix bytes dispatch like opcodes. Only a prefix fetches
             // another opcode, still inside the same guest instruction.
             'instruction: loop {
-                let operand_size_prefix = overrides & OPERAND != 0;
-                let operand16 = cpu.code_default16() ^ operand_size_prefix;
-                let address16 = cpu.code_default16() ^ (overrides & ADDRESS != 0);
+                // Feed the same register to both the EIP store and the
+                // first operand fetch, including after a software prefix.
+                #[cfg(chip_decode)]
+                {
+                    cpu.eip = after_opcode;
+                }
+                if pack_rep {
+                    prefix = match overrides & (REP | REPNE) {
+                        REP => Prefix::Rep,
+                        REPNE => Prefix::Repne,
+                        _ => Prefix::None,
+                    };
+                }
+                let default16 = !cfg!(chip_decode) && cpu.code_default16();
+                let operand16 = default16 ^ (overrides & OPERAND != 0);
+                let address16 = default16 ^ (overrides & ADDRESS != 0);
                 let lock_prefix = overrides & LOCK != 0;
                 macro_rules! apply_prefix {
                     ($effect:expr) => {{
@@ -1053,6 +1086,10 @@ impl Interpreter {
                             }));
                         }
                         opcode = step_try!(fetch_u8(cpu, bus));
+                        #[cfg(chip_decode)]
+                        {
+                            after_opcode = cpu.eip;
+                        }
                         if overrides & LOCK != 0 && !lock_prefix_candidate(opcode) {
                             stop!(BatchStepStop::Error(StepError::InvalidOpcode {
                                 eip: start_eip
@@ -1071,11 +1108,28 @@ impl Interpreter {
                     0x3e => apply_prefix!(cpu.segment_override = Some(SegmentReg::Ds)),
                     0x64 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Fs)),
                     0x65 => apply_prefix!(cpu.segment_override = Some(SegmentReg::Gs)),
-                    0x66 => apply_prefix!(overrides |= OPERAND),
-                    0x67 => apply_prefix!(overrides |= ADDRESS),
+                    0x66 | 0x67 => apply_prefix!({
+                        // Repeated overrides always refer to the CS default.
+                        let bit = if opcode == 0x66 { OPERAND } else { ADDRESS };
+                        if cfg!(chip_decode) && cpu.code_default16() {
+                            overrides &= !bit;
+                        } else {
+                            overrides |= bit;
+                        }
+                    }),
                     0xf0 => apply_prefix!(overrides |= LOCK),
-                    0xf2 => apply_prefix!(prefix = Prefix::Repne),
-                    0xf3 => apply_prefix!(prefix = Prefix::Rep),
+                    0xf2 | 0xf3 => apply_prefix!({
+                        if pack_rep {
+                            let rep = if opcode == 0xf3 { REP } else { REPNE };
+                            overrides = (overrides & !(REP | REPNE)) | rep;
+                        } else {
+                            prefix = if opcode == 0xf3 {
+                                Prefix::Rep
+                            } else {
+                                Prefix::Repne
+                            };
+                        }
+                    }),
                     0xfc => cpu.set_flag(EFLAGS_DF, false),
                     0xfd => cpu.set_flag(EFLAGS_DF, true),
                     0xfa => step_try!(cli(cpu, start_eip)),
@@ -1215,8 +1269,8 @@ impl Interpreter {
                     }
                     0x00 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let src = read_reg8(cpu, (modrm >> 3) & 7);
                         let lhs = step_try!(read_rm8(cpu, bus, dst));
                         let result = lhs.wrapping_add(src);
@@ -1298,7 +1352,7 @@ impl Interpreter {
                     }
                     0x02 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let lhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let rhs = step_try!(read_rm8(cpu, bus, src));
                         let result = lhs.wrapping_add(rhs);
@@ -1345,8 +1399,8 @@ impl Interpreter {
                     }
                     0x08 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let src = read_reg8(cpu, (modrm >> 3) & 7);
                         let result = step_try!(read_rm8(cpu, bus, dst)) | src;
                         step_try!(write_rm8(cpu, bus, dst, result));
@@ -1369,7 +1423,7 @@ impl Interpreter {
                     }
                     0x0a => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let result =
                             read_reg8(cpu, (modrm >> 3) & 7) | step_try!(read_rm8(cpu, bus, src));
                         write_reg8(cpu, (modrm >> 3) & 7, result);
@@ -1415,8 +1469,8 @@ impl Interpreter {
                     }
                     0x10 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let carry = u8::from(cpu.flag(EFLAGS_CF));
                         let lhs = step_try!(read_rm8(cpu, bus, dst));
                         let rhs = read_reg8(cpu, (modrm >> 3) & 7);
@@ -1444,7 +1498,7 @@ impl Interpreter {
                     }
                     0x12 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let carry = u8::from(cpu.flag(EFLAGS_CF));
                         let lhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let rhs = step_try!(read_rm8(cpu, bus, src));
@@ -1498,8 +1552,8 @@ impl Interpreter {
                     }
                     0x18 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let carry = u8::from(cpu.flag(EFLAGS_CF));
                         let lhs = step_try!(read_rm8(cpu, bus, dst));
                         let rhs = read_reg8(cpu, (modrm >> 3) & 7);
@@ -1527,7 +1581,7 @@ impl Interpreter {
                     }
                     0x1a => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let carry = u8::from(cpu.flag(EFLAGS_CF));
                         let lhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let rhs = step_try!(read_rm8(cpu, bus, src));
@@ -1562,8 +1616,8 @@ impl Interpreter {
                     }
                     0x20 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let src = read_reg8(cpu, (modrm >> 3) & 7);
                         let result = step_try!(read_rm8(cpu, bus, dst)) & src;
                         step_try!(write_rm8(cpu, bus, dst, result));
@@ -1587,7 +1641,7 @@ impl Interpreter {
                     }
                     0x22 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let result =
                             read_reg8(cpu, (modrm >> 3) & 7) & step_try!(read_rm8(cpu, bus, src));
                         write_reg8(cpu, (modrm >> 3) & 7, result);
@@ -1630,8 +1684,8 @@ impl Interpreter {
                     0x27 => daa(cpu),
                     0x30 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let src = read_reg8(cpu, (modrm >> 3) & 7);
                         let result = step_try!(read_rm8(cpu, bus, dst)) ^ src;
                         step_try!(write_rm8(cpu, bus, dst, result));
@@ -1657,8 +1711,8 @@ impl Interpreter {
                     }
                     0x28 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let lhs = step_try!(read_rm8(cpu, bus, dst));
                         let rhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let result = lhs.wrapping_sub(rhs);
@@ -1684,7 +1738,7 @@ impl Interpreter {
                     }
                     0x2a => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let lhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let rhs = step_try!(read_rm8(cpu, bus, src));
                         let result = lhs.wrapping_sub(rhs);
@@ -1716,7 +1770,7 @@ impl Interpreter {
                     0x2f => das(cpu),
                     0x32 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let result =
                             read_reg8(cpu, (modrm >> 3) & 7) ^ step_try!(read_rm8(cpu, bus, src));
                         write_reg8(cpu, (modrm >> 3) & 7, result);
@@ -1775,7 +1829,7 @@ impl Interpreter {
                     }
                     0x38 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let lhs = step_try!(read_rm8(cpu, bus, dst));
                         let rhs = read_reg8(cpu, (modrm >> 3) & 7);
                         cpu.set_sub_flags8(lhs, rhs, lhs.wrapping_sub(rhs));
@@ -1795,7 +1849,7 @@ impl Interpreter {
                     }
                     0x3a => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let lhs = read_reg8(cpu, (modrm >> 3) & 7);
                         let rhs = step_try!(read_rm8(cpu, bus, src));
                         cpu.set_sub_flags8(lhs, rhs, lhs.wrapping_sub(rhs));
@@ -1865,9 +1919,7 @@ impl Interpreter {
                         if operand16 {
                             let imm = step_try!(fetch_u16(cpu, bus));
                             step_try!(lockable_group1_rm32(lock_prefix, dst, op, start_eip));
-                            step_try!(group_imm16(
-                                cpu, bus, dst, op, imm, start_eip, opcode, modrm
-                            ));
+                            step_try!(group_imm16(cpu, bus, dst, op, imm));
                         } else {
                             let imm = step_try!(fetch_u32(cpu, bus));
                             step_try!(lockable_group1_rm32(lock_prefix, dst, op, start_eip));
@@ -1877,10 +1929,10 @@ impl Interpreter {
                     0x80 | 0x82 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let imm = step_try!(fetch_u8(cpu, bus));
-                        step_try!(lockable_group1_rm8(lock_prefix, dst, op, start_eip));
-                        step_try!(group_80(cpu, bus, dst, op, imm, start_eip, opcode, modrm));
+                        step_try!(lockable_group1_rm32(lock_prefix, dst, op, start_eip));
+                        step_try!(group_80(cpu, bus, dst, op, imm));
                     }
                     0x83 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
@@ -1889,9 +1941,7 @@ impl Interpreter {
                         if operand16 {
                             let imm = step_try!(fetch_u8(cpu, bus)) as i8 as i16 as u16;
                             step_try!(lockable_group1_rm32(lock_prefix, dst, op, start_eip));
-                            step_try!(group_imm16(
-                                cpu, bus, dst, op, imm, start_eip, opcode, modrm
-                            ));
+                            step_try!(group_imm16(cpu, bus, dst, op, imm));
                         } else {
                             let imm = step_try!(fetch_u8(cpu, bus)) as i8 as i32 as u32;
                             step_try!(lockable_group1_rm32(lock_prefix, dst, op, start_eip));
@@ -1900,7 +1950,7 @@ impl Interpreter {
                     }
                     0x84 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let lhs = step_try!(read_rm8(cpu, bus, src));
                         let rhs = read_reg8(cpu, (modrm >> 3) & 7);
                         cpu.set_logic_flags8(lhs & rhs);
@@ -1920,8 +1970,8 @@ impl Interpreter {
                     }
                     0x86 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_rm8(lock_prefix, dst, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_rm32(lock_prefix, dst, start_eip));
                         let reg = (modrm >> 3) & 7;
                         let old_dst = step_try!(read_rm8(cpu, bus, dst));
                         let old_reg = read_reg8(cpu, reg);
@@ -1947,7 +1997,7 @@ impl Interpreter {
                     }
                     0x88 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let src = read_reg8(cpu, (modrm >> 3) & 7);
                         step_try!(write_rm8(cpu, bus, dst, src));
                     }
@@ -1964,7 +2014,7 @@ impl Interpreter {
                     }
                     0x8a => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
-                        let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let value = step_try!(read_rm8(cpu, bus, src));
                         write_reg8(cpu, (modrm >> 3) & 7, value);
                     }
@@ -2206,12 +2256,18 @@ impl Interpreter {
                             step_try!(movs(cpu, bus, prefix, 4, address16, start_eip, 0));
                         }
                     }
-                    0xa6 => step_try!(cmps(cpu, bus, prefix, 1, address16, start_eip, 0)),
+                    0xa6 => step_try!(compare_string::<B, false>(
+                        cpu, bus, prefix, 1, address16, start_eip, 0
+                    )),
                     0xa7 => {
                         if operand16 {
-                            step_try!(cmps(cpu, bus, prefix, 2, address16, start_eip, 0));
+                            step_try!(compare_string::<B, false>(
+                                cpu, bus, prefix, 2, address16, start_eip, 0
+                            ));
                         } else {
-                            step_try!(cmps(cpu, bus, prefix, 4, address16, start_eip, 0));
+                            step_try!(compare_string::<B, false>(
+                                cpu, bus, prefix, 4, address16, start_eip, 0
+                            ));
                         }
                     }
                     0xac => step_try!(lods(cpu, bus, prefix, 1, address16, start_eip, 0)),
@@ -2230,12 +2286,18 @@ impl Interpreter {
                             step_try!(stos(cpu, bus, prefix, 4, address16, start_eip, 0));
                         }
                     }
-                    0xae => step_try!(scas(cpu, bus, prefix, 1, address16, start_eip, 0)),
+                    0xae => step_try!(compare_string::<B, true>(
+                        cpu, bus, prefix, 1, address16, start_eip, 0
+                    )),
                     0xaf => {
                         if operand16 {
-                            step_try!(scas(cpu, bus, prefix, 2, address16, start_eip, 0));
+                            step_try!(compare_string::<B, true>(
+                                cpu, bus, prefix, 2, address16, start_eip, 0
+                            ));
                         } else {
-                            step_try!(scas(cpu, bus, prefix, 4, address16, start_eip, 0));
+                            step_try!(compare_string::<B, true>(
+                                cpu, bus, prefix, 4, address16, start_eip, 0
+                            ));
                         }
                     }
                     0xb0 | 0xb1 | 0xb2 | 0xb3 | 0xb4 | 0xb5 | 0xb6 | 0xb7 => {
@@ -2251,74 +2313,25 @@ impl Interpreter {
                             cpu.set_reg(Reg32::from_u3(opcode - 0xb8), imm);
                         }
                     }
-                    0xc3 => {
+                    0xc2 | 0xc3 => {
+                        let args = if opcode == 0xc2 {
+                            u32::from(step_try!(fetch_u16(cpu, bus)))
+                        } else {
+                            0
+                        };
                         let stack = cpu.seg(SegmentReg::Ss);
                         let esp = stack_pointer_for_cache(cpu, stack);
-                        if operand16 {
-                            let target = step_try!(mmu::read_linear_u16(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked_with_cache(
-                                    stack, esp, 2, start_eip
-                                )),
-                                AccessKind::Read,
-                            )) as u32;
-                            cpu.eip = step_try!(validate_near_target(cpu, target, start_eip));
-                            set_stack_pointer_for_cache(
-                                cpu,
-                                stack_offset_add(stack, esp, 2),
-                                stack,
-                            );
+                        let (target, bytes) = if operand16 {
+                            (
+                                u32::from(step_try!(peek_stack_u16(cpu, bus, esp, start_eip))),
+                                2,
+                            )
                         } else {
-                            let target = step_try!(read_linear_u32_data(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked_with_cache(
-                                    stack, esp, 4, start_eip
-                                )),
-                            ));
-                            cpu.eip = step_try!(validate_near_target(cpu, target, start_eip));
-                            set_stack_pointer_for_cache(
-                                cpu,
-                                stack_offset_add(stack, esp, 4),
-                                stack,
-                            );
-                        }
-                    }
-                    0xc2 => {
-                        let imm = step_try!(fetch_u16(cpu, bus)) as u32;
-                        let stack = cpu.seg(SegmentReg::Ss);
-                        let esp = stack_pointer_for_cache(cpu, stack);
-                        if operand16 {
-                            let target = step_try!(mmu::read_linear_u16(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked_with_cache(
-                                    stack, esp, 2, start_eip
-                                )),
-                                AccessKind::Read,
-                            )) as u32;
-                            cpu.eip = step_try!(validate_near_target(cpu, target, start_eip));
-                            set_stack_pointer_for_cache(
-                                cpu,
-                                stack_offset_add(stack, esp, 2_u32.wrapping_add(imm)),
-                                stack,
-                            );
-                        } else {
-                            let target = step_try!(read_linear_u32_data(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked_with_cache(
-                                    stack, esp, 4, start_eip
-                                )),
-                            ));
-                            cpu.eip = step_try!(validate_near_target(cpu, target, start_eip));
-                            set_stack_pointer_for_cache(
-                                cpu,
-                                stack_offset_add(stack, esp, 4_u32.wrapping_add(imm)),
-                                stack,
-                            );
-                        }
+                            (step_try!(peek_stack_u32(cpu, bus, esp, start_eip)), 4)
+                        };
+                        // A bad target must leave the return slot available for retry.
+                        cpu.eip = step_try!(validate_near_target(cpu, target, start_eip));
+                        set_stack_pointer_for_cache(cpu, esp.wrapping_add(bytes + args), stack);
                     }
                     0xc4 | 0xc5 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
@@ -2334,7 +2347,7 @@ impl Interpreter {
                     0xc6 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         if op != 0 {
                             stop!(BatchStepStop::Error(StepError::InvalidOpcode {
                                 eip: start_eip
@@ -2363,22 +2376,20 @@ impl Interpreter {
                     0xc8 => {
                         let alloc_size = step_try!(fetch_u16(cpu, bus)) as u32;
                         let nesting_level = step_try!(fetch_u8(cpu, bus)) & 0x1f;
-                        if operand16 {
-                            step_try!(enter16(cpu, bus, alloc_size, nesting_level, start_eip));
-                        } else {
-                            step_try!(enter32(cpu, bus, alloc_size, nesting_level, start_eip));
-                        }
+                        step_try!(enter(
+                            cpu,
+                            bus,
+                            alloc_size,
+                            nesting_level,
+                            operand16,
+                            start_eip
+                        ));
                     }
                     0xc9 => {
                         let stack = cpu.seg(SegmentReg::Ss);
                         let frame = stack_pointer_value_for_cache(stack, cpu.reg(Reg32::Ebp));
                         if operand16 {
-                            let value = step_try!(mmu::read_linear_u16(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked(cpu, frame, 2, start_eip)),
-                                AccessKind::Read,
-                            ));
+                            let value = step_try!(peek_stack_u16(cpu, bus, frame, start_eip));
                             set_stack_pointer_for_cache(
                                 cpu,
                                 stack_offset_add(stack, frame, 2),
@@ -2386,11 +2397,7 @@ impl Interpreter {
                             );
                             write_reg16(cpu, Reg32::Ebp as u8, value);
                         } else {
-                            let value = step_try!(read_linear_u32_data(
-                                cpu,
-                                bus,
-                                step_try!(stack_linear_checked(cpu, frame, 4, start_eip)),
-                            ));
+                            let value = step_try!(peek_stack_u32(cpu, bus, frame, start_eip));
                             set_stack_pointer_for_cache(
                                 cpu,
                                 stack_offset_add(stack, frame, 4),
@@ -2447,14 +2454,14 @@ impl Interpreter {
                     0xc0 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         let imm = step_try!(fetch_u8(cpu, bus)) & 0x1f;
                         step_try!(shift_rm8(cpu, bus, dst, op, imm, start_eip, opcode, modrm));
                     }
                     0xd0 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         step_try!(shift_rm8(cpu, bus, dst, op, 1, start_eip, opcode, modrm));
                     }
                     0xd1 => {
@@ -2470,7 +2477,7 @@ impl Interpreter {
                     0xd2 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         step_try!(shift_rm8(
                             cpu,
                             bus,
@@ -2653,7 +2660,7 @@ impl Interpreter {
                     0xf6 => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
                         step_try!(group_f6(cpu, bus, dst, op, lock_prefix, start_eip));
                     }
                     0xf7 => {
@@ -2676,8 +2683,8 @@ impl Interpreter {
                     0xfe => {
                         let modrm = step_try!(fetch_u8(cpu, bus));
                         let op = (modrm >> 3) & 7;
-                        let dst = step_try!(decode_rm8(cpu, bus, modrm, address16));
-                        step_try!(lockable_group_inc_dec_rm8(lock_prefix, dst, op, start_eip));
+                        let dst = step_try!(decode_rm32(cpu, bus, modrm, address16));
+                        step_try!(lockable_group_inc_dec_rm32(lock_prefix, dst, op, start_eip));
                         match op {
                             0 => {
                                 let lhs = step_try!(read_rm8(cpu, bus, dst));
@@ -2882,7 +2889,7 @@ impl Interpreter {
                             }
                         } else if opcode2 == 0xb6 {
                             let modrm = step_try!(fetch_u8(cpu, bus));
-                            let src = step_try!(decode_rm8(cpu, bus, modrm, address16));
+                            let src = step_try!(decode_rm32(cpu, bus, modrm, address16));
                             let value = step_try!(read_rm8(cpu, bus, src)) as u32;
                             write_gv(cpu, Reg32::from_u3((modrm >> 3) & 7), value, operand16);
                         } else if opcode2 == 0xb7 {
@@ -2896,7 +2903,7 @@ impl Interpreter {
                                 bus,
                                 prefix,
                                 lock_prefix,
-                                operand_size_prefix,
+                                operand16 ^ cpu.code_default16(),
                                 operand16,
                                 address16,
                                 start_eip,
@@ -2944,11 +2951,10 @@ impl Interpreter {
                         & !4095
                         != 0)
             {
-                cpu.materialize_flags();
-                return BatchResult {
-                    ran: instruction_step.wrapping_sub(start_step).wrapping_add(1),
-                    stop: BatchStop::Budget,
-                };
+                loop_budget = instruction_step.wrapping_sub(start_step) + 1;
+                attention_at_limit = false;
+                chunk_left -= 1;
+                break 'batch None;
             }
             #[cfg(all(feature = "wasm-jit", target_arch = "wasm32"))]
             if let Some(cold) = until_control.as_deref_mut() {
@@ -3373,7 +3379,7 @@ fn execute_0f<B: Bus>(
         }
         0x90..=0x9f => {
             let modrm = fetch_u8(cpu, bus)?;
-            let dst = decode_rm8(cpu, bus, modrm, address16)?;
+            let dst = decode_rm32(cpu, bus, modrm, address16)?;
             let value = u8::from(cc_taken(cpu, opcode2));
             write_rm8(cpu, bus, dst, value)?;
         }
@@ -3424,7 +3430,7 @@ fn execute_0f<B: Bus>(
         }
         0xbe => {
             let modrm = fetch_u8(cpu, bus)?;
-            let src = decode_rm8(cpu, bus, modrm, address16)?;
+            let src = decode_rm32(cpu, bus, modrm, address16)?;
             let value = read_rm8(cpu, bus, src)? as i8 as i32 as u32;
             write_gv(cpu, Reg32::from_u3((modrm >> 3) & 7), value, operand16);
         }
@@ -3495,12 +3501,8 @@ fn execute_0f<B: Bus>(
         }
         0xb0 => {
             let modrm = fetch_u8(cpu, bus)?;
-            let dst = decode_rm8(cpu, bus, modrm, address16)?;
-            lockable_rm8(lock_prefix, dst, start_eip)?;
-            let dst = match dst {
-                Rm8::Reg(reg) => Rm32::Reg(Reg32::from_u3(reg)),
-                Rm8::Mem(addr) => Rm32::Mem(addr),
-            };
+            let dst = decode_rm32(cpu, bus, modrm, address16)?;
+            lockable_rm32(lock_prefix, dst, start_eip)?;
             cmpxchg_scalar(cpu, bus, dst, (modrm >> 3) & 7, 1, start_eip)?;
         }
         0xb1 => {
@@ -3518,8 +3520,8 @@ fn execute_0f<B: Bus>(
         }
         0xc0 => {
             let modrm = fetch_u8(cpu, bus)?;
-            let dst = decode_rm8(cpu, bus, modrm, address16)?;
-            lockable_rm8(lock_prefix, dst, start_eip)?;
+            let dst = decode_rm32(cpu, bus, modrm, address16)?;
+            lockable_rm32(lock_prefix, dst, start_eip)?;
             let reg = (modrm >> 3) & 7;
             let lhs = read_rm8(cpu, bus, dst)?;
             let rhs = read_reg8(cpu, reg);
@@ -3527,7 +3529,7 @@ fn execute_0f<B: Bus>(
             write_rm8(cpu, bus, dst, result)?;
             // A repeated register operand receives the sum, not the old value.
             // Distinct high/low bytes still receive their respective results.
-            if !matches!(dst, Rm8::Reg(dst) if dst == reg) {
+            if !matches!(dst, Rm32::Reg(dst) if dst as u8 == reg) {
                 write_reg8(cpu, reg, lhs);
             }
             cpu.set_add_flags8(lhs, rhs, result);
@@ -4026,22 +4028,8 @@ fn lockable_rm32(lock_prefix: bool, dst: Rm32, eip: u32) -> Result<(), StepError
     Ok(())
 }
 
-fn lockable_rm8(lock_prefix: bool, dst: Rm8, eip: u32) -> Result<(), StepError> {
-    if lock_prefix && !matches!(dst, Rm8::Mem(_)) {
-        return Err(StepError::InvalidOpcode { eip });
-    }
-    Ok(())
-}
-
 fn lockable_group1_rm32(lock_prefix: bool, dst: Rm32, op: u8, eip: u32) -> Result<(), StepError> {
     if lock_prefix && (op == 7 || !matches!(dst, Rm32::Mem(_))) {
-        return Err(StepError::InvalidOpcode { eip });
-    }
-    Ok(())
-}
-
-fn lockable_group1_rm8(lock_prefix: bool, dst: Rm8, op: u8, eip: u32) -> Result<(), StepError> {
-    if lock_prefix && (op == 7 || !matches!(dst, Rm8::Mem(_))) {
         return Err(StepError::InvalidOpcode { eip });
     }
     Ok(())
@@ -4054,13 +4042,6 @@ fn lockable_group3_rm32(lock_prefix: bool, dst: Rm32, op: u8, eip: u32) -> Resul
     Ok(())
 }
 
-fn lockable_group3_rm8(lock_prefix: bool, dst: Rm8, op: u8, eip: u32) -> Result<(), StepError> {
-    if lock_prefix && (!matches!(op, 2 | 3) || !matches!(dst, Rm8::Mem(_))) {
-        return Err(StepError::InvalidOpcode { eip });
-    }
-    Ok(())
-}
-
 fn lockable_group_inc_dec_rm32(
     lock_prefix: bool,
     dst: Rm32,
@@ -4068,18 +4049,6 @@ fn lockable_group_inc_dec_rm32(
     eip: u32,
 ) -> Result<(), StepError> {
     if lock_prefix && (!matches!(op, 0 | 1) || !matches!(dst, Rm32::Mem(_))) {
-        return Err(StepError::InvalidOpcode { eip });
-    }
-    Ok(())
-}
-
-fn lockable_group_inc_dec_rm8(
-    lock_prefix: bool,
-    dst: Rm8,
-    op: u8,
-    eip: u32,
-) -> Result<(), StepError> {
-    if lock_prefix && (!matches!(op, 0 | 1) || !matches!(dst, Rm8::Mem(_))) {
         return Err(StepError::InvalidOpcode { eip });
     }
     Ok(())
@@ -4728,11 +4697,10 @@ fn flat_sysenter_segment(selector: u16, flags: u16) -> SegmentCache {
     SegmentCache::flat(selector, flags)
 }
 
-// Native-primitives RV32 measurements show this common immediate-ALU call
-// spilling nine registers. Inline it into the same opcode loop; keep the
-// compiler's size heuristic on other builds.
+// Avoid spilling the decoded operand and interpreter state across
+// the immediate-ALU call on the chip.
 #[cfg_attr(
-    all(feature = "r86chip-native", target_arch = "riscv32"),
+    any(chip_decode, all(feature = "r86chip-native", target_arch = "riscv32")),
     inline(always)
 )]
 fn group_81<B: Bus>(
@@ -4928,7 +4896,7 @@ fn group_f7_16<B: Bus>(
 fn group_f6<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
-    dst: Rm8,
+    dst: Rm32,
     op: u8,
     lock_prefix: bool,
     eip: u32,
@@ -4938,7 +4906,7 @@ fn group_f6<B: Bus>(
     } else {
         None
     };
-    lockable_group3_rm8(lock_prefix, dst, op, eip)?;
+    lockable_group3_rm32(lock_prefix, dst, op, eip)?;
     let operand = read_rm8(cpu, bus, dst)?;
     match op {
         0 | 1 => cpu.set_logic_flags8(operand & imm.unwrap_or(0)),
@@ -5401,6 +5369,15 @@ fn shift_rm16<B: Bus>(
     modrm: u8,
 ) -> Result<(), StepError> {
     let lhs = read_rm16(cpu, bus, dst)?;
+    #[cfg(chip_decode)]
+    if op >= 4 {
+        if count != 0 {
+            let (value, flags) = crate::chipinterp::shift::<1>(lhs as u32, op, count, cpu.eflags);
+            write_rm16(cpu, bus, dst, value as u16)?;
+            cpu.eflags = flags;
+        }
+        return Ok(());
+    }
     match op {
         0 => {
             let rot = count & 15;
@@ -5509,6 +5486,15 @@ fn shift_rm32<B: Bus>(
     modrm: u8,
 ) -> Result<(), StepError> {
     let lhs = read_rm32(cpu, bus, dst)?;
+    #[cfg(chip_decode)]
+    if op >= 4 {
+        if count != 0 {
+            let (value, flags) = crate::chipinterp::shift::<0>(lhs, op, count, cpu.eflags);
+            write_rm32(cpu, bus, dst, value)?;
+            cpu.eflags = flags;
+        }
+        return Ok(());
+    }
     match op {
         0 => {
             let rot = count & 31;
@@ -5585,7 +5571,7 @@ fn shift_rm32<B: Bus>(
 fn shift_rm8<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
-    dst: Rm8,
+    dst: Rm32,
     op: u8,
     count: u8,
     eip: u32,
@@ -5593,6 +5579,15 @@ fn shift_rm8<B: Bus>(
     modrm: u8,
 ) -> Result<(), StepError> {
     let lhs = read_rm8(cpu, bus, dst)?;
+    #[cfg(chip_decode)]
+    if op >= 4 {
+        if count != 0 {
+            let (value, flags) = crate::chipinterp::shift::<2>(lhs as u32, op, count, cpu.eflags);
+            write_rm8(cpu, bus, dst, value as u8)?;
+            cpu.eflags = flags;
+        }
+        return Ok(());
+    }
     match op {
         0 => {
             let rot = count % 8;
@@ -5690,15 +5685,13 @@ fn shift_rm8<B: Bus>(
     Ok(())
 }
 
+#[cfg_attr(chip_decode, inline(always))]
 fn group_80<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
-    dst: Rm8,
+    dst: Rm32,
     op: u8,
     imm: u8,
-    eip: u32,
-    opcode: u8,
-    modrm: u8,
 ) -> Result<(), StepError> {
     let lhs = read_rm8(cpu, bus, dst)?;
     match op {
@@ -5743,20 +5736,18 @@ fn group_80<B: Bus>(
             let result = lhs.wrapping_sub(imm);
             cpu.set_sub_flags8(lhs, imm, result);
         }
-        _ => return Err(StepError::UnsupportedModRm { eip, opcode, modrm }),
+        _ => unreachable!(),
     }
     Ok(())
 }
 
+#[cfg_attr(chip_decode, inline(always))]
 fn group_imm16<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     dst: Rm32,
     op: u8,
     imm: u16,
-    eip: u32,
-    opcode: u8,
-    modrm: u8,
 ) -> Result<(), StepError> {
     let lhs = read_rm16(cpu, bus, dst)?;
     match op {
@@ -5801,7 +5792,7 @@ fn group_imm16<B: Bus>(
             let result = lhs.wrapping_sub(imm);
             cpu.set_sub_flags16(lhs, imm, result);
         }
-        _ => return Err(StepError::UnsupportedModRm { eip, opcode, modrm }),
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -5976,19 +5967,25 @@ fn ins_string<B: Bus>(
         return Ok(());
     }
 
+    // Check before the first destination access. A fault or a repeat
+    // budget exit restarts here with the current TSS and port.
+    let port = read_reg16(cpu, Reg32::Edx as u8);
+    check_io_permission(cpu, bus, port, width, eip)?;
     let mut units = 0_u32;
     loop {
-        if let Some(done) = try_ins_fast_chunk(
-            cpu,
-            bus,
-            prefix,
-            width,
-            address16,
-            eip,
-            MAX_STRING_REPEAT_UNITS_PER_STEP - units,
-        )? {
+        if repeat
+            && let Some(done) = try_ins_fast_chunk(
+                cpu,
+                bus,
+                port,
+                width,
+                address16,
+                eip,
+                MAX_STRING_REPEAT_UNITS_PER_STEP - units,
+            )?
+        {
             units = units.wrapping_add(done);
-            if !repeat || string_count(cpu, address16) == 0 {
+            if string_count(cpu, address16) == 0 {
                 break;
             }
             if string_repeat_chunk_exhausted(cpu, eip, units) {
@@ -5997,8 +5994,6 @@ fn ins_string<B: Bus>(
             continue;
         }
 
-        let port = read_reg16(cpu, Reg32::Edx as u8);
-        check_io_permission(cpu, bus, port, width, eip)?;
         let edi = string_index(cpu, Reg32::Edi, address16);
         let dst = dest_string_mem(cpu, edi);
         let phys = probe_mem_write_bytes(cpu, bus, dst, width, eip)?;
@@ -6035,18 +6030,13 @@ fn ins_string<B: Bus>(
 fn try_ins_fast_chunk<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
-    prefix: Prefix,
+    port: u16,
     width: u8,
     address16: bool,
     eip: u32,
     max_units: u32,
 ) -> Result<Option<u32>, StepError> {
-    if !repeat_string_io(prefix)
-        || address16
-        || cpu.flag(EFLAGS_DF)
-        || max_units < 2
-        || !matches!(width, 1 | 2 | 4)
-    {
+    if cpu.flag(EFLAGS_DF) || max_units < 2 || !matches!(width, 1 | 2 | 4) {
         return Ok(None);
     }
 
@@ -6054,15 +6044,18 @@ fn try_ins_fast_chunk<B: Bus>(
     if count < 2 {
         return Ok(None);
     }
-    let port = read_reg16(cpu, Reg32::Edx as u8);
-    check_io_permission(cpu, bus, port, width, eip)?;
 
     let edi = string_index(cpu, Reg32::Edi, address16);
     let dst = dest_string_mem(cpu, edi);
     let linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
     let page_remaining = 0x1000 - (linear.0 & 0x0fff);
-    let units_to_page = page_remaining / u32::from(width);
-    let units = count.min(max_units).min(units_to_page);
+    // With a based ES, DI can wrap in the middle of a linear page.
+    let span = if address16 {
+        page_remaining.min(0x10000 - edi)
+    } else {
+        page_remaining
+    };
+    let units = count.min(max_units).min(span / u32::from(width));
     if units < 2 {
         return Ok(None);
     }
@@ -6256,10 +6249,10 @@ fn try_movs_fast_chunk<B: Bus>(
     let dst = dest_string_mem(cpu, edi);
     let src_linear = mem_linear_checked(cpu, src, u32::from(width), false, eip)?;
     let dst_linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
-    // On P4, real-mode startup spends enough time copying RAM to
+    // On RV32, real-mode startup spends enough time copying RAM to
     // amortize the page and SI/DI span checks below.
     if address16
-        && !cfg!(feature = "esp32p4")
+        && !cfg!(any(feature = "esp32p4", chip_jit))
         && !bus.device_write_width_supported(PhysAddr(u64::from(src_linear.0)), u32::from(width))
         && !bus.device_write_width_supported(PhysAddr(u64::from(dst_linear.0)), u32::from(width))
     {
@@ -6360,10 +6353,10 @@ fn try_stos_fast_chunk<B: Bus>(
     let edi = string_index(cpu, Reg32::Edi, address16);
     let dst = dest_string_mem(cpu, edi);
     let linear = mem_linear_checked(cpu, dst, u32::from(width), true, eip)?;
-    // P4 also fills unpaged RAM. Win16 qualifies its translated
+    // RV32 also fills unpaged RAM. Win16 qualifies its translated
     // destination below, one page and one DI span at a time.
     if address16
-        && !cfg!(feature = "esp32p4")
+        && !cfg!(any(feature = "esp32p4", chip_jit))
         && !paged_word_address
         && !bus.device_write_width_supported(PhysAddr(u64::from(linear.0)), u32::from(width))
     {
@@ -6427,7 +6420,30 @@ fn try_stos_fast_chunk<B: Bus>(
     Ok(Some(units))
 }
 
-fn cmps<B: Bus>(
+// The first scalar comparison has already checked segment access and
+// fault order. A cached run may advance within the same two linear pages.
+// All reads still stop at the first terminating element.
+fn compare_span<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &B,
+    mem: MemAddr,
+    width: u32,
+    address16: bool,
+    units: &mut u32,
+) -> Option<crate::x86::mem::BackingToken> {
+    let segment = cpu.seg(mem.seg);
+    let linear = LinearAddr(segment.base.wrapping_add(mem.offset));
+    *units = (*units).min((4096 - (linear.0 & 4095)) / width);
+    if address16 {
+        *units = (*units).min((0x10000 - mem.offset) / width);
+    }
+    if *units < 2 || !data_segment_range_contains(segment, mem.offset, *units * width) {
+        return None;
+    }
+    mmu::current_read_backing(cpu, bus, linear, width, AccessKind::Read)
+}
+
+fn compare_string<B: Bus, const SCAN: bool>(
     cpu: &mut Cpu,
     bus: &mut B,
     prefix: Prefix,
@@ -6436,25 +6452,71 @@ fn cmps<B: Bus>(
     eip: u32,
     mut units: u32,
 ) -> Result<(), StepError> {
-    let repeat = matches!(prefix, Prefix::Rep | Prefix::Repne);
-    if repeat && string_count(cpu, address16) == 0 {
-        return Ok(());
-    }
+    let repeat = repeat_string_io(prefix);
+    let equal = matches!(prefix, Prefix::Rep);
+    let mut count = if repeat {
+        string_count(cpu, address16)
+    } else {
+        1
+    };
+    let bytes = u32::from(width);
+    while count != 0 {
+        let src = source_string_mem(cpu, string_index(cpu, Reg32::Esi, address16));
+        let dst = dest_string_mem(cpu, string_index(cpu, Reg32::Edi, address16));
+        let mut lhs = if SCAN {
+            read_accumulator_value(cpu, width)
+        } else {
+            read_mem_value(cpu, bus, src, width, eip)?
+        };
+        let mut rhs = read_mem_value(cpu, bus, dst, width, eip)?;
+        let mut done = 1;
+        let mut span = count.min(MAX_STRING_REPEAT_UNITS_PER_STEP - units);
+        if span > 1
+            && (lhs == rhs) == equal
+            && !cpu.flag(EFLAGS_DF)
+            && let Some(right) = compare_span(cpu, bus, dst, bytes, address16, &mut span)
+        {
+            let left = if SCAN {
+                Some(right)
+            } else {
+                compare_span(cpu, bus, src, bytes, address16, &mut span)
+            };
+            if let Some(left) = left {
+                while done < span {
+                    let offset = done * bytes;
+                    let mut read = |token: crate::x86::mem::BackingToken| match width {
+                        1 => u32::from(bus.read_backing_token_u8(token.advance(offset))),
+                        2 => u32::from(bus.read_backing_token_u16(token.advance(offset))),
+                        4 => bus.read_backing_token_u32(token.advance(offset)),
+                        _ => unreachable!(),
+                    };
+                    if !SCAN {
+                        lhs = read(left);
+                    }
+                    rhs = read(right);
+                    done += 1;
+                    if (lhs == rhs) != equal {
+                        break;
+                    }
+                }
+            }
+        }
 
-    loop {
-        let esi = string_index(cpu, Reg32::Esi, address16);
-        let edi = string_index(cpu, Reg32::Edi, address16);
-        let lhs = read_mem_value(cpu, bus, source_string_mem(cpu, esi), width, eip)?;
-        let rhs = read_mem_value(cpu, bus, dest_string_mem(cpu, edi), width, eip)?;
+        // No intermediate access within a qualified run can fault. Publish
+        // the last subtraction before the next scalar read or chunk exit.
         set_sub_flags_value(cpu, lhs, rhs, width);
-        advance_string_index(cpu, Reg32::Esi, address16, width);
-        advance_string_index(cpu, Reg32::Edi, address16, width);
-        units = units.wrapping_add(1);
-
-        if !string_repeat_zf_continue(cpu, prefix, address16) {
+        let delta = string_delta(cpu, width).wrapping_mul(done);
+        if !SCAN {
+            set_string_index(cpu, Reg32::Esi, address16, src.offset.wrapping_add(delta));
+        }
+        set_string_index(cpu, Reg32::Edi, address16, dst.offset.wrapping_add(delta));
+        if !repeat {
             break;
         }
-        if string_repeat_chunk_exhausted(cpu, eip, units) {
+        count -= done;
+        set_string_count(cpu, address16, count);
+        units += done;
+        if count == 0 || (lhs == rhs) != equal || string_repeat_chunk_exhausted(cpu, eip, units) {
             break;
         }
     }
@@ -6542,52 +6604,6 @@ fn stos<B: Bus>(
     Ok(())
 }
 
-fn scas<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    prefix: Prefix,
-    width: u8,
-    address16: bool,
-    eip: u32,
-    mut units: u32,
-) -> Result<(), StepError> {
-    let repeat = matches!(prefix, Prefix::Rep | Prefix::Repne);
-    if repeat && string_count(cpu, address16) == 0 {
-        return Ok(());
-    }
-
-    loop {
-        let edi = string_index(cpu, Reg32::Edi, address16);
-        let lhs = read_accumulator_value(cpu, width);
-        let rhs = read_mem_value(cpu, bus, dest_string_mem(cpu, edi), width, eip)?;
-        set_sub_flags_value(cpu, lhs, rhs, width);
-        advance_string_index(cpu, Reg32::Edi, address16, width);
-        units = units.wrapping_add(1);
-
-        if !string_repeat_zf_continue(cpu, prefix, address16) {
-            break;
-        }
-        if string_repeat_chunk_exhausted(cpu, eip, units) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn read_linear_value<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    linear: LinearAddr,
-    width: u8,
-) -> Result<u32, StepError> {
-    match width {
-        1 => Ok(mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)? as u32),
-        2 => Ok(mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)? as u32),
-        4 => read_linear_u32_data(cpu, bus, linear),
-        _ => unreachable!(),
-    }
-}
-
 #[inline(always)]
 fn read_linear_u32_data<B: Bus>(
     cpu: &mut Cpu,
@@ -6597,6 +6613,7 @@ fn read_linear_u32_data<B: Bus>(
     Ok(mmu::read_linear_u32(cpu, bus, linear, AccessKind::Read)?)
 }
 
+#[cfg_attr(chip_decode, inline(always))]
 fn read_mem_value<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -6604,25 +6621,30 @@ fn read_mem_value<B: Bus>(
     width: u8,
     eip: u32,
 ) -> Result<u32, StepError> {
-    #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-    {
-        use crate::chipinterp::native::load;
-        let value = match width {
-            1 => load::<0, false>(&cpu.translation_cache, mem.seg, mem.offset),
-            2 => load::<1, false>(&cpu.translation_cache, mem.seg, mem.offset),
-            4 => load::<2, false>(&cpu.translation_cache, mem.seg, mem.offset),
-            _ => unreachable!(),
-        };
-        if let Some(value) = value {
-            return Ok(value);
-        }
+    match width {
+        1 => Ok(u32::from(read_mem_u8_at(cpu, bus, mem, eip)?)),
+        2 => Ok(u32::from(read_mem_u16_at(cpu, bus, mem, eip)?)),
+        4 => read_mem_u32_at(cpu, bus, mem, eip),
+        _ => unreachable!(),
     }
-    let linear = mem_linear_checked(cpu, mem, u32::from(width), false, eip)?;
-    read_linear_value(cpu, bus, linear, width)
+}
+
+#[inline(always)]
+fn read_mem_u8_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    eip: u32,
+) -> Result<u8, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<0, false>(mem.seg, mem.offset) {
+        return Ok(bus.read_backing_token_u8(ptr));
+    }
+    read_mem_u8_slow(cpu, bus, mem, eip)
 }
 
 #[inline(never)]
-fn read_mem_u8_at<B: Bus>(
+fn read_mem_u8_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6638,8 +6660,22 @@ fn read_mem_u8_at<B: Bus>(
     Ok(mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn read_mem_u16_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    eip: u32,
+) -> Result<u16, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<1, false>(mem.seg, mem.offset) {
+        return Ok(bus.read_backing_token_u16(ptr));
+    }
+    read_mem_u16_slow(cpu, bus, mem, eip)
+}
+
+#[inline(never)]
+fn read_mem_u16_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6655,8 +6691,22 @@ fn read_mem_u16_at<B: Bus>(
     Ok(mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn read_mem_u32_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    eip: u32,
+) -> Result<u32, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<2, false>(mem.seg, mem.offset) {
+        return Ok(bus.read_backing_token_u32(ptr));
+    }
+    read_mem_u32_slow(cpu, bus, mem, eip)
+}
+
+#[inline(never)]
+fn read_mem_u32_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6672,8 +6722,24 @@ fn read_mem_u32_at<B: Bus>(
     read_linear_u32_data(cpu, bus, linear)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn write_mem_u8_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    value: u8,
+    eip: u32,
+) -> Result<(), StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<0, true>(mem.seg, mem.offset) {
+        mmu::write_probed_cached_ram_u8(cpu, bus, ptr, value)?;
+        return Ok(());
+    }
+    write_mem_u8_slow(cpu, bus, mem, value, eip)
+}
+
+#[inline(never)]
+fn write_mem_u8_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6685,8 +6751,24 @@ fn write_mem_u8_at<B: Bus>(
     Ok(())
 }
 
-#[inline(never)]
+#[inline(always)]
 fn write_mem_u16_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    value: u16,
+    eip: u32,
+) -> Result<(), StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<1, true>(mem.seg, mem.offset) {
+        mmu::write_probed_cached_ram_u16(cpu, bus, ptr, value)?;
+        return Ok(());
+    }
+    write_mem_u16_slow(cpu, bus, mem, value, eip)
+}
+
+#[inline(never)]
+fn write_mem_u16_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6698,7 +6780,23 @@ fn write_mem_u16_at<B: Bus>(
     Ok(())
 }
 
+#[inline(always)]
 fn write_mem_u32_at<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    mem: MemAddr,
+    value: u32,
+    eip: u32,
+) -> Result<(), StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::address::<2, true>(mem.seg, mem.offset) {
+        mmu::write_probed_cached_ram_u32(cpu, bus, ptr, value)?;
+        return Ok(());
+    }
+    write_mem_u32_slow(cpu, bus, mem, value, eip)
+}
+
+fn write_mem_u32_slow<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     mem: MemAddr,
@@ -6710,22 +6808,7 @@ fn write_mem_u32_at<B: Bus>(
     Ok(())
 }
 
-fn write_linear_value<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    linear: LinearAddr,
-    width: u8,
-    value: u32,
-) -> Result<(), StepError> {
-    match width {
-        1 => mmu::write_linear_u8(cpu, bus, linear, value as u8)?,
-        2 => mmu::write_linear_u16(cpu, bus, linear, value as u16)?,
-        4 => mmu::write_linear_u32(cpu, bus, linear, value)?,
-        _ => unreachable!(),
-    }
-    Ok(())
-}
-
+#[cfg_attr(chip_decode, inline(always))]
 fn write_mem_value<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -6734,8 +6817,12 @@ fn write_mem_value<B: Bus>(
     value: u32,
     eip: u32,
 ) -> Result<(), StepError> {
-    let linear = mem_linear_checked(cpu, mem, u32::from(width), true, eip)?;
-    write_linear_value(cpu, bus, linear, width, value)
+    match width {
+        1 => write_mem_u8_at(cpu, bus, mem, value as u8, eip),
+        2 => write_mem_u16_at(cpu, bus, mem, value as u16, eip),
+        4 => write_mem_u32_at(cpu, bus, mem, value, eip),
+        _ => unreachable!(),
+    }
 }
 
 fn read_accumulator_value(cpu: &Cpu, width: u8) -> u32 {
@@ -6785,24 +6872,6 @@ fn string_repeat_continue(cpu: &mut Cpu, prefix: Prefix, address16: bool) -> boo
     }
 }
 
-fn string_repeat_zf_continue(cpu: &mut Cpu, prefix: Prefix, address16: bool) -> bool {
-    match prefix {
-        Prefix::None => false,
-        Prefix::Rep | Prefix::Repne => {
-            let count = string_count(cpu, address16).wrapping_sub(1);
-            set_string_count(cpu, address16, count);
-            if count == 0 {
-                return false;
-            }
-            match prefix {
-                Prefix::Rep => cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-                Prefix::Repne => !cpu.flag(crate::x86::cpu::EFLAGS_ZF),
-                Prefix::None => unreachable!(),
-            }
-        }
-    }
-}
-
 fn string_repeat_chunk_exhausted(cpu: &mut Cpu, eip: u32, units: u32) -> bool {
     if units >= MAX_STRING_REPEAT_UNITS_PER_STEP {
         cpu.eip = eip;
@@ -6817,6 +6886,13 @@ fn string_repeat_chunk_exhausted(cpu: &mut Cpu, eip: u32, units: u32) -> bool {
 }
 
 // Jcc, CMOVcc and SETcc share the low nibble. Bit 0 inverts the test.
+#[cfg(all(feature = "r86chip-flags", target_arch = "riscv32"))]
+#[inline(always)]
+fn cc_taken(cpu: &Cpu, opcode: u8) -> bool {
+    crate::chipinterp::condition(cpu.eflags, opcode)
+}
+
+#[cfg(not(all(feature = "r86chip-flags", target_arch = "riscv32")))]
 #[inline(always)]
 fn cc_taken(cpu: &Cpu, opcode: u8) -> bool {
     use crate::x86::cpu::{EFLAGS_PF, EFLAGS_SF, EFLAGS_ZF};
@@ -6839,19 +6915,22 @@ fn try_fetch_u8<B: Bus>(cpu: &mut Cpu, _bus: &mut B) -> Option<u8> {
     let eip = cpu.eip;
     #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
     let value = crate::chipinterp::native::fetch::<0>(eip)? as u8;
-    #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
-    let value = _bus.read_backing_token_u8(cpu.fetch_cursor_backing_u8(eip)?);
+    #[cfg(chip_decode)]
+    let value = crate::chipinterp::window::bytes::<false>(eip)? as u8;
+    #[cfg(not(any(chip_decode, all(feature = "r86chip-native", target_arch = "riscv32"))))]
+    let value = _bus.read_backing_token_u8(cpu.fetch_cursor.lookup::<0>(eip)?);
     cpu.eip = eip.wrapping_add(1);
     Some(value)
 }
 
+#[cfg(not(chip_decode))]
 #[inline(always)]
 fn try_fetch_u32<B: Bus>(cpu: &mut Cpu, _bus: &mut B) -> Option<u32> {
     let eip = cpu.eip;
     #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
     let value = crate::chipinterp::native::fetch::<2>(eip)?;
     #[cfg(not(all(feature = "r86chip-native", target_arch = "riscv32")))]
-    let value = _bus.read_backing_token_u32(cpu.fetch_cursor_backing_u32(eip)?);
+    let value = _bus.read_backing_token_u32(cpu.fetch_cursor.lookup::<2>(eip)?);
     cpu.eip = eip.wrapping_add(4);
     Some(value)
 }
@@ -6878,7 +6957,12 @@ fn fetch_u8<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u8, StepError> {
 )]
 fn fetch_u8_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u8, StepError> {
     let eip = cpu.eip;
-    if let Some(backing) = cpu.fetch_cursor_backing_u8(eip) {
+    #[cfg(chip_decode)]
+    if let Some(value) = try_fetch_u8(cpu, bus) {
+        return Ok(value);
+    }
+    #[cfg(not(chip_decode))]
+    if let Some(backing) = cpu.fetch_cursor.lookup::<0>(eip) {
         let value = bus.read_backing_token_u8(backing);
         #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
         crate::chipinterp::native::publish_fetch(cpu, eip, backing);
@@ -6892,9 +6976,21 @@ fn fetch_u8_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u8, StepError
 // Keep window construction, translation and ordered cross-page byte fetches
 // out of that loop. A miss retains the original CS/fetch fault ordering and
 // advances EIP only for bytes actually fetched; no speculative bytes are read.
-#[cfg_attr(feature = "neststation", cold)]
-#[inline(never)]
+#[cfg_attr(chip_decode, cold, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
 fn fetch_u8_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u8, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(backing) = crate::chipinterp::window::recall(eip) {
+        let value = bus.read_backing_token_u8(backing);
+        cpu.eip = eip.wrapping_add(1);
+        return Ok(value);
+    }
+    fetch_u8_unmapped(cpu, bus, eip)
+}
+
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
+#[inline(never)]
+fn fetch_u8_unmapped<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u8, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
     if eip > code.limit {
         return Err(StepError::GeneralProtection { eip, code: 0 });
@@ -6905,6 +7001,8 @@ fn fetch_u8_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u8, Ste
         let value = bus.read_backing_token_u8(hit.backing);
         cpu.eip = eip.wrapping_add(1);
         cpu.fill_fetch_cursor_after(eip, hit.backing, 1, window_len);
+        #[cfg(chip_decode)]
+        cpu.fetch_cursor.save(cpu.code_default16());
         return Ok(value);
     }
 
@@ -6923,10 +7021,15 @@ fn fetch_u8_miss<B: Bus>(
     let priv_ = mmu::AccessPriv::from_cpl(cpu.cpl());
     let translation = mmu::translate_access(cpu, bus, linear, AccessKind::Execute, priv_)?;
     let value = bus.read_phys_u8(translation.phys)?;
-    if let Some(backing) = bus.fetch_backing_token(translation.phys) {
+    let backing = bus.fetch_backing_token(translation.phys);
+    if let Some(backing) = backing {
         cpu.fill_fetch_cache_with_backing(linear, translation.phys, backing, translation.global);
-        #[cfg(feature = "jit")]
+        #[cfg(jit_rechecks)]
         mmu::finish_fetch_translation(cpu, bus, linear, &translation);
+    }
+    #[cfg(any(chip_decode, all(test, feature = "r86chip")))]
+    let backing = backing.or_else(|| bus.fetch_rom_token(translation.phys));
+    if let Some(backing) = backing {
         cpu.fill_fetch_cursor_after(eip, backing, 1, window_len);
     } else {
         cpu.fetch_cursor.invalidate();
@@ -6955,7 +7058,7 @@ fn fetch_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u32, StepError> {
 )]
 fn fetch_u32_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u32, StepError> {
     let eip = cpu.eip;
-    if let Some(backing) = cpu.fetch_cursor_backing_u32(eip) {
+    if let Some(backing) = cpu.fetch_cursor.lookup::<2>(eip) {
         let value = bus.read_backing_token_u32(backing);
         cpu.eip = eip.wrapping_add(4);
         return Ok(value);
@@ -6963,7 +7066,7 @@ fn fetch_u32_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u32, StepErr
     fetch_u32_slow(cpu, bus, eip)
 }
 
-#[cfg_attr(feature = "neststation", cold)]
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
 #[inline(never)]
 fn fetch_u32_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
@@ -7017,7 +7120,7 @@ fn fetch_u16<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u16, StepError> {
 )]
 fn fetch_u16_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u16, StepError> {
     let eip = cpu.eip;
-    if let Some(backing) = cpu.fetch_cursor_backing_u16(eip) {
+    if let Some(backing) = cpu.fetch_cursor.lookup::<1>(eip) {
         let value = bus.read_backing_token_u16(backing);
         cpu.eip = eip.wrapping_add(2);
         return Ok(value);
@@ -7025,7 +7128,7 @@ fn fetch_u16_software<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<u16, StepErr
     fetch_u16_slow(cpu, bus, eip)
 }
 
-#[cfg_attr(feature = "neststation", cold)]
+#[cfg_attr(any(feature = "neststation", chip_jit), cold)]
 #[inline(never)]
 fn fetch_u16_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, StepError> {
     let code = &cpu.seg(SegmentReg::Cs);
@@ -7058,9 +7161,9 @@ fn fetch_u16_slow<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, S
 
 #[inline(always)]
 fn fetch_window_len(eip: u32, code_limit: u32, linear: LinearAddr) -> u32 {
-    let segment_len = u64::from(code_limit) - u64::from(eip) + 1;
-    let page_len = u64::from(4096 - (linear.0 & 0x0fff));
-    segment_len.min(page_len) as u32
+    // The caller checked EIP. Count the bytes after it first so the
+    // full 4 GiB segment at EIP zero never needs a 33-bit length.
+    (code_limit - eip).min(4095 - (linear.0 & 4095)) + 1
 }
 
 fn mem_addr_with_override(cpu: &Cpu, offset: u32) -> MemAddr {
@@ -7074,7 +7177,8 @@ fn validate_near_target(cpu: &Cpu, target: u32, eip: u32) -> Result<u32, StepErr
     Ok(target)
 }
 
-#[inline]
+#[cfg_attr(chip_decode, inline(always))]
+#[cfg_attr(not(chip_decode), inline)]
 fn fetch_immediate<B: Bus>(cpu: &mut Cpu, bus: &mut B, width16: bool) -> Result<u32, StepError> {
     if width16 {
         Ok(u32::from(fetch_u16(cpu, bus)?))
@@ -7115,7 +7219,7 @@ fn mem_linear_checked(
     let segment = cpu.seg(mem.seg);
     // Ordinary writable data segments permit both accesses. The limit
     // still applies, including in real mode and with a segment override.
-    if !(cfg!(feature = "esp32p4")
+    if !(cfg!(any(feature = "esp32p4", chip_jit))
         && segment.flags & 0x1e == 0x12
         && normal_segment_range_contains(segment.limit, mem.offset, width))
     {
@@ -7292,7 +7396,7 @@ fn check_stack_range(
 
 fn stack_range_contains(stack: SegmentCache, offset: u32, width: u32) -> bool {
     if stack_segment_expand_down(stack) {
-        #[cfg(feature = "neststation")]
+        #[cfg(any(feature = "neststation", chip_jit))]
         core::hint::cold_path();
         let upper = if segment_uses_32bit_stack(stack) {
             u32::MAX
@@ -7310,8 +7414,9 @@ fn stack_segment_expand_down(stack: SegmentCache) -> bool {
     (access & 0x10) != 0 && (access & 0x08) == 0 && (access & 0x04) != 0
 }
 
-#[cfg_attr(feature = "neststation", inline(always))]
+#[cfg_attr(any(feature = "neststation", chip_jit), inline(always))]
 fn push_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u32, eip: u32) -> Result<(), StepError> {
+    #[cfg(not(chip_decode))]
     if cpu.flat_32bit_stack() {
         let esp = cpu.reg(Reg32::Esp).wrapping_sub(4);
         if esp <= u32::MAX - 3 {
@@ -7322,19 +7427,77 @@ fn push_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u32, eip: u32) -> Result<
     }
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 4);
-    let linear = stack_linear_checked_with_cache(stack, esp, 4, eip)?;
-    mmu::write_linear_u32(cpu, bus, linear, value)?;
+    write_stack_u32(cpu, bus, esp, value, eip)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
     Ok(())
 }
 
-#[cfg_attr(feature = "neststation", inline(always))]
+#[inline(always)]
+fn write_stack_u32<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    value: u32,
+    eip: u32,
+) -> Result<(), StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::stack::<2, true>(esp) {
+        mmu::write_probed_cached_ram_u32(cpu, bus, ptr, value)?;
+        return Ok(());
+    }
+    write_stack_u32_slow(cpu, bus, esp, value, eip)
+}
+
+#[cfg_attr(chip_decode, cold, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
+fn write_stack_u32_slow<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    value: u32,
+    eip: u32,
+) -> Result<(), StepError> {
+    let linear = stack_linear_checked(cpu, esp, 4, eip)?;
+    mmu::write_linear_u32(cpu, bus, linear, value)?;
+    Ok(())
+}
+
+#[cfg_attr(any(feature = "neststation", chip_jit), inline(always))]
 fn push_u16<B: Bus>(cpu: &mut Cpu, bus: &mut B, value: u16, eip: u32) -> Result<(), StepError> {
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 2);
-    let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
-    mmu::write_linear_u16(cpu, bus, linear, value)?;
+    write_stack_u16(cpu, bus, esp, value, eip)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
+    Ok(())
+}
+
+#[inline(always)]
+fn write_stack_u16<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    value: u16,
+    eip: u32,
+) -> Result<(), StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::stack::<1, true>(esp) {
+        mmu::write_probed_cached_ram_u16(cpu, bus, ptr, value)?;
+        return Ok(());
+    }
+    write_stack_u16_slow(cpu, bus, esp, value, eip)
+}
+
+#[cfg_attr(chip_decode, cold, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
+fn write_stack_u16_slow<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    value: u16,
+    eip: u32,
+) -> Result<(), StepError> {
+    let linear = stack_linear_checked(cpu, esp, 2, eip)?;
+    mmu::write_linear_u16(cpu, bus, linear, value)?;
     Ok(())
 }
 
@@ -7350,14 +7513,40 @@ fn push_segment<B: Bus>(
     }
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 4);
-    let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
-    mmu::write_linear_u16(cpu, bus, linear, selector)?;
+    write_stack_u16(cpu, bus, esp, selector, eip)?;
     set_stack_pointer_for_cache(cpu, esp, stack);
     Ok(())
 }
 
-#[cfg_attr(feature = "neststation", inline(always))]
+#[inline(always)]
+fn peek_stack_u32<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    eip: u32,
+) -> Result<u32, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::stack::<2, false>(esp) {
+        return Ok(bus.read_backing_token_u32(ptr));
+    }
+    read_stack_u32_slow(cpu, bus, esp, eip)
+}
+
+#[cfg_attr(chip_decode, cold, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
+fn read_stack_u32_slow<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    eip: u32,
+) -> Result<u32, StepError> {
+    let linear = stack_linear_checked(cpu, esp, 4, eip)?;
+    read_linear_u32_data(cpu, bus, linear)
+}
+
+#[cfg_attr(any(feature = "neststation", chip_jit), inline(always))]
 fn pop_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepError> {
+    #[cfg(not(chip_decode))]
     if cpu.flat_32bit_stack() {
         let esp = cpu.reg(Reg32::Esp);
         if esp <= u32::MAX - 3 {
@@ -7368,18 +7557,42 @@ fn pop_u32<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u32, StepErro
     }
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_pointer_for_cache(cpu, stack);
-    let linear = stack_linear_checked_with_cache(stack, esp, 4, eip)?;
-    let value = read_linear_u32_data(cpu, bus, linear)?;
+    let value = peek_stack_u32(cpu, bus, esp, eip)?;
     set_stack_pointer_for_cache(cpu, stack_offset_add(stack, esp, 4), stack);
     Ok(value)
 }
 
-#[cfg_attr(feature = "neststation", inline(always))]
+#[inline(always)]
+fn peek_stack_u16<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    eip: u32,
+) -> Result<u16, StepError> {
+    #[cfg(chip_decode)]
+    if let Some(ptr) = crate::chipinterp::probe::stack::<1, false>(esp) {
+        return Ok(bus.read_backing_token_u16(ptr));
+    }
+    read_stack_u16_slow(cpu, bus, esp, eip)
+}
+
+#[cfg_attr(chip_decode, cold, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
+fn read_stack_u16_slow<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    esp: u32,
+    eip: u32,
+) -> Result<u16, StepError> {
+    let linear = stack_linear_checked(cpu, esp, 2, eip)?;
+    Ok(mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?)
+}
+
+#[cfg_attr(any(feature = "neststation", chip_jit), inline(always))]
 fn pop_u16<B: Bus>(cpu: &mut Cpu, bus: &mut B, eip: u32) -> Result<u16, StepError> {
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_pointer_for_cache(cpu, stack);
-    let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
-    let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
+    let value = peek_stack_u16(cpu, bus, esp, eip)?;
     set_stack_pointer_for_cache(cpu, stack_offset_add(stack, esp, 2), stack);
     Ok(value)
 }
@@ -7393,8 +7606,7 @@ fn pop_segment<B: Bus>(
 ) -> Result<(), StepError> {
     let stack = cpu.seg(SegmentReg::Ss);
     let esp = stack_pointer_for_cache(cpu, stack);
-    let linear = stack_linear_checked_with_cache(stack, esp, 2, eip)?;
-    let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
+    let value = peek_stack_u16(cpu, bus, esp, eip)?;
     // Descriptor reads and its accessed-bit write can fault. Keep ESP until
     // they succeed; POP SS still advances using the original stack's width.
     // v86 instructions.rs instead adjusts POP SS using the new SS width.
@@ -7420,8 +7632,7 @@ fn pop_rm32<B: Bus>(
     let old_esp = cpu.reg(Reg32::Esp);
     let new_esp = stack_pointer_register_value(cpu, new_sp, stack);
     let dst = decode_rm32_with_esp(cpu, bus, modrm, address16, Some(new_esp))?;
-    let linear = stack_linear_checked_with_cache(stack, old_sp, 4, eip)?;
-    let value = read_linear_u32_data(cpu, bus, linear)?;
+    let value = peek_stack_u32(cpu, bus, old_sp, eip)?;
     set_stack_pointer_for_cache(cpu, new_sp, stack);
     if let Err(err) = write_rm32(cpu, bus, dst, value) {
         cpu.set_reg(Reg32::Esp, old_esp);
@@ -7443,168 +7654,11 @@ fn pop_rm16<B: Bus>(
     let old_esp = cpu.reg(Reg32::Esp);
     let new_esp = stack_pointer_register_value(cpu, new_sp, stack);
     let dst = decode_rm32_with_esp(cpu, bus, modrm, address16, Some(new_esp))?;
-    let linear = stack_linear_checked_with_cache(stack, old_sp, 2, eip)?;
-    let value = mmu::read_linear_u16(cpu, bus, linear, AccessKind::Read)?;
+    let value = peek_stack_u16(cpu, bus, old_sp, eip)?;
     set_stack_pointer_for_cache(cpu, new_sp, stack);
     if let Err(err) = write_rm16(cpu, bus, dst, value) {
         cpu.set_reg(Reg32::Esp, old_esp);
         return Err(err);
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct PendingStackWrite {
-    offset: u32,
-    bytes: [u8; 4],
-    width: u8,
-}
-
-const EMPTY_PENDING_STACK_WRITE: PendingStackWrite = PendingStackWrite {
-    offset: 0,
-    bytes: [0; 4],
-    width: 0,
-};
-
-fn pending_stack_byte<const N: usize>(
-    pending: &[PendingStackWrite; N],
-    pending_len: usize,
-    offset: u32,
-) -> Option<u8> {
-    let mut index = pending_len;
-    while index > 0 {
-        index -= 1;
-        let write = pending[index];
-        let mut byte = 0;
-        while byte < write.width {
-            if write.offset.wrapping_add(byte as u32) == offset {
-                return Some(write.bytes[byte as usize]);
-            }
-            byte += 1;
-        }
-    }
-    None
-}
-
-fn read_stack_u16_with_pending<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    pending: &[PendingStackWrite; 32],
-    pending_len: usize,
-    offset: u32,
-    eip: u32,
-) -> Result<u16, StepError> {
-    let linear = stack_linear_checked(cpu, offset, 2, eip)?;
-    let lo = match pending_stack_byte(pending, pending_len, offset) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?,
-    };
-    let hi = match pending_stack_byte(pending, pending_len, offset.wrapping_add(1)) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(
-            cpu,
-            bus,
-            LinearAddr(linear.0.wrapping_add(1)),
-            AccessKind::Read,
-        )?,
-    };
-    Ok(u16::from_le_bytes([lo, hi]))
-}
-
-fn read_stack_u32_with_pending<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    pending: &[PendingStackWrite; 32],
-    pending_len: usize,
-    offset: u32,
-    eip: u32,
-) -> Result<u32, StepError> {
-    let linear = stack_linear_checked(cpu, offset, 4, eip)?;
-    let b0 = match pending_stack_byte(pending, pending_len, offset) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(cpu, bus, linear, AccessKind::Read)?,
-    };
-    let b1 = match pending_stack_byte(pending, pending_len, offset.wrapping_add(1)) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(
-            cpu,
-            bus,
-            LinearAddr(linear.0.wrapping_add(1)),
-            AccessKind::Read,
-        )?,
-    };
-    let b2 = match pending_stack_byte(pending, pending_len, offset.wrapping_add(2)) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(
-            cpu,
-            bus,
-            LinearAddr(linear.0.wrapping_add(2)),
-            AccessKind::Read,
-        )?,
-    };
-    let b3 = match pending_stack_byte(pending, pending_len, offset.wrapping_add(3)) {
-        Some(value) => value,
-        None => mmu::read_linear_u8(
-            cpu,
-            bus,
-            LinearAddr(linear.0.wrapping_add(3)),
-            AccessKind::Read,
-        )?,
-    };
-    Ok(u32::from_le_bytes([b0, b1, b2, b3]))
-}
-
-fn record_pending_stack_u16<const N: usize>(
-    pending: &mut [PendingStackWrite; N],
-    pending_len: &mut usize,
-    offset: u32,
-    value: u16,
-) {
-    let bytes = value.to_le_bytes();
-    pending[*pending_len] = PendingStackWrite {
-        offset,
-        bytes: [bytes[0], bytes[1], 0, 0],
-        width: 2,
-    };
-    *pending_len += 1;
-}
-
-fn record_pending_stack_u32<const N: usize>(
-    pending: &mut [PendingStackWrite; N],
-    pending_len: &mut usize,
-    offset: u32,
-    value: u32,
-) {
-    pending[*pending_len] = PendingStackWrite {
-        offset,
-        bytes: value.to_le_bytes(),
-        width: 4,
-    };
-    *pending_len += 1;
-}
-
-fn commit_pending_stack_writes<B: Bus, const N: usize>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    pending: &[PendingStackWrite; N],
-    pending_len: usize,
-    eip: u32,
-) -> Result<(), StepError> {
-    let mut index = 0;
-    while index < pending_len {
-        let write = pending[index];
-        let linear = stack_linear_checked(cpu, write.offset, u32::from(write.width), eip)?;
-        let mut byte = 0;
-        while byte < write.width {
-            mmu::write_linear_u8(
-                cpu,
-                bus,
-                LinearAddr(linear.0.wrapping_add(byte as u32)),
-                write.bytes[byte as usize],
-            )?;
-            byte += 1;
-        }
-        index += 1;
     }
     Ok(())
 }
@@ -7852,7 +7906,7 @@ fn far_ret_protected<B: Bus>(
             )? as u16,
         )
     };
-    let mut new_ss = resolve_segment_at_cpl(cpu, bus, SegmentReg::Ss, new_ss, new_cpl, eip)?;
+    let mut new_ss = resolve_protected_segment(cpu, bus, SegmentReg::Ss, new_ss, new_cpl, eip)?;
 
     prepare_code_branch(cpu, bus, &mut new_cs, target, eip)?;
     mark_segment_accessed(cpu, bus, &mut new_ss)?;
@@ -8528,92 +8582,100 @@ fn push_interrupt_frame<B: Bus>(
     Ok(next)
 }
 
-fn enter16<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    alloc_size: u32,
-    nesting_level: u8,
-    eip: u32,
-) -> Result<(), StepError> {
-    let mut pending = [EMPTY_PENDING_STACK_WRITE; 32];
-    let mut pending_len = 0;
-
-    let stack = cpu.seg(SegmentReg::Ss);
-    let mut esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 2);
-    probe_stack_write(cpu, bus, esp, 2, eip)?;
-    record_pending_stack_u16(
-        &mut pending,
-        &mut pending_len,
-        esp,
-        read_reg16(cpu, Reg32::Ebp as u8),
-    );
-
-    let frame_ptr = esp as u16;
-    if nesting_level > 0 {
-        let mut ebp = cpu.reg(Reg32::Ebp);
-        let mut remaining = nesting_level;
-        while remaining > 1 {
-            ebp = stack_offset_sub(stack, ebp, 2);
-            let value = read_stack_u16_with_pending(cpu, bus, &pending, pending_len, ebp, eip)?;
-            esp = stack_offset_sub(stack, esp, 2);
-            probe_stack_write(cpu, bus, esp, 2, eip)?;
-            record_pending_stack_u16(&mut pending, &mut pending_len, esp, value);
-            remaining -= 1;
-        }
-
-        esp = stack_offset_sub(stack, esp, 2);
-        probe_stack_write(cpu, bus, esp, 2, eip)?;
-        record_pending_stack_u16(&mut pending, &mut pending_len, esp, frame_ptr);
-    }
-
-    let final_esp = stack_offset_sub(stack, esp, alloc_size);
-    probe_stack_write(cpu, bus, final_esp, 2, eip)?;
-    commit_pending_stack_writes(cpu, bus, &pending, pending_len, eip)?;
-    set_stack_pointer_for_cache(cpu, final_esp, stack);
-    write_reg16(cpu, Reg32::Ebp as u8, frame_ptr);
-    Ok(())
+// Each push in ENTER has the same operand size. A nested frame may read
+// through a preceding push before the final stack probe allows any write.
+#[derive(Clone, Copy)]
+struct PendingStackWrite {
+    offset: u32,
+    value: u32,
 }
 
-fn enter32<B: Bus>(
+fn read_frame_link<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    pending: &[PendingStackWrite],
+    offset: u32,
+    width: u32,
+    eip: u32,
+) -> Result<u32, StepError> {
+    let linear = stack_linear_checked(cpu, offset, width, eip)?;
+    let mut value = 0;
+    for i in 0..width {
+        let at = offset.wrapping_add(i);
+        let byte = match pending
+            .iter()
+            .rev()
+            .find(|w| at.wrapping_sub(w.offset) < width)
+        {
+            Some(w) => (w.value >> (8 * at.wrapping_sub(w.offset))) as u8,
+            None => mmu::read_linear_u8(
+                cpu,
+                bus,
+                LinearAddr(linear.0.wrapping_add(i)),
+                AccessKind::Read,
+            )?,
+        };
+        value |= u32::from(byte) << (8 * i);
+    }
+    Ok(value)
+}
+
+fn enter<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     alloc_size: u32,
     nesting_level: u8,
+    operand16: bool,
     eip: u32,
 ) -> Result<(), StepError> {
-    let mut pending = [EMPTY_PENDING_STACK_WRITE; 32];
-    let mut pending_len = 0;
-
+    let width = if operand16 { 2 } else { 4 };
     let stack = cpu.seg(SegmentReg::Ss);
-    let mut esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), 4);
-    probe_stack_write(cpu, bus, esp, 4, eip)?;
-    record_pending_stack_u32(&mut pending, &mut pending_len, esp, cpu.reg(Reg32::Ebp));
-
-    // ENTER saves the operand-sized register value, even though a word stack
-    // uses only SP/BP for its addresses. The upper ESP half survives each push.
+    let mut esp = stack_offset_sub(stack, cpu.reg(Reg32::Esp), width);
+    probe_stack_write(cpu, bus, esp, width, eip)?;
+    let first = PendingStackWrite {
+        offset: esp,
+        value: cpu.reg(Reg32::Ebp),
+    };
+    // Even on a word stack, a dword operand saves the upper half of ESP.
     let frame_ptr = stack_pointer_register_value(cpu, esp, stack);
-    if nesting_level > 0 {
-        let mut ebp = cpu.reg(Reg32::Ebp);
-        let mut remaining = nesting_level;
-        while remaining > 1 {
-            ebp = stack_offset_sub(stack, ebp, 4);
-            let value = read_stack_u32_with_pending(cpu, bus, &pending, pending_len, ebp, eip)?;
-            esp = stack_offset_sub(stack, esp, 4);
-            probe_stack_write(cpu, bus, esp, 4, eip)?;
-            record_pending_stack_u32(&mut pending, &mut pending_len, esp, value);
-            remaining -= 1;
+    let mut nested;
+    let writes = if nesting_level == 0 {
+        core::slice::from_ref(&first)
+    } else {
+        nested = [first; 32];
+        let mut ebp = first.value;
+        let level = usize::from(nesting_level);
+        for i in 1..level {
+            ebp = stack_offset_sub(stack, ebp, width);
+            let value = read_frame_link(cpu, bus, &nested[..i], ebp, width, eip)?;
+            esp = stack_offset_sub(stack, esp, width);
+            probe_stack_write(cpu, bus, esp, width, eip)?;
+            nested[i] = PendingStackWrite { offset: esp, value };
         }
-
-        esp = stack_offset_sub(stack, esp, 4);
-        probe_stack_write(cpu, bus, esp, 4, eip)?;
-        record_pending_stack_u32(&mut pending, &mut pending_len, esp, frame_ptr);
-    }
+        esp = stack_offset_sub(stack, esp, width);
+        probe_stack_write(cpu, bus, esp, width, eip)?;
+        nested[level] = PendingStackWrite {
+            offset: esp,
+            value: frame_ptr,
+        };
+        &nested[..=level]
+    };
 
     let final_esp = stack_offset_sub(stack, esp, alloc_size);
-    probe_stack_write(cpu, bus, final_esp, 4, eip)?;
-    commit_pending_stack_writes(cpu, bus, &pending, pending_len, eip)?;
+    probe_stack_write(cpu, bus, final_esp, width, eip)?;
+    for write in writes {
+        let linear = stack_linear_checked(cpu, write.offset, width, eip)?;
+        for i in 0..width {
+            mmu::write_linear_u8(
+                cpu,
+                bus,
+                LinearAddr(linear.0.wrapping_add(i)),
+                (write.value >> (8 * i)) as u8,
+            )?;
+        }
+    }
     set_stack_pointer_for_cache(cpu, final_esp, stack);
-    cpu.set_reg(Reg32::Ebp, frame_ptr);
+    write_gv(cpu, Reg32::Ebp, frame_ptr, operand16);
     Ok(())
 }
 
@@ -10208,7 +10270,8 @@ fn iret_protected<B: Bus>(
             read_stack_frame_u32(cpu, bus, old_sp, 16, eip)? as u16,
         )
     };
-    let mut new_ss_cache = resolve_segment_at_cpl(cpu, bus, SegmentReg::Ss, new_ss, new_cpl, eip)?;
+    let mut new_ss_cache =
+        resolve_protected_segment(cpu, bus, SegmentReg::Ss, new_ss, new_cpl, eip)?;
 
     prepare_code_branch(cpu, bus, &mut new_cs_cache, new_eip, eip)?;
     mark_segment_accessed(cpu, bus, &mut new_ss_cache)?;
@@ -10256,12 +10319,7 @@ fn read_stack_frame_u16<B: Bus>(
     offset: u32,
     eip: u32,
 ) -> Result<u16, StepError> {
-    Ok(mmu::read_linear_u16(
-        cpu,
-        bus,
-        stack_linear_checked(cpu, stack_frame_offset(cpu, base, offset), 2, eip)?,
-        AccessKind::Read,
-    )?)
+    peek_stack_u16(cpu, bus, stack_frame_offset(cpu, base, offset), eip)
 }
 
 fn read_stack_frame_u32<B: Bus>(
@@ -10271,11 +10329,7 @@ fn read_stack_frame_u32<B: Bus>(
     offset: u32,
     eip: u32,
 ) -> Result<u32, StepError> {
-    read_linear_u32_data(
-        cpu,
-        bus,
-        stack_linear_checked(cpu, stack_frame_offset(cpu, base, offset), 4, eip)?,
-    )
+    peek_stack_u32(cpu, bus, stack_frame_offset(cpu, base, offset), eip)
 }
 
 fn stack_frame_offset(cpu: &Cpu, base: u32, offset: u32) -> u32 {
@@ -12054,6 +12108,7 @@ fn invlpg<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32, eip: u32) -> Result<(), 
     Ok(())
 }
 
+#[cfg_attr(chip_decode, inline(always))]
 fn load_segment<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
@@ -12061,16 +12116,35 @@ fn load_segment<B: Bus>(
     selector: u16,
     eip: u32,
 ) -> Result<(), StepError> {
-    let mut cache = resolve_segment_at_cpl(cpu, bus, seg, selector, cpu.cpl(), eip)?;
-    if cpu.cr0 & CR0_PE != 0 && cpu.eflags & EFLAGS_VM == 0 && selector & 0xfffc != 0 {
-        // MOV/POP/LxS validate first, then touch descriptor A before committing
-        // the hidden cache or destination. This is a supervisor access even
-        // at CPL3, with normal WP, page A/D and bus/write-watch semantics.
-        // v86 cpu.rs switch_seg changes the SS stack width before this A-bit
-        // write; its data-segment caches commit afterwards.
+    if protected_mode(cpu) {
+        return load_protected_segment(cpu, bus, seg, selector, eip);
+    }
+    let cache = real_or_v86_segment(cpu, seg, selector);
+    if !cfg!(chip_jit) || cfg!(chip_decode) || cpu.seg(seg) != cache {
+        cpu.set_seg_cache(seg, cache);
+    }
+    Ok(())
+}
+
+// A real-mode load has no descriptor walk or supervisor access to spill for.
+#[cfg_attr(chip_decode, inline(never))]
+#[cfg_attr(not(chip_decode), inline(always))]
+fn load_protected_segment<B: Bus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    seg: SegmentReg,
+    selector: u16,
+    eip: u32,
+) -> Result<(), StepError> {
+    let mut cache = resolve_protected_segment(cpu, bus, seg, selector, cpu.cpl(), eip)?;
+    // Commit the hidden cache only after the supervisor A-bit write.
+    // A null selector has no descriptor to touch.
+    if selector & !3 != 0 {
         mark_segment_accessed(cpu, bus, &mut cache)?;
     }
-    cpu.set_seg_cache(seg, cache);
+    if !cfg!(chip_jit) || cpu.seg(seg) != cache {
+        cpu.set_seg_cache(seg, cache);
+    }
     Ok(())
 }
 
@@ -12134,7 +12208,7 @@ pub(crate) fn try_load_cached_segment<B: Bus>(
     }
     if selector == 0 {
         let cache = SegmentCache::new(0, 0, 0, 0);
-        if !cfg!(rv32_jit) || cpu.seg(seg) != cache {
+        if !cfg!(any(rv32_jit, chip_jit)) || cpu.seg(seg) != cache {
             cpu.set_seg_cache(seg, cache);
         }
         return true;
@@ -12183,7 +12257,7 @@ pub(crate) fn try_load_cached_segment<B: Bus>(
     let cache = descriptor_cache(desc, selector);
     // A reloaded selector can name a changed descriptor. Skip the RV32 frame
     // update only after reading and validating the current descriptor.
-    if !cfg!(rv32_jit) || cpu.seg(seg) != cache {
+    if !cfg!(any(rv32_jit, chip_jit)) || cpu.seg(seg) != cache {
         cpu.set_seg_cache(seg, cache);
     }
     true
@@ -12266,7 +12340,7 @@ fn code_descriptor_loadable(desc: DescriptorRaw, check_rpl: u8, check_cpl: u8) -
     }
 }
 
-fn resolve_segment_at_cpl<B: Bus>(
+fn resolve_protected_segment<B: Bus>(
     cpu: &mut Cpu,
     bus: &mut B,
     seg: SegmentReg,
@@ -12274,9 +12348,7 @@ fn resolve_segment_at_cpl<B: Bus>(
     cpl: u8,
     eip: u32,
 ) -> Result<SegmentCache, StepError> {
-    if cpu.cr0 & CR0_PE == 0 || cpu.eflags & EFLAGS_VM != 0 {
-        return Ok(real_or_v86_segment(cpu, seg, selector));
-    }
+    debug_assert!(protected_mode(cpu));
     let code = u32::from(selector & !3);
     if code == 0 {
         if seg == SegmentReg::Ss {
@@ -12375,10 +12447,10 @@ fn read_rm16<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32) -> Result<u16, StepEr
 }
 
 #[inline(always)]
-fn read_rm8<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm8) -> Result<u8, StepError> {
+fn read_rm8<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32) -> Result<u8, StepError> {
     match rm {
-        Rm8::Reg(reg) => Ok(read_reg8(cpu, reg)),
-        Rm8::Mem(addr) => read_mem_u8_at(cpu, bus, addr, cpu.eip),
+        Rm32::Reg(reg) => Ok(read_reg8(cpu, reg as u8)),
+        Rm32::Mem(addr) => read_mem_u8_at(cpu, bus, addr, cpu.eip),
     }
 }
 
@@ -12386,6 +12458,9 @@ fn read_rm8<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm8) -> Result<u8, StepError
 fn read_rm32<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32) -> Result<u32, StepError> {
     match rm {
         Rm32::Reg(reg) => Ok(cpu.reg(reg)),
+        #[cfg(chip_decode)]
+        Rm32::Mem(addr) => read_mem_u32_at(cpu, bus, addr, cpu.eip),
+        #[cfg(not(chip_decode))]
         Rm32::Mem(addr) => {
             #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
             if let Some(value) = crate::chipinterp::native::load::<2, false>(
@@ -12405,6 +12480,10 @@ fn read_rmw32<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32) -> Result<u32, StepE
     match rm {
         Rm32::Reg(reg) => Ok(cpu.reg(reg)),
         Rm32::Mem(addr) => {
+            #[cfg(chip_decode)]
+            if let Some(ptr) = crate::chipinterp::probe::address::<2, true>(addr.seg, addr.offset) {
+                return Ok(bus.read_backing_token_u32(ptr));
+            }
             #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
             if let Some(value) = crate::chipinterp::native::load::<2, true>(
                 &cpu.translation_cache,
@@ -12421,10 +12500,10 @@ fn read_rmw32<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32) -> Result<u32, StepE
 }
 
 #[inline(always)]
-fn write_rm8<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm8, value: u8) -> Result<(), StepError> {
+fn write_rm8<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32, value: u8) -> Result<(), StepError> {
     match rm {
-        Rm8::Reg(reg) => write_reg8(cpu, reg, value),
-        Rm8::Mem(addr) => write_mem_u8_at(cpu, bus, addr, value, cpu.eip)?,
+        Rm32::Reg(reg) => write_reg8(cpu, reg as u8, value),
+        Rm32::Mem(addr) => write_mem_u8_at(cpu, bus, addr, value, cpu.eip)?,
     }
     Ok(())
 }
@@ -12442,6 +12521,9 @@ fn write_rm16<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32, value: u16) -> Resul
 fn write_rm32<B: Bus>(cpu: &mut Cpu, bus: &mut B, rm: Rm32, value: u32) -> Result<(), StepError> {
     match rm {
         Rm32::Reg(reg) => cpu.set_reg(reg, value),
+        #[cfg(chip_decode)]
+        Rm32::Mem(addr) => write_mem_u32_at(cpu, bus, addr, value, cpu.eip)?,
+        #[cfg(not(chip_decode))]
         Rm32::Mem(addr) => {
             let linear = mem_linear_checked(cpu, addr, 4, true, cpu.eip)?;
             mmu::write_linear_u32(cpu, bus, linear, value)?;
@@ -13453,44 +13535,56 @@ fn read_reg16(cpu: &Cpu, reg: u8) -> u16 {
 #[inline(always)]
 fn write_reg16(cpu: &mut Cpu, reg: u8, value: u16) {
     let index = (reg & 7) as usize;
-    cpu.regs[index] = (cpu.regs[index] & 0xffff_0000) | value as u32;
+    #[cfg(chip_decode)]
+    {
+        // RV32 is little endian. A halfword store keeps the upper bits.
+        let slot = &mut cpu.regs[index];
+        unsafe { core::ptr::from_mut(slot).cast::<u16>().write(value) };
+    }
+    #[cfg(not(chip_decode))]
+    {
+        cpu.regs[index] = (cpu.regs[index] & 0xffff_0000) | value as u32;
+    }
 }
 
 #[inline(always)]
 fn read_reg8(cpu: &Cpu, reg: u8) -> u8 {
     let index = (reg & 3) as usize;
-    let value = cpu.regs[index];
-    if reg < 4 {
-        value as u8
-    } else {
-        (value >> 8) as u8
+    #[cfg(chip_decode)]
+    {
+        // Low and high byte registers occupy bytes 0 and 1 of one u32.
+        let slot = core::ptr::from_ref(&cpu.regs[index]).cast::<u8>();
+        unsafe { slot.add(usize::from(reg >= 4)).read() }
+    }
+    #[cfg(not(chip_decode))]
+    {
+        let value = cpu.regs[index];
+        if reg < 4 {
+            value as u8
+        } else {
+            (value >> 8) as u8
+        }
     }
 }
 
 #[inline(always)]
 fn write_reg8(cpu: &mut Cpu, reg: u8, value: u8) {
     let index = (reg & 3) as usize;
-    let old = cpu.regs[index];
-    cpu.regs[index] = if reg < 4 {
-        (old & 0xffff_ff00) | value as u32
-    } else {
-        (old & 0xffff_00ff) | ((value as u32) << 8)
-    };
-}
-
-#[inline(always)]
-fn decode_rm8<B: Bus>(
-    cpu: &mut Cpu,
-    bus: &mut B,
-    modrm: u8,
-    address16: bool,
-) -> Result<Rm8, StepError> {
-    let mode = modrm >> 6;
-    let rm = modrm & 7;
-    if mode == 3 {
-        return Ok(Rm8::Reg(rm));
+    #[cfg(chip_decode)]
+    {
+        // As in read_reg8, both byte offsets are inside this u32.
+        let slot = core::ptr::from_mut(&mut cpu.regs[index]).cast::<u8>();
+        unsafe { slot.add(usize::from(reg >= 4)).write(value) };
     }
-    Ok(Rm8::Mem(decode_mem_addr(cpu, bus, modrm, address16)?))
+    #[cfg(not(chip_decode))]
+    {
+        let old = cpu.regs[index];
+        cpu.regs[index] = if reg < 4 {
+            (old & 0xffff_ff00) | value as u32
+        } else {
+            (old & 0xffff_00ff) | ((value as u32) << 8)
+        };
+    }
 }
 
 #[inline(always)]
@@ -13532,6 +13626,7 @@ fn decode_rm32_with_esp<B: Bus>(
     )?))
 }
 
+#[cfg(not(chip_decode))]
 #[inline(always)]
 fn try_decode_mem_addr32_nosib<B: Bus>(
     cpu: &mut Cpu,
@@ -13566,6 +13661,7 @@ fn try_decode_mem_addr32_nosib<B: Bus>(
 // boundary forced a temporary address/error record and register spills on
 // every ordinary memory instruction. Keep unusual addressing and fetch faults
 // in decode_mem_addr_slow; only the small successful path expands here.
+#[cfg(not(chip_decode))]
 #[inline(always)]
 fn decode_mem_addr32_nosib<B: Bus>(
     cpu: &mut Cpu,
@@ -13595,8 +13691,8 @@ fn decode_mem_addr<B: Bus>(
     modrm: u8,
     address16: bool,
 ) -> Result<MemAddr, StepError> {
-    #[cfg(all(feature = "r86chip-native", target_arch = "riscv32"))]
-    if !address16 && let Some((offset, info)) = crate::chipinterp::native::ea32(modrm, cpu.eip) {
+    #[cfg(any(chip_decode, all(feature = "r86chip-native", target_arch = "riscv32")))]
+    if let Some((offset, info)) = crate::chipinterp::ea(modrm, cpu.eip, address16) {
         cpu.eip = cpu.eip.wrapping_add(info >> 1);
         let segment = if info & 1 == 0 {
             SegmentReg::Ds
@@ -13609,11 +13705,21 @@ fn decode_mem_addr<B: Bus>(
     // original ordered fetches and faults. The opcode is never decoded again.
     let mode = modrm >> 6;
     let rm = modrm & 7;
+    #[cfg(not(chip_decode))]
     if !address16 && rm != Reg32::Esp as u8 {
         return decode_mem_addr32_nosib(cpu, bus, mode, rm);
     }
-    #[cfg(feature = "esp32p4")]
+    #[cfg(all(not(chip_decode), any(feature = "esp32p4", chip_jit)))]
     if address16 {
+        // Direct disp16 uses DS even though the other r/m=6 forms use BP.
+        #[cfg(chip_jit)]
+        if modrm & 0xc7 == 6 {
+            let offset = fetch_u16(cpu, bus)?;
+            return Ok(MemAddr::new(
+                memory_segment(cpu, SegmentReg::Ds),
+                u32::from(offset),
+            ));
+        }
         // The frequent [SI], [DI] and [BP+disp8] forms.
         if modrm & 0xc6 == 4 {
             let offset = read_reg16(cpu, Reg32::Esi as u8 + (rm & 1));
@@ -14627,6 +14733,35 @@ mod tests {
         ));
         assert_eq!((ram.instruction_tsc, cpu.tsc()), (0, 1));
         assert_eq!(cpu.reg(Reg32::Eax), u32::MAX);
+    }
+
+    #[cfg(all(
+        feature = "r86chip",
+        not(any(a64_jit, chip_jit, target_arch = "wasm32"))
+    ))]
+    #[test]
+    fn batch_tsc_cold_branch_accounts_only_for_attempted_instructions() {
+        let mut cpu = flat_cpu();
+        let mut ram = Ram::new();
+        cpu.set_tsc(u64::MAX - 1);
+        ram.data[..5].copy_from_slice(&[0x90, 0xeb, 0, 0x0f, 0x31]); // NOP, JMP, RDTSC
+        let cold = Interpreter::run_counted_batch::<_, false, true>(
+            &mut cpu,
+            &mut ram,
+            13,
+            u64::from(u32::MAX) + 1,
+        );
+        assert_eq!(cold.ran, 2);
+        assert!(matches!(cold.stop, BatchStop::Budget));
+        assert_eq!((ram.instruction_tsc, cpu.tsc(), cpu.eip), (u64::MAX, 0, 3));
+        let snapshot = cpu.clone();
+        cpu.advance_tsc(19);
+        let resumed = Interpreter::run_batch(&mut cpu, &mut ram, 15, 1);
+        assert_eq!(
+            (snapshot.tsc(), resumed.ran, cpu.reg(Reg32::Eax)),
+            (0, 1, 20)
+        );
+        assert_eq!((ram.instruction_tsc, cpu.tsc()), (19, 20));
     }
 
     #[test]
@@ -29424,6 +29559,7 @@ mod tests {
     #[test]
     fn address16_repe_cmpsd_stops_after_first_mismatch() {
         let mut ram = Ram::new();
+        ram.cache_data = true;
         ram.data[..3].copy_from_slice(&[
             0x67, 0xf3, 0xa7, // addr16 repe cmpsd
         ]);
@@ -29466,6 +29602,7 @@ mod tests {
     #[test]
     fn address16_repne_scasw_stops_after_first_match() {
         let mut ram = Ram::new();
+        ram.cache_data = true;
         ram.data[..4].copy_from_slice(&[
             0x66, 0x67, 0xf2, 0xaf, // addr16 repne scasw
         ]);
@@ -29490,6 +29627,56 @@ mod tests {
 
         assert_eq!(cpu.reg(Reg32::Edi), 0xbbbb_0034);
         assert_eq!(cpu.reg(Reg32::Ecx), 0xcccc_0001);
+        assert!(cpu.flag(crate::x86::cpu::EFLAGS_ZF));
+    }
+
+    #[test]
+    fn repe_cmpsw_commits_only_complete_pairs_before_a_segment_fault() {
+        let mut ram = Ram::new();
+        ram.cache_data = true;
+        ram.data[..3].copy_from_slice(&[0x66, 0xf3, 0xa7]);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0, 0);
+        cpu.set_seg_cache(
+            SegmentReg::Es,
+            SegmentCache {
+                limit: 0x1fff,
+                ..cpu.seg(SegmentReg::Es)
+            },
+        );
+        cpu.set_reg(Reg32::Esi, 0x0800);
+        cpu.set_reg(Reg32::Edi, 0x1fc0);
+        cpu.set_reg(Reg32::Ecx, 34);
+        step_gp(&mut cpu, &mut ram, 0);
+        assert_eq!(cpu.reg(Reg32::Esi), 0x840);
+        assert_eq!(cpu.reg(Reg32::Edi), 0x2000);
+        assert_eq!(cpu.reg(Reg32::Ecx), 2);
+        assert!(cpu.flag(crate::x86::cpu::EFLAGS_ZF));
+    }
+
+    #[test]
+    fn repne_scasb_resumes_at_the_chunk_boundary() {
+        let mut ram = Ram::new();
+        ram.cache_data = true;
+        ram.data[..2].copy_from_slice(&[0xf2, 0xae]);
+        let mut cpu = Cpu::new();
+        cpu.enter_protected_flat(0, 0);
+        let end = 0x0800 + MAX_STRING_REPEAT_UNITS_PER_STEP;
+        ram.data[end as usize] = 0xe7;
+        cpu.set_reg(Reg32::Eax, 0xe7);
+        cpu.set_reg(Reg32::Edi, 0x0800);
+        cpu.set_reg(Reg32::Ecx, MAX_STRING_REPEAT_UNITS_PER_STEP + 2);
+        step_running(&mut cpu, &mut ram);
+        assert_eq!(
+            (cpu.eip, cpu.reg(Reg32::Edi), cpu.reg(Reg32::Ecx)),
+            (0, end, 2)
+        );
+        assert!(!cpu.flag(crate::x86::cpu::EFLAGS_ZF));
+        step_running(&mut cpu, &mut ram);
+        assert_eq!(
+            (cpu.eip, cpu.reg(Reg32::Edi), cpu.reg(Reg32::Ecx)),
+            (2, end + 1, 1)
+        );
         assert!(cpu.flag(crate::x86::cpu::EFLAGS_ZF));
     }
 
@@ -31085,7 +31272,7 @@ mod tests {
             let trap = Interpreter::step(&mut cpu, &mut ram).expect_err("TSS T bit must raise #DB");
             #[cfg(feature = "r86chip")]
             assert_eq!(
-                (cpu.chip_counts.completed, cpu.chip_counts.fault_attempts),
+                (cpu.chip_counts.completed(), cpu.chip_counts.fault_attempts),
                 (1, 0),
                 "a committed task switch counts even though its #DB is delivered next"
             );

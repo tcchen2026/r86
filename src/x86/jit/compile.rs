@@ -132,6 +132,7 @@ impl InstructionExit<'_> {
             miss: self.miss,
             segments: self.segments,
             range: self.range,
+            paired_movs: self.repeat.is_some_and(|(control, _)| control & 255 == 0),
         }
     }
 }
@@ -1139,6 +1140,19 @@ fn repeat_string(a: &mut Assembler, control: u32, site: &InstructionExit, next_e
     a.b_cond(Cond::Ls, bounded);
     a.mov(page_units, units, false);
     a.bind(bounded);
+    if kind == 0 {
+        // The interpreter walks both pages on overlap, even if both
+        // translations hit. Compare backing pointers to include aliases.
+        let ready = a.label();
+        a.tbz(soft::PERMISSIONS, 31, false, ready);
+        a.add_shifted(TMP, pointer, page_units, shift, true);
+        a.add_sub(ZR, LHS, TMP, true, true, true);
+        a.b_cond(Cond::Cs, ready);
+        a.add_shifted(TMP, LHS, page_units, shift, true);
+        a.add_sub(ZR, pointer, TMP, true, true, true);
+        a.b_cond(Cond::Cc, site.miss);
+        a.bind(ready);
+    }
     let again = a.label();
     let compared = if kind >= 3 { a.label() } else { finished };
     a.mov(TMP2, page_units, false);

@@ -62,4 +62,6 @@ __pycache__/
 !/assets/README.md
 !/benchmarks/jit_capacity/README.md
 !/r86-tools/README.md
+!/r86chip/board/nano20/README.md
+!/r86chip/board/tang138/README.md
 !/vendor/README.md

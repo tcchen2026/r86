@@ -28,23 +28,29 @@ class SystemIO extends Bundle {
 }
 
 // Core plus caches: the unit a board top level connects to a RAM back end.
-class System(banks: Int, iSetBits: Int, dSetBits: Int) extends Module {
+class System(banks: Int, iSetBits: Int, dSetBits: Int,
+             iWays: Int = 4, dWays: Int = 4, btbBits: Int = 12) extends Module {
   override def desiredName: String = "r86_system"
   val io = IO(new SystemIO)
-  val cache = Module(new Cache(iSetBits, dSetBits))
-  val core = Module(new Core(banks, cache.dShape))
+  val cache = Module(new Cache(iSetBits, dSetBits, iWays, dWays))
+  val core = Module(new Core(banks, cache.dShape, btbBits))
   cache.io.i_addr := core.io.i_addr
   cache.io.i_check := core.io.i_check
+  cache.io.i_cancel := core.io.i_cancel
   core.io.i_hit := cache.io.i_hit
   core.io.i_word := cache.io.i_word
   core.io.i_error := cache.io.i_error
   cache.io.d_addr := core.io.d_addr
+  cache.io.d_separate := core.io.d_separate
   cache.io.d_take := core.io.d_take
   cache.io.d_fill := core.io.d_fill
   cache.io.d_fill_line := core.io.d_fill_line
   core.io.d_hit := cache.io.d_hit
   core.io.d_way := cache.io.d_way
   core.io.d_word := cache.io.d_word
+  core.io.d_words := cache.io.d_words
+  core.io.d_words_valid := cache.io.d_words_valid
+  core.io.d_hits := cache.io.d_hits
   core.io.d_error := cache.io.d_error
   cache.io.s_valid := core.io.s_valid
   cache.io.s_word := core.io.s_word
@@ -78,11 +84,14 @@ class System(banks: Int, iSetBits: Int, dSetBits: Int) extends Module {
 }
 
 object GenerateSystem extends App {
-  require(args.length == 4,
-    "usage: runMain r86chip.GenerateSystem BANKS I_SET_BITS D_SET_BITS OUTPUT_DIRECTORY")
-  _root_.circt.stage.ChiselStage.emitSystemVerilogFile(
-    new System(args(0).toInt, args(1).toInt, args(2).toInt),
-    Array("--target-dir", args(3), "--split-verilog"),
-    Array("--disable-all-randomization",
+  require(args.length == 4 || args.length == 7,
+    "usage: runMain r86chip.GenerateSystem BANKS I_SET_BITS D_SET_BITS OUTPUT_DIRECTORY [I_WAYS D_WAYS BTB_SET_BITS]")
+  // Keep the emitted design in the Verilog subset accepted by both FPGA tools.
+  val out = java.nio.file.Files.createDirectories(java.nio.file.Paths.get(args(3)))
+  val verilog = _root_.circt.stage.ChiselStage.emitSystemVerilog(
+    new System(args(0).toInt, args(1).toInt, args(2).toInt,
+      args.lift(4).fold(4)(_.toInt), args.lift(5).fold(4)(_.toInt), args.lift(6).fold(12)(_.toInt)),
+    firtoolOpts = Array("--disable-all-randomization", "--default-layer-specialization=enable",
       "--lowering-options=disallowLocalVariables,disallowPackedArrays,noAlwaysComb"))
+  java.nio.file.Files.writeString(out.resolve("r86_system.v"), verilog)
 }

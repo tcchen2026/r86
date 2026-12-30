@@ -190,6 +190,24 @@ def publication_cases():
     p.emit(jal(1, targets[4] - p.pc))
     yield "publish-dirty-eviction", p.finish()
 
+    # Different D sets can share a physical row of the byte RAM. Sweep
+    # store-to-load spacing across the write edge. Save each loaded word
+    # separately so a later correct read cannot hide a lost one.
+    p = Program()
+    p.at(0x6000, 0x789abcde)
+    p.at(0x7000, 0x12345678)
+    p.li(3, 0x6000)
+    p.li(4, 0x7000)
+    p.li(5, 0x65)
+    p.emit(i(3, 2, 6, 3, 0), i(3, 2, 7, 4, 0))
+    for gap in range(4):
+        p.emit(s(0x23, 0, 3, 5, gap))
+        for _ in range(gap):
+            p.emit(i(0x13, 0, 5, 5, 1))
+        p.emit(i(3, 2, 8 + gap, 4, 0))
+    p.emit(i(3, 2, 12, 3, 0))
+    yield "store-shared-row", p.finish()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
