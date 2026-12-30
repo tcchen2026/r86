@@ -162,3 +162,25 @@ must be zero. Use [the same timing rules as the Console](../tang138/README.md#ti
 The firmware renders the frame before stopping. Upload and UART frame
 readback are outside the measured interval. Between completed runs
 `python3 -B "$B/board.py" --nano20k hold` holds only the RV32 core.
+
+## Measured interpreter baseline
+
+Source `ec93f95`, 60 MHz, indexed DVI, 1 Mbaud, frozen seed and cold
+checkpoints above. Active clocks exclude only disk stalls. Both ratios
+use completed x86 instructions. RV retirement includes the firmware,
+device work and final frame rendering. All three runs matched the ISS
+and reported zero translated instructions and zero DVI underruns.
+
+| Checkpoint | Completed x86 | Retired RV32 | Active clocks | RV32/x86 | Clocks/x86 | Active s |
+|---|---:|---:|---:|---:|---:|---:|
+| Program Manager | 29,939,508 | 1,952,804,404 | 2,635,771,689 | 65.225 | 88.037 | 43.930 |
+| Program Manager repeat | 29,939,508 | 1,952,804,404 | 2,635,754,130 | 65.225 | 88.036 | 43.929 |
+| Notepad with input | 58,937,917 | 5,397,385,444 | 7,363,092,516 | 91.577 | 124.930 | 122.718 |
+
+The Program Manager ISS replay of this ELF executed the primary opcode
+table jump 32,308,043 times in 30,000,000 attempts. Prefixes can return
+to the same dispatch. The index mask, scaled add, table load and indirect
+jump account for 129,232,172 RV32 instructions (6.62% of retirement).
+This mixed-mode boot measures the board. The [32-bit interpreter
+objective](../../design/INTERPRETER.md#performance-objective-and-acceptance)
+uses a separate workload corpus.

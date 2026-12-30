@@ -95,7 +95,7 @@ uses Gowin synthesis and place and route with the revision C database.
   bytes on every execution. Do not introduce a decoded-instruction cache to
   meet its instruction-count target. Ordinary byte caches and software-filled
   guest translation tables are allowed; the separate JIT path remains separate.
-  Target an average of at most 20 retired native instructions per completed
+  Target an average of at most 10 retired native instructions per completed
   interpreted x86 instruction on representative 32-bit OS workloads. Count fetch,
   decode, dispatch, execution and amortized misses/services, and report cycles
   and whole-machine costs too. Do not substitute ALU-only measurements for this

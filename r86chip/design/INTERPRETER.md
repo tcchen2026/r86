@@ -2,7 +2,7 @@
 
 User constraint: **read and decode the original x86 bytes on every
 execution; no decoded-instruction cache**. The current objective is an average
-of **at most 20 retired native instructions per completed interpreted x86
+of **at most 10 retired native instructions per completed interpreted x86
 instruction**, for representative 32-bit protected-mode OS work. Follow
 [different instructions, different views](ADDRESS_SPACE.md#different-instructions-different-views).
 Measure JIT execution separately. Keep the core and caches inside the
@@ -21,7 +21,7 @@ native binaries and architectural observations.
 The measured target is:
 
 ```text
-total retired native instructions / total completed interpreted x86 instructions <= 20
+total retired native instructions / total completed interpreted x86 instructions <= 10
 ```
 
 - Fix representative 32-bit protected-mode workloads, guest inputs, measurement
@@ -269,7 +269,7 @@ against [the acceptance corpus](../experiments/workloads/interpreter-corpus.json
 
 ## Budget fresh-byte decoding before adding hardware
 
-At the 20-word target, first measure a compact software interpreter
+At the 10-word target, first measure a compact software interpreter
 using the guest-memory and arithmetic/status primitives. Do not assume a
 hardware x86 decoder is required. If decoding still dominates, evaluate a
 limited assist for common 32-bit integer instructions: identify operation,
@@ -301,6 +301,6 @@ belong in the average: 90% at 10 words plus 10% at 100 averages
 complete service costs, rather than selecting only cheap instructions.
 
 At 300 MHz a target of 100 million x86 instructions per second would
-allow three clocks per instruction. On a single-issue core twenty retired
-words alone require at least twenty clocks. Keep the throughput, frequency
+allow three clocks per instruction. On a single-issue core ten retired
+words alone require at least ten clocks. Keep the throughput, frequency
 and interpreter instruction-count goals separate.

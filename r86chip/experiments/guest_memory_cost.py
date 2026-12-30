@@ -3,9 +3,9 @@
 
 Warm operations include segment/context/TLB checks; the cold example includes a
 real RV refill stub reading known RAM metadata. EA cases consume original
-SIB/displacement bytes and the native software GPR array. This does not include
-an x86 page walk, opcode decoder, guest boundary/time work or complete service ABI. These
-are component costs, not the <=20 native/x86 acceptance test.
+SIB/displacement bytes and the native software GPR array. These component costs
+exclude the x86 page walk, opcode decoder, guest boundary/time work and complete
+service ABI. See design/INTERPRETER.md for the whole-interpreter target.
 """
 import argparse
 import hashlib
